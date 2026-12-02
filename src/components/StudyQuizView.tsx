@@ -1,0 +1,589 @@
+import React, { useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Clock,
+  Flag,
+  RotateCcw,
+  Star,
+  X,
+} from 'lucide-react';
+import { BLOQUE_INFO } from '../data/studyData';
+import type { ActiveStudyQuiz, StudyBlockId } from '../types/study';
+import { getTemaInfo } from '../utils/studyEngine';
+
+interface StudyQuizViewProps {
+  quiz: ActiveStudyQuiz;
+  cutoff: number;
+  favMap: Record<string, boolean>;
+  wrongMap: Record<string, boolean>;
+  onSelectOption: (optionIdx: number) => void;
+  onToggleDuda: () => void;
+  onToggleFav: (questionId: string) => void;
+  onJumpTo: (idx: number) => void;
+  onFinishQuiz: () => void;
+  onExitQuiz: () => void;
+  onMarkDominated: (questionId: string) => void;
+  onRetryFailed: () => void;
+}
+
+function formatTimer(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
+  quiz,
+  cutoff,
+  favMap,
+  wrongMap,
+  onSelectOption,
+  onToggleDuda,
+  onToggleFav,
+  onJumpTo,
+  onFinishQuiz,
+  onExitQuiz,
+  onMarkDominated,
+  onRetryFailed,
+}) => {
+  const [confirmExit, setConfirmExit] = useState(false);
+  const [confirmFinish, setConfirmFinish] = useState(false);
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'wrong' | 'blank' | 'duda'>('all');
+
+  // RESULTS SCREEN
+  if (quiz.finished && quiz.result) {
+    const r = quiz.result;
+    const passed = r.score >= cutoff;
+    const dudaDelta = Number((r.score - r.scoreNoDudas).toFixed(2));
+
+    const filteredItems = quiz.questions
+      .map((q, i) => ({
+        q,
+        i,
+        ans: quiz.answers[i],
+        duda: quiz.dudas[i],
+      }))
+      .filter((item) => {
+        if (reviewFilter === 'wrong') return item.ans !== null && item.ans !== item.q.correcta;
+        if (reviewFilter === 'blank') return item.ans === null;
+        if (reviewFilter === 'duda') return item.duda;
+        return true;
+      });
+
+    return (
+      <div className="space-y-5">
+        {/* Top Score Summary */}
+        <section className="rounded-2xl bg-[#111927] border border-[#223047] p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-slate-400">
+                {r.label} · {r.mode === 'simulacro' ? 'Simulacro DGP' : 'Modo Estudio'} · Tiempo {formatTimer(r.timeSpent)}
+              </p>
+              <div className="flex items-baseline gap-3">
+                <span
+                  className={`font-mono-num text-4xl sm:text-5xl font-bold ${
+                    passed ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {r.score.toFixed(2)}
+                </span>
+                <span className="text-sm font-semibold text-slate-400">/ 10</span>
+                <span
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold ${
+                    passed
+                      ? 'bg-emerald-400/15 text-emerald-300 border border-emerald-400/40'
+                      : 'bg-rose-500/15 text-rose-300 border border-rose-500/40'
+                  }`}
+                >
+                  {passed ? `APTO (Corte ${cutoff.toFixed(2)})` : `NO APTO (Corte ${cutoff.toFixed(2)})`}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {r.wrong > 0 && (
+                <button
+                  type="button"
+                  onClick={onRetryFailed}
+                  className="min-h-[42px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Repasar {r.wrong} fallos
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onExitQuiz}
+                className="min-h-[42px] px-4 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                Volver a Estudio
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3 text-center">
+              <div className="text-[11px] text-slate-400 font-semibold">Aciertos</div>
+              <div className="font-mono-num text-xl font-bold text-emerald-400 mt-0.5">{r.correct}</div>
+            </div>
+            <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3 text-center">
+              <div className="text-[11px] text-slate-400 font-semibold">Fallos (−0,5)</div>
+              <div className="font-mono-num text-xl font-bold text-rose-400 mt-0.5">{r.wrong}</div>
+            </div>
+            <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3 text-center">
+              <div className="text-[11px] text-slate-400 font-semibold">En blanco</div>
+              <div className="font-mono-num text-xl font-bold text-slate-300 mt-0.5">{r.blank}</div>
+            </div>
+            <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3 text-center">
+              <div className="text-[11px] text-slate-400 font-semibold">Precisión</div>
+              <div className="font-mono-num text-xl font-bold text-sky-400 mt-0.5">
+                {r.correct + r.wrong > 0 ? Math.round((r.correct / (r.correct + r.wrong)) * 100) : 0}%
+              </div>
+            </div>
+          </div>
+
+          {/* Clic Crítico Analysis */}
+          {r.dudaCount > 0 && (
+            <div className="rounded-xl bg-amber-500/10 border border-amber-400/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="text-xs font-bold text-amber-300 inline-flex items-center gap-1.5">
+                  <Flag className="w-3.5 h-3.5" /> Análisis Clic Crítico ({r.dudaCount} dudosas respondidas)
+                </div>
+                <p className="text-xs text-slate-200 leading-relaxed">
+                  Acertaste <strong>{r.dudaRight}</strong> y fallaste <strong>{r.dudaWrong}</strong> dudosas. Si las hubieras dejado en blanco tu nota sería{' '}
+                  <strong className="font-mono-num text-white">{r.scoreNoDudas.toFixed(2)}</strong> (
+                  <span className={dudaDelta >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                    {dudaDelta >= 0 ? `+${dudaDelta.toFixed(2)}` : dudaDelta.toFixed(2)} pts por arriesgar
+                  </span>
+                  ).
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Block breakdown */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {(['A', 'B', 'C'] as StudyBlockId[]).map((b) => {
+              const st = r.blockStats[b];
+              if (!st || st.t === 0) return null;
+              const pct = Math.round((st.c / st.t) * 100);
+              return (
+                <div key={b} className="rounded-xl bg-[#090e17] border border-[#223047] p-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-white">Bloque {b} · {BLOQUE_INFO[b].short}</span>
+                    <span className="font-mono-num text-sky-400 font-bold">{pct}%</span>
+                  </div>
+                  <div className="text-[11px] font-mono-num text-slate-400">
+                    {st.c} ok · {st.w} fallos · {st.b} blanco ({st.t} preg.)
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Detailed Question Review */}
+        <section className="rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <h2 className="font-display text-2xl font-bold text-white">
+              Revisión de respuestas ({filteredItems.length})
+            </h2>
+            <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#090e17] border border-[#223047]">
+              {(
+                [
+                  { id: 'all', label: `Todas (${quiz.questions.length})` },
+                  { id: 'wrong', label: `Fallos (${r.wrong})` },
+                  { id: 'blank', label: `Blanco (${r.blank})` },
+                  { id: 'duda', label: `Dudosas (${quiz.dudas.filter(Boolean).length})` },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setReviewFilter(f.id)}
+                  className={`min-h-[34px] px-2.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    reviewFilter === f.id
+                      ? 'bg-[#1a273d] text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {filteredItems.map(({ q, i, ans, duda }) => {
+              const isCorrect = ans === q.correcta;
+              const isBlank = ans === null;
+              const isStillWrong = Boolean(wrongMap[q.id]);
+              return (
+                <article
+                  key={`${q.id}_${i}`}
+                  className="rounded-xl bg-[#090e17] border border-[#223047] p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono-num font-bold text-slate-300">#{i + 1}</span>
+                      <span className="px-2 py-0.5 rounded bg-[#172234] text-sky-300 font-semibold">
+                        Tema {q.tema} · Bloque {q.bloque}
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          isCorrect
+                            ? 'text-emerald-400'
+                            : isBlank
+                            ? 'text-slate-400'
+                            : 'text-rose-400'
+                        }`}
+                      >
+                        {isCorrect ? 'Acierto' : isBlank ? 'En blanco' : 'Fallo'}
+                      </span>
+                      {duda && <span className="text-amber-300 font-semibold">· Dudosa</span>}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {!isCorrect && isStillWrong && (
+                        <button
+                          type="button"
+                          onClick={() => onMarkDominated(q.id)}
+                          className="min-h-[30px] px-2.5 rounded-lg bg-emerald-400/15 border border-emerald-400/40 text-emerald-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3 h-3" /> Dominada
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onToggleFav(q.id)}
+                        aria-label={`Marcar pregunta ${i + 1} como favorita`}
+                        className={`p-1.5 rounded-lg border cursor-pointer ${
+                          favMap[q.id]
+                            ? 'border-amber-400/50 text-amber-300 bg-amber-400/10'
+                            : 'border-[#223047] text-slate-500 hover:text-amber-300'
+                        }`}
+                      >
+                        <Star className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <p className="text-sm font-semibold text-white leading-relaxed">{q.enunciado}</p>
+
+                  <div className="space-y-1.5">
+                    {q.opciones.map((opt, optIdx) => {
+                      const isRightOpt = optIdx === q.correcta;
+                      const isChosenWrong = ans === optIdx && !isRightOpt;
+                      return (
+                        <div
+                          key={optIdx}
+                          className={`rounded-lg px-3 py-2 text-xs border ${
+                            isRightOpt
+                              ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-100 font-semibold'
+                              : isChosenWrong
+                              ? 'bg-rose-500/15 border-rose-400/50 text-rose-200'
+                              : 'bg-[#111927] border-[#223047] text-slate-400'
+                          }`}
+                        >
+                          <strong className="mr-2">{['A', 'B', 'C'][optIdx]})</strong>
+                          {opt}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {(q.ref || q.exp) && (
+                    <div className="rounded-lg bg-[#111927] border border-[#223047] p-3 text-xs text-slate-300 leading-relaxed">
+                      {q.ref && <strong className="text-sky-300 mr-1.5">[{q.ref}]</strong>}
+                      {q.exp}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  // ACTIVE QUIZ SCREEN
+  const q = quiz.questions[quiz.idx];
+  const temaInfo = getTemaInfo(q.tema);
+  const chosen = quiz.answers[quiz.idx];
+  const isDuda = quiz.dudas[quiz.idx];
+  const isFav = Boolean(favMap[q.id]);
+  const answeredCount = quiz.answers.filter((a) => a !== null).length;
+  const showStudyFeedback = quiz.mode === 'estudio' && chosen !== null;
+
+  return (
+    <div className="space-y-4">
+      {/* Top Quiz Bar */}
+      <div className="rounded-2xl bg-[#111927] border border-[#223047] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => setConfirmExit(true)}
+            className="min-h-[38px] px-3 rounded-xl bg-[#090e17] border border-[#223047] text-xs font-semibold text-slate-300 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" /> Salir
+          </button>
+          <div className="min-w-0">
+            <div className="text-xs font-bold text-white truncate">{quiz.label}</div>
+            <div className="text-[11px] font-mono-num text-slate-400">
+              Pregunta {quiz.idx + 1}/{quiz.questions.length} · Respondidas {answeredCount}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {quiz.timeLimitSec > 0 && (
+            <div
+              className={`min-h-[38px] px-3 rounded-xl border font-mono-num text-xs font-bold inline-flex items-center gap-1.5 ${
+                quiz.timeLeftSec <= 60
+                  ? 'bg-rose-500/15 border-rose-500/50 text-rose-300'
+                  : 'bg-[#090e17] border-[#223047] text-sky-300'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5" />
+              {formatTimer(quiz.timeLeftSec)}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setConfirmFinish(true)}
+            className="min-h-[38px] px-4 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Check className="w-3.5 h-3.5" /> Corregir test
+          </button>
+        </div>
+      </div>
+
+      {/* Inline confirm bars (no window.confirm) */}
+      {confirmExit && (
+        <div className="rounded-xl bg-rose-500/10 border border-rose-500/40 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200">
+          <span>¿Abandonar este test sin guardar el resultado?</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmExit(false)}
+              className="px-3 py-1.5 rounded-lg bg-[#111927] border border-[#223047] text-slate-200 font-semibold cursor-pointer"
+            >
+              Seguir
+            </button>
+            <button
+              type="button"
+              onClick={onExitQuiz}
+              className="px-3 py-1.5 rounded-lg bg-rose-500 text-white font-bold cursor-pointer"
+            >
+              Sí, salir
+            </button>
+          </div>
+        </div>
+      )}
+
+      {confirmFinish && (
+        <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/40 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-100">
+          <span>
+            Respondidas <strong>{answeredCount}/{quiz.questions.length}</strong> ({quiz.questions.length - answeredCount} en blanco). ¿Corregir ahora con fórmula oficial DGP?
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmFinish(false)}
+              className="px-3 py-1.5 rounded-lg bg-[#111927] border border-[#223047] text-slate-200 font-semibold cursor-pointer"
+            >
+              Revisar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmFinish(false);
+                onFinishQuiz();
+              }}
+              className="px-3 py-1.5 rounded-lg bg-emerald-400 text-slate-950 font-bold cursor-pointer"
+            >
+              Corregir ahora
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Quiz Card + Navigator Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <section className="lg:col-span-8 rounded-2xl bg-[#111927] border border-[#223047] p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-sky-400">
+              Tema {q.tema} · Bloque {q.bloque} — {temaInfo.titulo}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onToggleDuda}
+                className={`min-h-[34px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                  isDuda
+                    ? 'bg-amber-400/15 border-amber-400 text-amber-300'
+                    : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-white'
+                }`}
+              >
+                <Flag className="w-3.5 h-3.5" /> {isDuda ? 'Dudosa marcada' : 'Marcar dudosa'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onToggleFav(q.id)}
+                aria-label="Marcar pregunta como favorita"
+                className={`min-h-[34px] px-2.5 rounded-lg border inline-flex items-center justify-center cursor-pointer ${
+                  isFav
+                    ? 'bg-amber-400/15 border-amber-400 text-amber-300'
+                    : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-amber-300'
+                }`}
+              >
+                <Star className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <h2 className="text-base sm:text-lg font-bold text-white leading-relaxed">
+            {q.enunciado}
+          </h2>
+
+          <div className="space-y-2.5">
+            {q.opciones.map((opt, optIdx) => {
+              const isSelected = chosen === optIdx;
+              let cardClass = 'bg-[#090e17] border-[#223047] text-slate-200 hover:border-slate-500';
+              let badgeClass = 'bg-[#111927] border-[#223047] text-slate-300';
+
+              if (showStudyFeedback) {
+                if (optIdx === q.correcta) {
+                  cardClass = 'bg-emerald-500/15 border-emerald-400 text-white';
+                  badgeClass = 'bg-emerald-400 border-emerald-400 text-slate-950';
+                } else if (isSelected) {
+                  cardClass = 'bg-rose-500/15 border-rose-400 text-rose-100';
+                  badgeClass = 'bg-rose-500 border-rose-500 text-white';
+                }
+              } else if (isSelected) {
+                cardClass = 'bg-sky-400/15 border-sky-400 text-white';
+                badgeClass = 'bg-sky-400 border-sky-400 text-slate-950';
+              }
+
+              return (
+                <button
+                  key={optIdx}
+                  type="button"
+                  disabled={showStudyFeedback}
+                  aria-label={`Opción ${['A', 'B', 'C'][optIdx]}: ${opt}`}
+                  onClick={() => onSelectOption(optIdx)}
+                  className={`w-full rounded-xl border p-3.5 flex items-start gap-3 text-left transition-colors cursor-pointer disabled:cursor-default ${cardClass}`}
+                >
+                  <span
+                    className={`w-7 h-7 rounded-lg border font-bold text-xs flex items-center justify-center shrink-0 ${badgeClass}`}
+                  >
+                    {['A', 'B', 'C'][optIdx]}
+                  </span>
+                  <span className="text-sm leading-snug pt-0.5">{opt}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {quiz.mode === 'simulacro' && chosen !== null && (
+            <p className="text-[11px] text-slate-400">
+              Consejo DGP: vuelve a tocar la opción marcada si prefieres dejarla en blanco para evitar penalización (−0,5).
+            </p>
+          )}
+
+          {showStudyFeedback && (
+            <div
+              className={`rounded-xl border p-4 text-xs leading-relaxed ${
+                chosen === q.correcta
+                  ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-100'
+                  : 'bg-rose-500/10 border-rose-400/40 text-rose-100'
+              }`}
+            >
+              <div className="font-bold mb-1">
+                {chosen === q.correcta ? 'Respuesta correcta' : `Incorrecta · La correcta es ${['A', 'B', 'C'][q.correcta]}`}
+                {q.ref ? ` · ${q.ref}` : ''}
+              </div>
+              <p className="text-slate-200">{q.exp || 'Sin explicación adicional.'}</p>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between pt-2 border-t border-[#223047]">
+            <button
+              type="button"
+              disabled={quiz.idx === 0}
+              onClick={() => onJumpTo(quiz.idx - 1)}
+              className="min-h-[42px] px-4 rounded-xl bg-[#090e17] border border-[#223047] text-xs font-semibold text-slate-200 disabled:opacity-40 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" /> Anterior
+            </button>
+
+            {quiz.idx < quiz.questions.length - 1 ? (
+              <button
+                type="button"
+                onClick={() => onJumpTo(quiz.idx + 1)}
+                className="min-h-[42px] px-5 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                Siguiente <ArrowRight className="w-4 h-4" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmFinish(true)}
+                className="min-h-[42px] px-5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                Finalizar y corregir <Check className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </section>
+
+        {/* Navigator Grid */}
+        <aside className="lg:col-span-4 rounded-2xl bg-[#111927] border border-[#223047] p-4 space-y-3">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold text-white">Mapa del examen</span>
+            <span className="font-mono-num text-slate-400">
+              {answeredCount}/{quiz.questions.length}
+            </span>
+          </div>
+          <div className="grid grid-cols-6 sm:grid-cols-8 lg:grid-cols-5 gap-1.5 max-h-72 overflow-y-auto pr-1">
+            {quiz.questions.map((item, i) => {
+              const a = quiz.answers[i];
+              const isCurrent = i === quiz.idx;
+              const flagged = quiz.dudas[i];
+              let cls = 'bg-[#090e17] border-[#223047] text-slate-400';
+              if (a !== null) {
+                if (quiz.mode === 'estudio') {
+                  cls =
+                    a === item.correcta
+                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                      : 'bg-rose-500/20 border-rose-400 text-rose-300';
+                } else {
+                  cls = 'bg-sky-400/20 border-sky-400 text-sky-200';
+                }
+              }
+              return (
+                <button
+                  key={`${item.id}_${i}`}
+                  type="button"
+                  onClick={() => onJumpTo(i)}
+                  aria-label={`Ir a la pregunta ${i + 1}`}
+                  className={`relative h-9 rounded-lg border font-mono-num text-xs font-bold cursor-pointer ${cls} ${
+                    isCurrent ? 'ring-2 ring-amber-400 text-white' : ''
+                  }`}
+                >
+                  {i + 1}
+                  {flagged && (
+                    <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-amber-400" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+};

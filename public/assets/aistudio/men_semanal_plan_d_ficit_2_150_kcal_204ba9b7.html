@@ -1,0 +1,3478 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b111b" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Menú Semanal · Plan Déficit 2.150 kcal</title>
+  <style>
+    :root {
+      --bg: #0b111b;
+      --surface: #131c2b;
+      --surface-2: #1b273b;
+      --surface-3: #0e1624;
+      --border: #243045;
+      --text: #f3f6fb;
+      --text-muted: #9aa7bd;
+      --text-dim: #6f7f99;
+      --emerald: #10b981;
+      --emerald-dark: #059669;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --emerald-border: rgba(16, 185, 129, 0.42);
+      --cyan: #38bdf8;
+      --cyan-soft: rgba(56, 189, 248, 0.14);
+      --cyan-border: rgba(56, 189, 248, 0.36);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --amber-border: rgba(245, 158, 11, 0.42);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.14);
+      --rose-border: rgba(251, 113, 133, 0.45);
+      --purple: #c084fc;
+      --purple-soft: rgba(192, 132, 252, 0.15);
+      --purple-border: rgba(192, 132, 252, 0.36);
+      --radius: 16px;
+      --radius-sm: 12px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 16px;
+      line-height: 1.45;
+      min-height: 100%;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg);
+      color: var(--text);
+      min-height: 100%;
+      padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+      overflow-x: hidden;
+    }
+
+    .app-shell {
+      max-width: 560px;
+      margin: 0 auto;
+      width: 100%;
+    }
+
+    /* Sticky Header */
+    .app-header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(11, 17, 27, 0.94);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px 16px;
+    }
+
+    .header-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0;
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+    }
+
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 10px rgba(16, 185, 129, 0.7);
+      flex-shrink: 0;
+    }
+
+    .brand-sub {
+      margin: 2px 0 0 0;
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    .header-pill {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--emerald);
+      white-space: nowrap;
+    }
+
+    /* 7-day strip */
+    .day-strip {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 5px;
+      margin-top: 10px;
+    }
+
+    .day-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+      border-radius: 12px;
+      padding: 6px 2px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      cursor: pointer;
+      font-family: inherit;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
+      position: relative;
+    }
+
+    .day-btn.active {
+      background: var(--emerald-soft);
+      border-color: var(--emerald);
+      color: #ffffff;
+    }
+
+    .day-btn.is-today:not(.active) {
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+
+    .day-icon {
+      font-size: 11px;
+      line-height: 1;
+    }
+
+    .day-letter {
+      font-size: 11.5px;
+      font-weight: 800;
+    }
+
+    .day-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--surface-2);
+    }
+
+    .day-dot.partial { background: var(--amber); }
+    .day-dot.full { background: var(--emerald); }
+
+    /* Main container */
+    .main-area {
+      padding: 14px 16px 22px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px;
+    }
+
+    .card-emerald {
+      border-color: var(--emerald-border);
+    }
+
+    .card-alert {
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      color: #fde68a;
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      font-size: 12.5px;
+      line-height: 1.48;
+      font-weight: 500;
+    }
+
+    .card-error {
+      background: var(--rose-soft);
+      border: 1px solid var(--rose-border);
+      color: #fecdd3;
+      border-radius: var(--radius-sm);
+      padding: 11px 13px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      word-break: break-word;
+    }
+
+    .card-success {
+      background: var(--emerald-soft);
+      border: 1px solid var(--emerald-border);
+      color: #d1fae5;
+      border-radius: var(--radius-sm);
+      padding: 11px 13px;
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+
+    .row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .day-title {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 800;
+      color: #ffffff;
+      letter-spacing: -0.01em;
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: 15.5px;
+      font-weight: 800;
+      color: #ffffff;
+    }
+
+    .muted-xs {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin: 2px 0 0 0;
+    }
+
+    .section-kicker {
+      font-size: 11px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin: 0 0 10px 0;
+    }
+
+    .workout-tag {
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    .tag-run { background: var(--cyan-soft); color: #7dd3fc; border-color: var(--cyan-border); }
+    .tag-gym { background: var(--purple-soft); color: #e9d5ff; border-color: var(--purple-border); }
+    .tag-pool { background: var(--emerald-soft); color: #6ee7b7; border-color: var(--emerald-border); }
+    .tag-rest { background: var(--surface-2); color: #cbd5e1; border-color: var(--border); }
+
+    .model-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      color: #93c5fd;
+    }
+
+    /* Progress bars */
+    .progress-group {
+      margin-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .progress-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 5px;
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 10px;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    .fill-emerald { background: var(--emerald); }
+    .fill-amber { background: var(--amber); }
+    .fill-cyan { background: var(--cyan); }
+
+    .text-emerald { color: var(--emerald); }
+    .text-cyan { color: var(--cyan); }
+    .text-amber { color: var(--amber); }
+    .text-rose { color: var(--rose); }
+
+    /* Meal cards */
+    .meal-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .meal-card.done {
+      border-color: var(--emerald-border);
+      background: rgba(19, 28, 43, 0.72);
+    }
+
+    .meal-top {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+    }
+
+    .check-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 9px;
+      border: 2px solid #475569;
+      background: var(--surface-3);
+      color: transparent;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+      font-weight: 900;
+      flex-shrink: 0;
+      cursor: pointer;
+      margin-top: 1px;
+      padding: 0;
+    }
+
+    .check-btn.checked {
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: #042217;
+    }
+
+    .meal-body {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .meal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .meal-title {
+      font-size: 14px;
+      font-weight: 800;
+      color: #ffffff;
+      margin: 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .meal-card.done .meal-title {
+      text-decoration: line-through;
+      color: var(--text-muted);
+    }
+
+    .alt-badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--cyan-soft);
+      color: #7dd3fc;
+    }
+
+    .meal-macros {
+      font-size: 11.5px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .meal-name {
+      font-size: 13px;
+      font-weight: 700;
+      color: #e5ecf6;
+      margin: 5px 0 3px 0;
+    }
+
+    .meal-items {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      margin: 0;
+      line-height: 1.45;
+    }
+
+    .meal-footer {
+      margin-top: 10px;
+      padding-top: 9px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .meal-prep {
+      font-size: 11.5px;
+      color: var(--text-dim);
+      margin: 0;
+      flex: 1;
+    }
+
+    /* Buttons */
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 8px 12px;
+      border-radius: 10px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: transform 0.1s, opacity 0.15s;
+    }
+
+    .btn:active { transform: scale(0.97); }
+
+    .btn-primary {
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: #042519;
+      font-weight: 800;
+    }
+
+    .btn-primary:disabled {
+      background: var(--surface-2);
+      border-color: var(--border);
+      color: var(--text-dim);
+      cursor: not-allowed;
+      opacity: 0.7;
+    }
+
+    .btn-secondary {
+      background: var(--surface-3);
+      border-color: #32425e;
+      color: #e2e8f0;
+    }
+
+    .btn-full {
+      width: 100%;
+      padding: 12px 14px;
+      font-size: 13.5px;
+    }
+
+    .btn-danger-ghost {
+      background: transparent;
+      border-color: var(--border);
+      color: var(--text-muted);
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+
+    .btn-danger-ghost:active {
+      background: var(--rose-soft);
+      color: var(--rose);
+    }
+
+    /* Supplements */
+    .supp-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+
+    .supp-chip {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      color: var(--text);
+      border-radius: 12px;
+      padding: 9px 11px;
+      text-align: left;
+      cursor: pointer;
+      font-family: inherit;
+    }
+
+    .supp-chip.done {
+      background: var(--emerald-soft);
+      border-color: var(--emerald-border);
+      color: #a7f3d0;
+    }
+
+    .supp-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 700;
+      gap: 6px;
+    }
+
+    .supp-sub {
+      display: block;
+      font-size: 10.5px;
+      color: var(--text-dim);
+      margin-top: 2px;
+    }
+
+    .supp-chip.done .supp-sub {
+      color: rgba(167, 243, 208, 0.78);
+    }
+
+    /* Extras & list items */
+    .extra-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-top: 8px;
+    }
+
+    .extra-name {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #ffffff;
+      margin: 0;
+    }
+
+    .extra-meta {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin: 2px 0 0 0;
+    }
+
+    /* Inventory */
+    .inv-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-top: 10px;
+    }
+
+    .inv-row {
+      width: 100%;
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      color: var(--text);
+      border-radius: 11px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      font-family: inherit;
+      text-align: left;
+    }
+
+    .inv-row.checked {
+      opacity: 0.52;
+    }
+
+    .inv-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .inv-box {
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      border: 1.5px solid #475569;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 900;
+      color: transparent;
+      flex-shrink: 0;
+    }
+
+    .inv-row.checked .inv-box {
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: #042519;
+    }
+
+    .inv-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .inv-row.checked .inv-name {
+      text-decoration: line-through;
+      color: var(--text-dim);
+    }
+
+    .inv-qty {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* Forms & Inputs */
+    .field-label {
+      display: block;
+      font-size: 11px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    .input, .select {
+      width: 100%;
+      background: var(--surface-3);
+      border: 1px solid #32425e;
+      color: #ffffff;
+      border-radius: 11px;
+      padding: 11px 12px;
+      font-size: 13.5px;
+      font-family: inherit;
+      font-weight: 600;
+      outline: none;
+    }
+
+    .input:focus, .select:focus {
+      border-color: var(--emerald);
+    }
+
+    .form-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .stat-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+
+    .stat-grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+
+    .stat-box {
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 6px;
+      text-align: center;
+    }
+
+    .stat-box-label {
+      font-size: 10px;
+      font-weight: 800;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      display: block;
+    }
+
+    .stat-box-val {
+      font-size: 17px;
+      font-weight: 800;
+      margin-top: 2px;
+      display: block;
+    }
+
+    /* Builder row */
+    .builder-row {
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .stepper {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .step-btn {
+      width: 34px;
+      height: 36px;
+      border-radius: 9px;
+      border: 1px solid #32425e;
+      background: var(--surface-2);
+      color: #ffffff;
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    /* Scanner */
+    .photo-actions {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+
+    .photo-tile {
+      appearance: none;
+      border-radius: 14px;
+      padding: 18px 10px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      font-family: inherit;
+    }
+
+    .photo-tile-primary {
+      background: var(--emerald-soft);
+      border: 1px solid var(--emerald-border);
+      color: #6ee7b7;
+    }
+
+    .photo-tile-secondary {
+      background: var(--surface-3);
+      border: 1px solid #32425e;
+      color: var(--text);
+    }
+
+    .preview-wrap {
+      position: relative;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid #32425e;
+      background: #05080f;
+    }
+
+    .preview-wrap img {
+      display: block;
+      width: 100%;
+      max-height: 260px;
+      object-fit: cover;
+    }
+
+    .preview-change-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(11, 17, 27, 0.88);
+      color: #ffffff;
+      border: 1px solid #475569;
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .spinner {
+      width: 15px;
+      height: 15px;
+      border: 2px solid rgba(4, 37, 25, 0.25);
+      border-top-color: #042519;
+      border-radius: 50%;
+      display: inline-block;
+      animation: spin 0.75s linear infinite;
+    }
+
+    .spinner-light {
+      width: 14px;
+      height: 14px;
+      border: 2px solid rgba(255, 255, 255, 0.25);
+      border-top-color: #ffffff;
+      border-radius: 50%;
+      display: inline-block;
+      animation: spin 0.75s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .hidden-input {
+      display: none;
+    }
+
+    /* Bottom Navigation */
+    .bottom-nav {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 40;
+      background: rgba(11, 17, 27, 0.96);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
+      border-top: 1px solid var(--border);
+      padding: 8px 8px calc(8px + env(safe-area-inset-bottom, 0px)) 8px;
+    }
+
+    .bottom-nav-inner {
+      max-width: 560px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+    }
+
+    .nav-btn {
+      appearance: none;
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      font-family: inherit;
+      padding: 6px 4px;
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      cursor: pointer;
+    }
+
+    .nav-btn.active {
+      color: var(--emerald);
+      background: var(--emerald-soft);
+    }
+
+    .nav-icon {
+      font-size: 18px;
+      line-height: 1;
+    }
+
+    .nav-label {
+      font-size: 10.5px;
+      font-weight: 700;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+      transform: translateX(-50%) translateY(10px);
+      background: #1b273b;
+      color: #ffffff;
+      border: 1px solid #3c4f70;
+      padding: 9px 16px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 700;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s, transform 0.2s;
+      z-index: 50;
+      max-width: 90vw;
+      text-align: center;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    .chart-box {
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+      margin-top: 6px;
+    }
+
+    .stack-xs { display: flex; flex-direction: column; gap: 6px; }
+    .stack-sm { display: flex; flex-direction: column; gap: 10px; }
+    .stack-md { display: flex; flex-direction: column; gap: 14px; }
+    .mt-8 { margin-top: 8px; }
+    .mt-12 { margin-top: 12px; }
+    .center-text { text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="header-top">
+        <div>
+          <h1 class="brand"><span class="brand-dot"></span>Menú Semanal · 2.150 kcal</h1>
+          <p class="brand-sub">Meta 90,5 kg → 75,0 kg · Objetivo 150 g proteína/día</p>
+        </div>
+        <span id="header-pill" class="header-pill">Hoy</span>
+      </div>
+      <div id="day-strip" class="day-strip"></div>
+    </header>
+
+    <main id="main-content" class="main-area"></main>
+  </div>
+
+  <!-- Canvas oculto para compresión de fotos en iOS -->
+  <canvas id="compress-canvas" style="display:none;"></canvas>
+
+  <div id="toast" class="toast" role="status" aria-live="polite">Guardado</div>
+
+  <nav class="bottom-nav" aria-label="Navegación principal">
+    <div class="bottom-nav-inner">
+      <button type="button" class="nav-btn active" data-tab="menu">
+        <span class="nav-icon">📋</span>
+        <span class="nav-label">Menú</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="nevera">
+        <span class="nav-icon">🧊</span>
+        <span class="nav-label">Nevera</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="improvisar">
+        <span class="nav-icon">⚡</span>
+        <span class="nav-label">Improvisar</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="escaner">
+        <span class="nav-icon">📸</span>
+        <span class="nav-label">Escáner IA</span>
+      </button>
+    </div>
+  </nav>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // =========================================================================
+      // 1. ALMACENAMIENTO SEGURO (compatibilidad total con Sitecase iOS WebView)
+      // =========================================================================
+      var memoryStore = {};
+      var STORAGE_KEY = 'menuSemanalDeficit2150_v2';
+      var API_KEY_STORAGE = 'menuSemanalGeminiApiKey_v2';
+
+      function safeGetItem(key) {
+        try {
+          var v = window.localStorage.getItem(key);
+          if (v !== null && v !== undefined) return v;
+        } catch (e) {
+          // Fallback silencioso a memoria si Sitecase restringe storage
+        }
+        return Object.prototype.hasOwnProperty.call(memoryStore, key) ? memoryStore[key] : null;
+      }
+
+      function safeSetItem(key, val) {
+        memoryStore[key] = val;
+        try {
+          window.localStorage.setItem(key, val);
+        } catch (e) {
+          // Respaldo en memoria activo
+        }
+      }
+
+      function getTodayIndex() {
+        var jsDay = new Date().getDay(); // 0=Dom, 1=Lun ... 6=Sab
+        return jsDay === 0 ? 6 : jsDay - 1;
+      }
+
+      function getTodayDateISO() {
+        var d = new Date();
+        var y = d.getFullYear();
+        var m = String(d.getMonth() + 1).padStart(2, '0');
+        var day = String(d.getDate()).padStart(2, '0');
+        return y + '-' + m + '-' + day;
+      }
+
+      function formatShortDate(isoOrStr) {
+        if (!isoOrStr) return '';
+        if (isoOrStr.indexOf('-') !== -1) {
+          var parts = isoOrStr.split('-');
+          if (parts.length === 3) return parts[2] + '/' + parts[1];
+        }
+        return isoOrStr;
+      }
+
+      // =========================================================================
+      // 2. PLAN SEMANAL COMPLETO (7 días × 4 comidas × 3 opciones equivalentes)
+      // =========================================================================
+      var WEEKLY_MENU = [
+        {
+          id: 'lun',
+          letter: 'L',
+          short: 'Lun',
+          label: 'Lunes',
+          workout: 'Carrera en el Turia',
+          workoutIcon: '🏃',
+          tagClass: 'tag-run',
+          alert: '🥩 Hoy toca aprovechar el lomo de cerdo descongelado (mitad de bandeja) y la carne picada. Esta noche baja 1 hamburguesa del congelador para el martes.',
+          meals: [
+            {
+              key: 'desayuno',
+              title: 'Desayuno',
+              icon: '☕',
+              options: [
+                {
+                  name: 'Tostada integral + aguacate + huevo + queso Burgos',
+                  kcal: 530,
+                  prot: 28,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero (50 g) + ½ aguacate + 2 cubitos queso de Burgos + 1 huevo duro + 1 kiwi.',
+                  prep: 'Tuesta el pan y monta encima aguacate, queso de Burgos y huevo con sal y pimienta.'
+                },
+                {
+                  name: 'Tostada pollo 95% + huevo plancha + aguacate',
+                  kcal: 535,
+                  prot: 31,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero (50 g) + 50 g pechuga pollo 95% + 1 huevo a la plancha + ½ aguacate.',
+                  prep: 'Extra de proteína matinal en 3 minutos.'
+                },
+                {
+                  name: 'Panes sésamo + 2 huevos revueltos + kiwi',
+                  kcal: 520,
+                  prot: 27,
+                  items: 'Café con leche y poca panela + 2 panes crujientes con sésamo + revuelto de 2 huevos con 1 cubito queso de Burgos + ½ aguacate + 1 kiwi.',
+                  prep: 'Revuelto rápido en sartén antiadherente.'
+                }
+              ]
+            },
+            {
+              key: 'comida',
+              title: 'Comida',
+              icon: '🥩',
+              options: [
+                {
+                  name: 'Lomo de cerdo + boniato micro + pisto',
+                  kcal: 680,
+                  prot: 56,
+                  items: '260 g lomo de cerdo a la plancha + 250 g boniato al microondas + 180 g pisto congelado salteado.',
+                  prep: 'Lomo vuelta y vuelta a fuego fuerte (2 min/lado); boniato pinchado 7 min al micro.'
+                },
+                {
+                  name: 'Pechuga de pollo + boniato + espinacas',
+                  kcal: 660,
+                  prot: 57,
+                  items: '240 g pechuga de pollo a la plancha + 250 g boniato al microondas + 100 g espinacas salteadas con limón + 1 cdta AOVE.',
+                  prep: 'Saltea las espinacas en la misma sartén del pollo.'
+                },
+                {
+                  name: 'Contramuslos + boniato + canónigos y tomate',
+                  kcal: 685,
+                  prot: 53,
+                  items: '250 g contramuslo de pollo (Air Fryer/plancha) + 220 g boniato al microondas + 50 g canónigos y 1 tomate con limón.',
+                  prep: 'Air Fryer 14 min a 200 °C mientras se cocina el boniato.'
+                }
+              ]
+            },
+            {
+              key: 'merienda',
+              title: 'Merienda',
+              icon: '🥣',
+              options: [
+                {
+                  name: 'Yogur + crema cacahuete + uvas + queso Burgos',
+                  kcal: 270,
+                  prot: 16,
+                  items: '1 yogur natural + 12 g crema de cacahuete + 130 g uvas sin pepitas + 1 cubito queso de Burgos.',
+                  prep: 'Combustible limpio antes o después de rodar en el Turia.'
+                },
+                {
+                  name: 'Yogur + pera + nueces + queso Burgos',
+                  kcal: 275,
+                  prot: 16,
+                  items: '1 yogur natural + 1 pera (180 g) + 12 g nueces + 1 cubito queso de Burgos.',
+                  prep: 'Sin cocinado, listo en 1 minuto.'
+                },
+                {
+                  name: 'Panes sésamo + pollo 95% + kiwi',
+                  kcal: 265,
+                  prot: 18,
+                  items: '2 panes crujientes con sésamo + 50 g pechuga pollo 95% + 1 kiwi + 1 yogur natural.',
+                  prep: 'Alternativa salada alta en proteína.'
+                }
+              ]
+            },
+            {
+              key: 'cena',
+              title: 'Cena',
+              icon: '🍳',
+              options: [
+                {
+                  name: 'Carne picada + pisto + huevo plancha + zanahoria',
+                  kcal: 670,
+                  prot: 54,
+                  items: '220 g carne picada vacuno + 200 g pisto congelado + 1 huevo a la plancha + 100 g zanahoria en bastones.',
+                  prep: 'Dora la carne a fuego fuerte, añade el pisto tapado 8 min y corona con el huevo.'
+                },
+                {
+                  name: 'Tortilla 3 huevos + pollo ahumado 93% + mozzarella',
+                  kcal: 655,
+                  prot: 55,
+                  items: 'Tortilla de 3 huevos con 75 g pechuga ahumada 93% + 70 g mozzarella + 1 tomate y 50 g canónigos con limón.',
+                  prep: 'Cena ultrarrápida en 5 minutos.'
+                },
+                {
+                  name: 'Pechuga de pollo + pisto + mozzarella fundida',
+                  kcal: 660,
+                  prot: 58,
+                  items: '220 g pechuga de pollo a la plancha + 200 g pisto congelado + 70 g mozzarella + 100 g zanahoria.',
+                  prep: 'Funde la mozzarella sobre el pisto caliente al apagar el fuego.'
+                }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'mar',
+          letter: 'M',
+          short: 'Mar',
+          label: 'Martes',
+          workout: 'Fuerza en el Gym',
+          workoutIcon: '🏋️',
+          tagClass: 'tag-gym',
+          alert: '🏋️ Día de fuerza y dominadas: buena carga de boniato al mediodía y cena contundente con la hamburguesa de vaca madurada.',
+          meals: [
+            {
+              key: 'desayuno',
+              title: 'Desayuno',
+              icon: '🍳',
+              options: [
+                {
+                  name: 'Tostada integral + aguacate + 2 huevos + queso',
+                  kcal: 540,
+                  prot: 29,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero (50 g) + ½ aguacate + 2 huevos revueltos + 1 cubito queso de Burgos.',
+                  prep: 'Revuelto jugoso en 3 min sobre la tostada con aguacate.'
+                },
+                {
+                  name: 'Panes sésamo + pollo ahumado 93% + 2 huevos',
+                  kcal: 530,
+                  prot: 33,
+                  items: 'Café con leche y poca panela + 2 panes crujientes con sésamo + 50 g pechuga ahumada 93% + 2 huevos a la plancha + 1 kiwi.',
+                  prep: 'Desayuno muy proteico para día de gimnasio.'
+                },
+                {
+                  name: 'Tostada integral + queso Burgos + aguacate + pera',
+                  kcal: 525,
+                  prot: 26,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero + 2 cubitos queso Burgos + ½ aguacate + 1 huevo duro + 1 pera.',
+                  prep: 'Montaje directo sin encender fuego.'
+                }
+              ]
+            },
+            {
+              key: 'comida',
+              title: 'Comida',
+              icon: '🥩',
+              options: [
+                {
+                  name: 'Lomo de cerdo + boniato + mazorca + tomate',
+                  kcal: 690,
+                  prot: 56,
+                  items: '270 g lomo de cerdo a la plancha + 200 g boniato al microondas + ½ mazorca natural + 1 tomate con sal y limón.',
+                  prep: 'Buena energía pre-entreno para tirar fuerte en el gym.'
+                },
+                {
+                  name: 'Contramuslo de pollo + boniato + zanahoria',
+                  kcal: 685,
+                  prot: 54,
+                  items: '260 g contramuslo de pollo (Air Fryer/plancha) + 230 g boniato al microondas + 100 g zanahoria.',
+                  prep: 'Air Fryer 14 min a 200 °C y boniato 7 min al micro.'
+                },
+                {
+                  name: 'Pechuga de pollo + boniato + pisto',
+                  kcal: 675,
+                  prot: 57,
+                  items: '240 g pechuga de pollo a la plancha + 250 g boniato al microondas + 180 g pisto congelado.',
+                  prep: 'Plancha rápida y pisto en sartén tapada.'
+                }
+              ]
+            },
+            {
+              key: 'merienda',
+              title: 'Merienda (post-gym)',
+              icon: '💪',
+              options: [
+                {
+                  name: 'Yogur + cacahuete + pera + pollo 95%',
+                  kcal: 280,
+                  prot: 20,
+                  items: '1 yogur natural + 10 g crema de cacahuete + 1 pera + 50 g pechuga pollo 95%.',
+                  prep: 'Recuperación muscular rápida tras las pesas.'
+                },
+                {
+                  name: 'Yogur + uvas + queso Burgos + cacahuete',
+                  kcal: 285,
+                  prot: 18,
+                  items: '1 yogur natural + 140 g uvas sin pepitas + 2 cubitos queso de Burgos + 10 g crema de cacahuete.',
+                  prep: 'Hidratos rápidos y proteína láctea.'
+                },
+                {
+                  name: 'Panes sésamo + pollo ahumado 93% + yogur',
+                  kcal: 275,
+                  prot: 22,
+                  items: '2 panes crujientes con sésamo + 50 g pechuga ahumada 93% + 1 yogur natural + 1 kiwi.',
+                  prep: 'Listo en 1 minuto al llegar del gym.'
+                }
+              ]
+            },
+            {
+              key: 'cena',
+              title: 'Cena',
+              icon: '🍔',
+              options: [
+                {
+                  name: 'Burger vaca madurada + 2 huevos + ensalada mozzarella',
+                  kcal: 650,
+                  prot: 52,
+                  items: '1 hamburguesa vaca madurada Mercadona (180 g) + 2 huevos a la plancha + 1 tomate, zanahoria y 50 g mozzarella.',
+                  prep: 'Plancha bien caliente 3 min/lado para la burger y 2 huevos.'
+                },
+                {
+                  name: 'Carne picada + pisto + mozzarella fundida',
+                  kcal: 655,
+                  prot: 54,
+                  items: '220 g carne picada vacuno + 200 g pisto congelado + 60 g mozzarella fundida encima.',
+                  prep: 'Todo en una sola sartén en 10 minutos.'
+                },
+                {
+                  name: 'Salmón + pisto + huevo duro + canónigos',
+                  kcal: 660,
+                  prot: 51,
+                  items: '200 g salmón fresco + 180 g pisto congelado + 1 huevo duro + 50 g canónigos con limón.',
+                  prep: 'Salmón 10 min en Air Fryer sin añadir aceite.'
+                }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'mie',
+          letter: 'X',
+          short: 'Mié',
+          label: 'Miércoles',
+          workout: 'Carrera en el Turia',
+          workoutIcon: '🏃',
+          tagClass: 'tag-run',
+          alert: '⚠️ Prioridad nevera: congela 1 bandeja de pechuga (570 g), 1 de contramuslo (550 g) y 500 g de carne picada. Consume hoy 200 g de salmón fresco.',
+          meals: [
+            {
+              key: 'desayuno',
+              title: 'Desayuno',
+              icon: '☕',
+              options: [
+                {
+                  name: 'Tostada integral completa + aguacate + huevo + kiwi',
+                  kcal: 530,
+                  prot: 27,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero (50 g) + ½ aguacate + 2 cubitos queso de Burgos + 1 huevo duro + 1 kiwi.',
+                  prep: 'Tuesta el pan y monta aguacate, queso y huevo con sal y pimienta.'
+                },
+                {
+                  name: 'Panes sésamo + pollo 95% + huevo + aguacate',
+                  kcal: 520,
+                  prot: 30,
+                  items: 'Café con leche y poca panela + 2 panes crujientes sésamo + 50 g pechuga pollo 95% + 1 huevo + ½ aguacate + 1 kiwi.',
+                  prep: 'Montaje directo en 2 minutos.'
+                },
+                {
+                  name: 'Revuelto 2 huevos con espinacas + pan integral',
+                  kcal: 535,
+                  prot: 29,
+                  items: 'Café con leche y poca panela + 2 huevos revueltos con 75 g espinacas + 1 rebanada pan integral casero + ½ aguacate + 1 cubito queso Burgos.',
+                  prep: 'Saltea las espinacas 1 min y cuaja los huevos.'
+                }
+              ]
+            },
+            {
+              key: 'comida',
+              title: 'Comida',
+              icon: '🍗',
+              options: [
+                {
+                  name: 'Pechuga de pollo + boniato micro + espinacas',
+                  kcal: 650,
+                  prot: 56,
+                  items: '230 g pechuga de pollo a la plancha + 250 g boniato al microondas + 100 g espinacas salteadas con limón + 1 cdta AOVE.',
+                  prep: 'Pincha el boniato 7 min al micro; haz la pechuga y saltea las espinacas en la misma sartén.'
+                },
+                {
+                  name: 'Contramuslo + boniato + canónigos y tomate',
+                  kcal: 665,
+                  prot: 53,
+                  items: '240 g contramuslo de pollo (plancha/Air Fryer) + 220 g boniato al microondas + 50 g canónigos y 1 tomate con limón.',
+                  prep: 'Air Fryer 13-14 min a 200 °C mientras se hace el boniato.'
+                },
+                {
+                  name: 'Carne picada + boniato + pisto',
+                  kcal: 660,
+                  prot: 54,
+                  items: '220 g carne picada vacuno salteada + 200 g boniato al microondas + 180 g pisto congelado.',
+                  prep: 'Dora la carne y añade el pisto tapado 8 min.'
+                }
+              ]
+            },
+            {
+              key: 'merienda',
+              title: 'Merienda',
+              icon: '🥣',
+              options: [
+                {
+                  name: 'Yogur + crema de cacahuete + pera + queso Burgos',
+                  kcal: 280,
+                  prot: 16,
+                  items: '1 yogur natural + 12 g crema de cacahuete + 1 pera + 1 cubito queso de Burgos.',
+                  prep: 'Mezcla la crema de cacahuete en el yogur y acompaña con la pera.'
+                },
+                {
+                  name: 'Yogur + uvas + 2 cubitos queso de Burgos',
+                  kcal: 265,
+                  prot: 18,
+                  items: '1 yogur natural + 150 g uvas sin pepitas + 2 cubitos queso de Burgos + 8 g nueces.',
+                  prep: 'Directo de la nevera, ideal pre-carrera.'
+                },
+                {
+                  name: 'Yogur + pollo 95% + kiwi + nueces',
+                  kcal: 275,
+                  prot: 19,
+                  items: '1 yogur natural + 50 g pechuga pollo 95% + 1 kiwi + 12 g nueces.',
+                  prep: 'Equilibrada y saciante sin cocinar.'
+                }
+              ]
+            },
+            {
+              key: 'cena',
+              title: 'Cena',
+              icon: '🐟',
+              options: [
+                {
+                  name: 'Salmón + pisto + ensalada canónigos con huevo',
+                  kcal: 690,
+                  prot: 53,
+                  items: '200 g salmón fresco (plancha/Air Fryer sin aceite extra) + 200 g pisto congelado + 50 g canónigos, 1 tomate y 1 huevo duro.',
+                  prep: 'Pisto directo congelado a sartén tapada (8 min); salmón 10 min en Air Fryer a 190 °C.'
+                },
+                {
+                  name: 'Salmón + espinacas + tomate y mozzarella',
+                  kcal: 685,
+                  prot: 54,
+                  items: '200 g salmón fresco + 100 g espinacas salteadas con limón + 1 tomate en rodajas con 60 g mozzarella.',
+                  prep: 'Salmón a la plancha o Air Fryer con guarnición fresca.'
+                },
+                {
+                  name: 'Pechuga de pollo + pisto + 2 huevos plancha',
+                  kcal: 675,
+                  prot: 58,
+                  items: '200 g pechuga de pollo a la plancha + 200 g pisto congelado + 2 huevos a la plancha.',
+                  prep: 'Opción alternativa si prefieres guardar el salmón para mañana.'
+                }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'jue',
+          letter: 'J',
+          short: 'Jue',
+          label: 'Jueves',
+          workout: 'Fuerza en el Gym',
+          workoutIcon: '🏋️',
+          tagClass: 'tag-gym',
+          alert: '🐟 Hoy terminamos los últimos 200 g de salmón fresco (dentro de las 48 h). Buena carga proteica para rendir en pesas y dominadas.',
+          meals: [
+            {
+              key: 'desayuno',
+              title: 'Desayuno',
+              icon: '🍳',
+              options: [
+                {
+                  name: 'Revuelto 2 huevos con espinacas + pan integral',
+                  kcal: 540,
+                  prot: 30,
+                  items: 'Café con leche y poca panela + revuelto de 2 huevos con 75 g espinacas + 1 rebanada pan integral casero + ½ aguacate + 1 cubito queso Burgos.',
+                  prep: 'Saltea espinacas 1 min, añade los 2 huevos batidos y remueve.'
+                },
+                {
+                  name: 'Tostada pollo ahumado 93% + aguacate + huevo duro',
+                  kcal: 535,
+                  prot: 32,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero + 75 g pechuga ahumada 93% + ½ aguacate + 1 huevo duro.',
+                  prep: 'Montaje rápido en frío sobre pan tostado.'
+                },
+                {
+                  name: 'Panes sésamo + 2 huevos + queso Burgos + kiwi',
+                  kcal: 525,
+                  prot: 28,
+                  items: 'Café con leche y poca panela + 2 panes crujientes sésamo + 2 huevos plancha + 2 cubitos queso Burgos + ½ aguacate + 1 kiwi.',
+                  prep: 'Alternativa crujiente en 4 minutos.'
+                }
+              ]
+            },
+            {
+              key: 'comida',
+              title: 'Comida',
+              icon: '🥩',
+              options: [
+                {
+                  name: 'Carne picada con pisto + boniato micro',
+                  kcal: 660,
+                  prot: 54,
+                  items: '220 g carne picada vacuno salteada con 250 g pisto congelado + 200 g boniato al microondas.',
+                  prep: 'Dora la carne a fuego fuerte, añade pisto congelado y tapa 8 min.'
+                },
+                {
+                  name: 'Pechuga de pollo + boniato + tomate y zanahoria',
+                  kcal: 650,
+                  prot: 57,
+                  items: '240 g pechuga de pollo a la plancha + 250 g boniato al microondas + 1 tomate y 100 g zanahoria con limón.',
+                  prep: 'Plancha rápida y boniato 7 min al micro.'
+                },
+                {
+                  name: 'Contramuslos + boniato + mazorca',
+                  kcal: 675,
+                  prot: 53,
+                  items: '240 g contramuslo de pollo + 180 g boniato al microondas + ½ mazorca natural.',
+                  prep: 'Buena gasolina pre-entreno de fuerza.'
+                }
+              ]
+            },
+            {
+              key: 'merienda',
+              title: 'Merienda (post-gym)',
+              icon: '💪',
+              options: [
+                {
+                  name: 'Yogur + cacahuete + uvas + pollo 95%',
+                  kcal: 290,
+                  prot: 21,
+                  items: '1 yogur natural + 10 g crema de cacahuete + 130 g uvas sin pepitas + 50 g pechuga pollo 95%.',
+                  prep: 'Post-entreno con hidrato rápido y proteína limpia.'
+                },
+                {
+                  name: 'Panes sésamo + pollo 95% + yogur y pera',
+                  kcal: 295,
+                  prot: 22,
+                  items: '2 panes crujientes sésamo + 50 g pechuga pollo 95% + 1 yogur natural + 1 pera.',
+                  prep: 'Listo en 1 minuto.'
+                },
+                {
+                  name: 'Yogur + 2 cubitos queso Burgos + pera + nueces',
+                  kcal: 280,
+                  prot: 19,
+                  items: '1 yogur natural + 2 cubitos queso de Burgos + 1 pera + 10 g nueces.',
+                  prep: 'Opción 100% dulce sin fiambre.'
+                }
+              ]
+            },
+            {
+              key: 'cena',
+              title: 'Cena',
+              icon: '🐟',
+              options: [
+                {
+                  name: 'Salmón + boniato + tomate con mozzarella',
+                  kcal: 660,
+                  prot: 52,
+                  items: '200 g salmón fresco (Air Fryer/plancha) + 150 g boniato al microondas + 1 tomate en rodajas con 50 g mozzarella y limón.',
+                  prep: 'Salmón 10 min en Air Fryer sin aceite; acompaña con tomate y mozzarella.'
+                },
+                {
+                  name: 'Salmón + pisto + canónigos y queso Burgos',
+                  kcal: 650,
+                  prot: 51,
+                  items: '200 g salmón fresco + 180 g pisto congelado salteado + 50 g canónigos + 1 cubito queso Burgos.',
+                  prep: 'Más ligera en hidratos si llegas con menos hambre.'
+                },
+                {
+                  name: 'Pechuga pollo + ensalada mozzarella + huevo duro',
+                  kcal: 645,
+                  prot: 58,
+                  items: '220 g pechuga de pollo a la plancha + 50 g canónigos, 1 tomate, 60 g mozzarella y 1 huevo duro + 1 cdta AOVE.',
+                  prep: 'Si ya terminaste el salmón el miércoles.'
+                }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'vie',
+          letter: 'V',
+          short: 'Vie',
+          label: 'Viernes',
+          workout: 'Carrera en el Turia',
+          workoutIcon: '🏃',
+          tagClass: 'tag-run',
+          alert: '🍗 Hoy estrenamos los contramuslos frescos. Antes de dormir baja 1 hamburguesa de vaca madurada del congelador para el sábado.',
+          meals: [
+            {
+              key: 'desayuno',
+              title: 'Desayuno',
+              icon: '☕',
+              options: [
+                {
+                  name: 'Tostada pollo ahumado 93% + aguacate + queso + kiwi',
+                  kcal: 520,
+                  prot: 28,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero + 50 g pechuga ahumada 93% + 2 cubitos queso Burgos + ½ aguacate + 1 kiwi.',
+                  prep: 'Tuesta el pan y monta todo en 2 minutos.'
+                },
+                {
+                  name: 'Revuelto 2 huevos + pan integral + aguacate + kiwi',
+                  kcal: 525,
+                  prot: 26,
+                  items: 'Café con leche y poca panela + revuelto de 2 huevos + 1 rebanada pan integral casero + ½ aguacate + 1 kiwi.',
+                  prep: 'Sartén antiadherente a fuego medio, listo en 3 min.'
+                },
+                {
+                  name: 'Panes sésamo + pollo 95% + huevo duro + pera',
+                  kcal: 510,
+                  prot: 29,
+                  items: 'Café con leche y poca panela + 2 panes crujientes sésamo + 50 g pechuga 95% + 1 huevo duro + ½ aguacate + 1 pera.',
+                  prep: 'Rápido y sin encender fogones.'
+                }
+              ]
+            },
+            {
+              key: 'comida',
+              title: 'Comida',
+              icon: '🍗',
+              options: [
+                {
+                  name: 'Contramuslos + boniato micro + zanahoria',
+                  kcal: 670,
+                  prot: 54,
+                  items: '250 g contramuslo de pollo (Air Fryer/plancha) + 250 g boniato al microondas + 100 g zanahoria en bastones con limón.',
+                  prep: 'Air Fryer 14 min a 200 °C con especias; boniato 7 min al micro.'
+                },
+                {
+                  name: 'Carne picada + boniato + pisto',
+                  kcal: 680,
+                  prot: 55,
+                  items: '230 g carne picada vacuno salteada + 200 g boniato al microondas + 180 g pisto congelado.',
+                  prep: 'Ideal para terminar la carne picada fresca.'
+                },
+                {
+                  name: 'Pechuga de pollo + boniato + mazorca',
+                  kcal: 660,
+                  prot: 56,
+                  items: '230 g pechuga de pollo a la plancha + 200 g boniato al microondas + ½ mazorca natural + 1 tomate.',
+                  prep: 'Marca el pollo y la media mazorca a la plancha.'
+                }
+              ]
+            },
+            {
+              key: 'merienda',
+              title: 'Merienda',
+              icon: '🥜',
+              options: [
+                {
+                  name: 'Yogur + nueces + pera + queso de Burgos',
+                  kcal: 280,
+                  prot: 16,
+                  items: '1 yogur natural + 14 g nueces + 1 pera + 1 cubito queso de Burgos.',
+                  prep: 'Trocea las nueces sobre el yogur.'
+                },
+                {
+                  name: 'Yogur + crema cacahuete + uvas + queso Burgos',
+                  kcal: 275,
+                  prot: 16,
+                  items: '1 yogur natural + 12 g crema de cacahuete + 130 g uvas sin pepitas + 1 cubito queso de Burgos.',
+                  prep: 'Mezcla directa.'
+                },
+                {
+                  name: 'Yogur + pollo ahumado 93% + kiwi + panes sésamo',
+                  kcal: 270,
+                  prot: 20,
+                  items: '1 yogur natural + 50 g pechuga ahumada 93% + 1 kiwi + 1 pan crujiente con sésamo.',
+                  prep: 'Extra de proteína antes o después del Turia.'
+                }
+              ]
+            },
+            {
+              key: 'cena',
+              title: 'Cena',
+              icon: '🥗',
+              options: [
+                {
+                  name: 'Pechuga + ensalada completa + ½ mazorca',
+                  kcal: 680,
+                  prot: 56,
+                  items: '220 g pechuga de pollo a la plancha + 50 g canónigos, 1 tomate, 60 g mozzarella y 1 huevo duro + ½ mazorca natural a la plancha.',
+                  prep: 'Marca la pechuga y la media mazorca a la plancha a la vez.'
+                },
+                {
+                  name: 'Pechuga + pisto + panes sésamo + huevo',
+                  kcal: 670,
+                  prot: 58,
+                  items: '220 g pechuga de pollo a la plancha + 200 g pisto congelado + 1 huevo plancha + 2 panes crujientes sésamo.',
+                  prep: 'Plancha y sartén tapada para el pisto.'
+                },
+                {
+                  name: 'Contramuslos + espinacas + tomate mozzarella',
+                  kcal: 675,
+                  prot: 54,
+                  items: '240 g contramuslo de pollo + 100 g espinacas salteadas + 1 tomate con 60 g mozzarella.',
+                  prep: 'Air Fryer 14 min y ensalada rápida.'
+                }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'sab',
+          letter: 'S',
+          short: 'Sáb',
+          label: 'Sábado',
+          workout: 'Piscina y Sauna',
+          workoutIcon: '🏊',
+          tagClass: 'tag-pool',
+          alert: '🍔 Comida de sábado disfrutona y cuadrada: hamburguesa de vaca madurada Mercadona dentro de tus 2.150 kcal.',
+          meals: [
+            {
+              key: 'desayuno',
+              title: 'Desayuno',
+              icon: '🍳',
+              options: [
+                {
+                  name: '2 huevos plancha + pan integral + aguacate + kiwi',
+                  kcal: 510,
+                  prot: 26,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero + ½ aguacate + 2 huevos a la plancha + 1 kiwi.',
+                  prep: 'Huevos a la plancha en sartén tapada 3 min.'
+                },
+                {
+                  name: 'Panes sésamo + 2 huevos + queso Burgos + pera',
+                  kcal: 505,
+                  prot: 28,
+                  items: 'Café con leche y poca panela + 2 panes crujientes sésamo + 2 cubitos queso Burgos + 2 huevos + 1 pera.',
+                  prep: 'Rápido y saciante antes de la piscina.'
+                },
+                {
+                  name: 'Tostada pollo ahumado 93% + huevo + aguacate',
+                  kcal: 515,
+                  prot: 30,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero + 50 g pechuga ahumada 93% + 1 huevo duro + ½ aguacate.',
+                  prep: 'Montaje directo en 2 minutos.'
+                }
+              ]
+            },
+            {
+              key: 'comida',
+              title: 'Comida',
+              icon: '🍔',
+              options: [
+                {
+                  name: 'Burger vaca madurada + mazorca + boniato',
+                  kcal: 720,
+                  prot: 50,
+                  items: '1 hamburguesa vaca madurada Mercadona (180 g) + 1 mazorca natural + 200 g boniato al microondas + 50 g canónigos y 1 tomate.',
+                  prep: 'Plancha fuerte 3 min/lado; mazorca al micro 3 min o marcada en sartén.'
+                },
+                {
+                  name: 'Contramuslo + boniato + tomate mozzarella',
+                  kcal: 700,
+                  prot: 55,
+                  items: '250 g contramuslo de pollo + 220 g boniato al microondas + 1 tomate con 50 g mozzarella y canónigos.',
+                  prep: 'Air Fryer 14 min y boniato al micro.'
+                },
+                {
+                  name: 'Lomo de cerdo + boniato + pisto',
+                  kcal: 695,
+                  prot: 56,
+                  items: '260 g lomo de cerdo a la plancha + 250 g boniato al microondas + 180 g pisto congelado.',
+                  prep: 'Plancha rápida y pisto salteado.'
+                }
+              ]
+            },
+            {
+              key: 'merienda',
+              title: 'Merienda',
+              icon: '🍇',
+              options: [
+                {
+                  name: 'Yogur + uvas + 2 cubitos queso de Burgos',
+                  kcal: 260,
+                  prot: 18,
+                  items: '1 yogur natural + 140 g uvas sin pepitas + 2 cubitos queso de Burgos + 8 g nueces.',
+                  prep: 'Fresco y ligero tras la piscina y sauna.'
+                },
+                {
+                  name: 'Yogur + pera + crema cacahuete + queso Burgos',
+                  kcal: 270,
+                  prot: 16,
+                  items: '1 yogur natural + 1 pera + 10 g crema de cacahuete + 1 cubito queso de Burgos.',
+                  prep: 'Sin preparación.'
+                },
+                {
+                  name: 'Panes sésamo + pollo 95% + uvas',
+                  kcal: 265,
+                  prot: 19,
+                  items: '2 panes crujientes sésamo + 50 g pechuga pollo 95% + 120 g uvas sin pepitas.',
+                  prep: 'Picoteo controlado de sábado tarde.'
+                }
+              ]
+            },
+            {
+              key: 'cena',
+              title: 'Cena',
+              icon: '🍳',
+              options: [
+                {
+                  name: 'Pechuga de pollo + pisto + huevo plancha',
+                  kcal: 660,
+                  prot: 58,
+                  items: '230 g pechuga de pollo a la plancha + 200 g pisto congelado + 1 huevo a la plancha encima + 50 g canónigos.',
+                  prep: 'Saltea el pisto y pon el huevo coronando el plato.'
+                },
+                {
+                  name: 'Carne picada + pisto + huevo + canónigos',
+                  kcal: 665,
+                  prot: 55,
+                  items: '220 g carne picada vacuno + 200 g pisto congelado + 1 huevo plancha + 50 g canónigos.',
+                  prep: 'Todo en una sartén en 10 minutos.'
+                },
+                {
+                  name: 'Tortilla 3 huevos con espinacas + pollo ahumado 93%',
+                  kcal: 645,
+                  prot: 54,
+                  items: 'Tortilla de 3 huevos con 75 g espinacas y 75 g pechuga ahumada 93% + 60 g mozzarella + 1 tomate.',
+                  prep: 'Cena rápida alta en proteína.'
+                }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'dom',
+          letter: 'D',
+          short: 'Dom',
+          label: 'Domingo',
+          workout: 'Descanso',
+          workoutIcon: '🛌',
+          tagClass: 'tag-rest',
+          alert: '❄️ Antes de acostarte: baja del congelador el lomo de cerdo (560 g) y una bolsa de carne picada a la nevera para tenerlos listos el lunes.',
+          meals: [
+            {
+              key: 'desayuno',
+              title: 'Desayuno',
+              icon: '☕',
+              options: [
+                {
+                  name: 'Tostada pollo 95% + queso Burgos + huevo + pera',
+                  kcal: 510,
+                  prot: 30,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero + 50 g pechuga 95% + 2 cubitos queso Burgos + 1 huevo duro + 1 pera.',
+                  prep: 'Desayuno limpio para día de descanso.'
+                },
+                {
+                  name: 'Revuelto 2 huevos + panes sésamo + aguacate + kiwi',
+                  kcal: 515,
+                  prot: 26,
+                  items: 'Café con leche y poca panela + 2 huevos revueltos + 2 panes crujientes sésamo + ½ aguacate + 1 kiwi.',
+                  prep: 'Listo en 3 minutos.'
+                },
+                {
+                  name: 'Tostada integral + aguacate + 2 huevos plancha',
+                  kcal: 520,
+                  prot: 27,
+                  items: 'Café con leche y poca panela + 1 rebanada pan integral casero + ½ aguacate + 2 huevos a la plancha + 1 kiwi.',
+                  prep: 'Clásico de domingo sin complicaciones.'
+                }
+              ]
+            },
+            {
+              key: 'comida',
+              title: 'Comida',
+              icon: '🍗',
+              options: [
+                {
+                  name: 'Contramuslos + boniato + espinacas y tomate',
+                  kcal: 690,
+                  prot: 54,
+                  items: '250 g contramuslo de pollo (horno/Air Fryer) + 200 g boniato al microondas + 100 g espinacas salteadas + 1 tomate.',
+                  prep: 'Air Fryer 14 min a 200 °C; espinacas 2 min en sartén con limón.'
+                },
+                {
+                  name: 'Pechuga de pollo + boniato + pisto',
+                  kcal: 675,
+                  prot: 57,
+                  items: '240 g pechuga de pollo a la plancha + 250 g boniato al microondas + 180 g pisto congelado.',
+                  prep: 'Plancha y microondas.'
+                },
+                {
+                  name: 'Carne picada + boniato + zanahoria y tomate',
+                  kcal: 685,
+                  prot: 54,
+                  items: '230 g carne picada vacuno salteada con especias + 220 g boniato al microondas + 1 tomate y 100 g zanahoria.',
+                  prep: 'Sartén rápida y boniato al micro.'
+                }
+              ]
+            },
+            {
+              key: 'merienda',
+              title: 'Merienda',
+              icon: '🥜',
+              options: [
+                {
+                  name: 'Yogur + cacahuete + nueces + queso de Burgos',
+                  kcal: 280,
+                  prot: 16,
+                  items: '1 yogur natural + 10 g crema de cacahuete + 12 g nueces + 1 cubito queso de Burgos.',
+                  prep: 'Baja en hidrato y muy saciante para domingo.'
+                },
+                {
+                  name: 'Yogur + uvas + 2 cubitos queso de Burgos',
+                  kcal: 265,
+                  prot: 18,
+                  items: '1 yogur natural + 150 g uvas sin pepitas + 2 cubitos queso de Burgos.',
+                  prep: 'Directo de la nevera.'
+                },
+                {
+                  name: 'Yogur + pera + crema de cacahuete',
+                  kcal: 270,
+                  prot: 14,
+                  items: '1 yogur natural + 1 pera + 15 g crema de cacahuete.',
+                  prep: 'Sencilla y rápida.'
+                }
+              ]
+            },
+            {
+              key: 'cena',
+              title: 'Cena',
+              icon: '🍳',
+              options: [
+                {
+                  name: 'Tortilla pollo ahumado 93% + ensalada mozzarella',
+                  kcal: 660,
+                  prot: 53,
+                  items: 'Tortilla de 2 huevos con 100 g pechuga ahumada 93% + 50 g canónigos, 80 g mozzarella y zanahoria + 2 panes crujientes sésamo.',
+                  prep: 'Trocea el pollo ahumado dentro de los huevos batidos y cuaja la tortilla.'
+                },
+                {
+                  name: 'Carne picada + pisto + huevo plancha',
+                  kcal: 655,
+                  prot: 54,
+                  items: '220 g carne picada vacuno + 200 g pisto congelado + 1 huevo a la plancha.',
+                  prep: 'Una sola sartén en 10 minutos.'
+                },
+                {
+                  name: 'Pechuga de pollo + espinacas + mozzarella + pan sésamo',
+                  kcal: 650,
+                  prot: 58,
+                  items: '220 g pechuga de pollo a la plancha + 100 g espinacas + 60 g mozzarella + 2 panes crujientes sésamo.',
+                  prep: 'Cena ligera para cerrar la semana en déficit.'
+                }
+              ]
+            }
+          ]
+        }
+      ];
+
+      // =========================================================================
+      // 3. SUPLEMENTACIÓN DIARIA
+      // =========================================================================
+      var SUPPLEMENTS = [
+        { id: 'creatina', label: 'Creatina', time: 'Mañana' },
+        { id: 'omega1', label: 'Omega-3 (1ª)', time: 'Comida' },
+        { id: 'omega2', label: 'Omega-3 (2ª)', time: 'Cena' },
+        { id: 'vitd3', label: 'Vitamina D3', time: 'Con comida' },
+        { id: 'espirulina', label: 'Espirulina + B12', time: 'Mañana / Comida' },
+        { id: 'magnesio', label: 'Magnesio', time: 'Noche' }
+      ];
+
+      // =========================================================================
+      // 4. INVENTARIO REAL ORGANIZADO POR CATEGORÍAS EXACTAS
+      // =========================================================================
+      var DEFAULT_INVENTORY = [
+        {
+          id: 'cat_prot_frescas',
+          category: 'Proteínas frescas',
+          badge: 'Prioridad 48 h',
+          items: [
+            { id: 'inv_salmon', name: 'Salmón fresco', qty: '400 g' },
+            { id: 'inv_huevos', name: 'Huevos', qty: '20 uds' },
+            { id: 'inv_contramuslo', name: 'Contramuslo de pollo', qty: '2 bandejas × 550 g' },
+            { id: 'inv_pechuga', name: 'Pechuga de pollo', qty: '2 bandejas × 570 g' },
+            { id: 'inv_picada', name: 'Carne picada de vacuno', qty: '1 kg' },
+            { id: 'inv_pollo95', name: 'Pechuga de pollo 95%', qty: '100 g' },
+            { id: 'inv_ahumado93', name: 'Pechuga de pollo ahumada 93%', qty: '150 g' }
+          ]
+        },
+        {
+          id: 'cat_congelador',
+          category: 'Congelador',
+          badge: 'Sacar noche antes',
+          items: [
+            { id: 'inv_pisto', name: 'Pisto congelado', qty: '2 bolsas × 500 g' },
+            { id: 'inv_lomo', name: 'Lomo de cerdo congelado', qty: '560 g' },
+            { id: 'inv_burgers', name: 'Hamburguesas vaca madurada Mercadona', qty: '2 × 180 g' }
+          ]
+        },
+        {
+          id: 'cat_verduras_fruta',
+          category: 'Verduras y fruta',
+          badge: 'Frescos',
+          items: [
+            { id: 'inv_espinacas', name: 'Espinacas', qty: '275 g' },
+            { id: 'inv_canonigos', name: 'Brotes de canónigos', qty: '2 bolsas × 100 g' },
+            { id: 'inv_boniato', name: 'Boniato microondas', qty: '4 bolsas × 400 g' },
+            { id: 'inv_peras', name: 'Peras', qty: '1 kg' },
+            { id: 'inv_uvas', name: 'Uvas sin pepitas', qty: '1 kg' },
+            { id: 'inv_aguacates', name: 'Aguacates', qty: '4 uds' },
+            { id: 'inv_kiwis', name: 'Kiwis', qty: '4 uds' },
+            { id: 'inv_limones', name: 'Limones', qty: 'Varios' },
+            { id: 'inv_zanahorias', name: 'Zanahorias', qty: '1 kg' },
+            { id: 'inv_mazorcas', name: 'Mazorcas naturales', qty: '2 uds' },
+            { id: 'inv_tomates', name: 'Tomates', qty: '6 uds' }
+          ]
+        },
+        {
+          id: 'cat_lacteos',
+          category: 'Lácteos',
+          badge: 'Nevera',
+          items: [
+            { id: 'inv_mozzarella', name: 'Mozzarella', qty: '4 paquetes × 200 g' },
+            { id: 'inv_yogures', name: 'Yogures naturales', qty: '8 uds' },
+            { id: 'inv_burgos', name: 'Queso de Burgos (cubitos pequeños)', qty: '10 cubitos' }
+          ]
+        },
+        {
+          id: 'cat_despensa',
+          category: 'Despensa y varios',
+          badge: 'Secos',
+          items: [
+            { id: 'inv_pan_int', name: 'Pan integral casero', qty: '1 pieza' },
+            { id: 'inv_pan_sesamo', name: 'Pan crujiente con semillas de sésamo', qty: '2 paquetes × 240 g' },
+            { id: 'inv_panela', name: 'Panela', qty: 'Despensa' },
+            { id: 'inv_nueces', name: 'Nueces', qty: 'Despensa' },
+            { id: 'inv_cacahuete', name: 'Crema de cacahuete', qty: '1 bote' }
+          ]
+        }
+      ];
+
+      // =========================================================================
+      // 5. CATÁLOGO DE INGREDIENTES REALES PARA "IMPROVISAR"
+      // =========================================================================
+      var IMPROVISE_CATALOG = [
+        { id: 'pechuga', label: 'Pechuga de pollo (crudo)', unit: 'g', step: 20, defaultQty: 220, kcalPerUnit: 1.12, protPerUnit: 0.225 },
+        { id: 'contramuslo', label: 'Contramuslo de pollo (crudo)', unit: 'g', step: 20, defaultQty: 250, kcalPerUnit: 1.45, protPerUnit: 0.195 },
+        { id: 'salmon', label: 'Salmón fresco (crudo)', unit: 'g', step: 20, defaultQty: 200, kcalPerUnit: 2.05, protPerUnit: 0.20 },
+        { id: 'picada', label: 'Carne picada vacuno', unit: 'g', step: 20, defaultQty: 220, kcalPerUnit: 1.65, protPerUnit: 0.205 },
+        { id: 'lomo', label: 'Lomo de cerdo (crudo)', unit: 'g', step: 20, defaultQty: 260, kcalPerUnit: 1.36, protPerUnit: 0.21 },
+        { id: 'burger', label: 'Hamburguesa vaca madurada (180 g)', unit: 'ud', step: 1, defaultQty: 1, kcalPerUnit: 388, protPerUnit: 36 },
+        { id: 'huevos', label: 'Huevo mediano/L', unit: 'ud', step: 1, defaultQty: 2, kcalPerUnit: 82, protPerUnit: 7.2 },
+        { id: 'pollo95', label: 'Pechuga pollo 95% / ahumada 93%', unit: 'g', step: 25, defaultQty: 75, kcalPerUnit: 1.05, protPerUnit: 0.21 },
+        { id: 'boniato', label: 'Boniato microondas', unit: 'g', step: 25, defaultQty: 250, kcalPerUnit: 0.86, protPerUnit: 0.016 },
+        { id: 'pan_int', label: 'Pan integral casero (1 rebanada ≈ 50 g)', unit: 'g', step: 10, defaultQty: 50, kcalPerUnit: 2.50, protPerUnit: 0.09 },
+        { id: 'pan_sesamo', label: 'Pan crujiente sésamo (1 ud ≈ 15 g)', unit: 'ud', step: 1, defaultQty: 2, kcalPerUnit: 62, protPerUnit: 1.8 },
+        { id: 'mazorca', label: 'Mazorca natural', unit: 'ud', step: 0.5, defaultQty: 1, kcalPerUnit: 145, protPerUnit: 5.0 },
+        { id: 'pisto', label: 'Pisto congelado', unit: 'g', step: 25, defaultQty: 200, kcalPerUnit: 0.55, protPerUnit: 0.015 },
+        { id: 'espinacas', label: 'Espinacas / Canónigos', unit: 'g', step: 25, defaultQty: 100, kcalPerUnit: 0.23, protPerUnit: 0.028 },
+        { id: 'tomate_zan', label: 'Tomate / Zanahoria', unit: 'g', step: 25, defaultQty: 150, kcalPerUnit: 0.28, protPerUnit: 0.01 },
+        { id: 'mozzarella', label: 'Mozzarella', unit: 'g', step: 10, defaultQty: 60, kcalPerUnit: 2.50, protPerUnit: 0.18 },
+        { id: 'yogur', label: 'Yogur natural (125 g)', unit: 'ud', step: 1, defaultQty: 1, kcalPerUnit: 78, protPerUnit: 4.5 },
+        { id: 'burgos', label: 'Cubito queso de Burgos (~60 g)', unit: 'ud', step: 1, defaultQty: 1, kcalPerUnit: 48, protPerUnit: 6.8 },
+        { id: 'aguacate', label: 'Aguacate (½ ud ≈ 75 g)', unit: 'g', step: 15, defaultQty: 75, kcalPerUnit: 1.60, protPerUnit: 0.02 },
+        { id: 'cacahuete', label: 'Crema de cacahuete', unit: 'g', step: 5, defaultQty: 15, kcalPerUnit: 6.00, protPerUnit: 0.25 },
+        { id: 'nueces', label: 'Nueces', unit: 'g', step: 5, defaultQty: 15, kcalPerUnit: 6.54, protPerUnit: 0.15 },
+        { id: 'pera', label: 'Pera mediana (~180 g)', unit: 'ud', step: 1, defaultQty: 1, kcalPerUnit: 102, protPerUnit: 0.7 },
+        { id: 'uvas', label: 'Uvas sin pepitas', unit: 'g', step: 25, defaultQty: 150, kcalPerUnit: 0.69, protPerUnit: 0.007 },
+        { id: 'kiwi', label: 'Kiwi mediano', unit: 'ud', step: 1, defaultQty: 1, kcalPerUnit: 46, protPerUnit: 0.9 },
+        { id: 'panela', label: 'Panela (1 cdta ≈ 5 g)', unit: 'g', step: 5, defaultQty: 5, kcalPerUnit: 3.80, protPerUnit: 0 }
+      ];
+
+      function findCatalogItem(id) {
+        for (var i = 0; i < IMPROVISE_CATALOG.length; i++) {
+          if (IMPROVISE_CATALOG[i].id === id) return IMPROVISE_CATALOG[i];
+        }
+        return IMPROVISE_CATALOG[0];
+      }
+
+      // =========================================================================
+      // 6. ESTADO GLOBAL PERSISTENTE
+      // =========================================================================
+      function loadState() {
+        var todayIdx = getTodayIndex();
+        var defaults = {
+          activeTab: 'menu',
+          selectedDayIdx: todayIdx,
+          completedMeals: {},
+          mealVariants: {},
+          extraMeals: {},
+          supplements: {},
+          inventoryChecked: {},
+          customInventory: [],
+          builderRows: [
+            { rowId: 'b1', itemId: 'pechuga', qty: 220 },
+            { rowId: 'b2', itemId: 'boniato', qty: 250 },
+            { rowId: 'b3', itemId: 'pisto', qty: 200 }
+          ],
+          weights: [
+            { id: 'w_init', date: getTodayDateISO(), weight: 90.5 }
+          ],
+          scanHistory: [],
+          customApiKey: safeGetItem(API_KEY_STORAGE) || ''
+        };
+
+        try {
+          var raw = safeGetItem(STORAGE_KEY);
+          if (!raw) return defaults;
+          var parsed = JSON.parse(raw);
+          return {
+            activeTab: parsed.activeTab || defaults.activeTab,
+            selectedDayIdx: typeof parsed.selectedDayIdx === 'number' ? parsed.selectedDayIdx : todayIdx,
+            completedMeals: parsed.completedMeals || {},
+            mealVariants: parsed.mealVariants || {},
+            extraMeals: parsed.extraMeals || {},
+            supplements: parsed.supplements || {},
+            inventoryChecked: parsed.inventoryChecked || {},
+            customInventory: Array.isArray(parsed.customInventory) ? parsed.customInventory : [],
+            builderRows: Array.isArray(parsed.builderRows) && parsed.builderRows.length ? parsed.builderRows : defaults.builderRows,
+            weights: Array.isArray(parsed.weights) && parsed.weights.length ? parsed.weights : defaults.weights,
+            scanHistory: Array.isArray(parsed.scanHistory) ? parsed.scanHistory : [],
+            customApiKey: parsed.customApiKey || safeGetItem(API_KEY_STORAGE) || ''
+          };
+        } catch (e) {
+          return defaults;
+        }
+      }
+
+      var state = loadState();
+      var todayIndex = getTodayIndex();
+      var pendingResetDay = false;
+
+      // Estado efímero de sesión para el Escáner IA y Auto-Discovery
+      var scannerState = {
+        previewUrl: null,
+        base64: null,
+        mimeType: 'image/jpeg',
+        note: '',
+        loading: false,
+        testingKey: false,
+        keyTestStatus: null, // { ok: boolean, message: string }
+        error: null,
+        result: null,
+        activeModel: null,
+        cachedModelKey: null,
+        discoveredModels: null
+      };
+
+      function saveState() {
+        try {
+          safeSetItem(STORAGE_KEY, JSON.stringify(state));
+          if (state.customApiKey) {
+            safeSetItem(API_KEY_STORAGE, state.customApiKey);
+          }
+        } catch (e) {
+          // Silencioso
+        }
+      }
+
+      var toastTimer = null;
+      function showToast(msg) {
+        var el = document.getElementById('toast');
+        if (!el) return;
+        el.textContent = msg;
+        el.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          el.classList.remove('show');
+        }, 2100);
+      }
+
+      function escapeHtml(str) {
+        return String(str === null || str === undefined ? '' : str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      // =========================================================================
+      // 7. MOTOR GEMINI API (AUTO-DISCOVERY + FALLBACK ANTI-404 + PARSEO JSON)
+      // =========================================================================
+      var FALLBACK_MODELS = [
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+        'gemini-2.0-flash',
+        'gemini-2.0-flash-lite',
+        'gemini-1.5-flash-latest'
+      ];
+
+      function getActiveApiKey() {
+        var inp = document.getElementById('api-key-input');
+        if (inp && inp.value && inp.value.trim()) {
+          return inp.value.trim();
+        }
+        if (state.customApiKey && state.customApiKey.trim()) {
+          return state.customApiKey.trim();
+        }
+        var stored = safeGetItem(API_KEY_STORAGE);
+        return stored ? stored.trim() : '';
+      }
+
+      function isExcludedModel(name) {
+        var lower = name.toLowerCase();
+        return (
+          lower.indexOf('-tts') !== -1 ||
+          lower.indexOf('tts') !== -1 ||
+          lower.indexOf('-image') !== -1 ||
+          lower.indexOf('image-generation') !== -1 ||
+          lower.indexOf('-audio') !== -1 ||
+          lower.indexOf('native-audio') !== -1 ||
+          lower.indexOf('embedding') !== -1 ||
+          lower.indexOf('aqa') !== -1 ||
+          lower.indexOf('imagen') !== -1 ||
+          lower.indexOf('veo') !== -1
+        );
+      }
+
+      function scoreModel(name) {
+        var lower = name.toLowerCase();
+        if (isExcludedModel(lower)) return 0;
+        if (lower === 'gemini-2.5-flash') return 100;
+        if (lower === 'gemini-2.5-flash-lite') return 90;
+        if (lower.indexOf('gemini-2.5-flash-lite') === 0) return 88;
+        if (lower.indexOf('gemini-2.5-flash') === 0) return 94;
+        if (lower === 'gemini-2.0-flash') return 80;
+        if (lower.indexOf('gemini-2.0-flash-lite') === 0) return 72;
+        if (lower.indexOf('gemini-2.0-flash') === 0) return 76;
+        if (lower.indexOf('gemini') !== -1 && lower.indexOf('flash') !== -1) return 60;
+        if (lower.indexOf('gemini') !== -1) return 40;
+        return 0;
+      }
+
+      function dedupeList(arr) {
+        var seen = {};
+        var out = [];
+        for (var i = 0; i < arr.length; i++) {
+          var item = arr[i];
+          if (item && !seen[item]) {
+            seen[item] = true;
+            out.push(item);
+          }
+        }
+        return out;
+      }
+
+      function extractGoogleError(status, rawText) {
+        var msg = '';
+        try {
+          var parsed = JSON.parse(rawText);
+          if (parsed && parsed.error && parsed.error.message) {
+            msg = parsed.error.message;
+          }
+        } catch (e) {
+          // No era JSON
+        }
+        if (!msg) {
+          msg = rawText ? rawText.slice(0, 260) : 'Respuesta vacía del servidor.';
+        }
+        return {
+          status: status,
+          message: msg,
+          formatted: 'HTTP ' + status + ': ' + msg
+        };
+      }
+
+      function discoverModels(apiKey) {
+        var url = 'https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(apiKey);
+        return fetch(url, { method: 'GET' })
+          .then(function (resp) {
+            return resp.text().then(function (text) {
+              if (!resp.ok) {
+                return { ok: false, models: [], error: extractGoogleError(resp.status, text) };
+              }
+              var data = JSON.parse(text);
+              var rawModels = Array.isArray(data.models) ? data.models : [];
+              var scored = [];
+              for (var i = 0; i < rawModels.length; i++) {
+                var m = rawModels[i];
+                var methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+                if (methods.indexOf('generateContent') === -1) continue;
+                var cleanName = String(m.name || '').replace(/^models\//, '');
+                var sc = scoreModel(cleanName);
+                if (sc > 0) {
+                  scored.push({ name: cleanName, score: sc });
+                }
+              }
+              scored.sort(function (a, b) { return b.score - a.score; });
+              var names = scored.map(function (x) { return x.name; });
+              return { ok: true, models: dedupeList(names), error: null };
+            });
+          })
+          .catch(function (err) {
+            return {
+              ok: false,
+              models: [],
+              error: {
+                status: 0,
+                message: err && err.message ? err.message : 'Error de red al consultar los modelos.',
+                formatted: 'Error de red: ' + (err && err.message ? err.message : 'Sin conexión con Google API.')
+              }
+            };
+          });
+      }
+
+      function buildCandidateOrder(apiKey) {
+        // Si ya tenemos modelo válido cacheado para esta misma clave, lo ponemos primero
+        if (scannerState.activeModel && scannerState.cachedModelKey === apiKey && Array.isArray(scannerState.discoveredModels)) {
+          return Promise.resolve({
+            candidates: dedupeList([scannerState.activeModel].concat(scannerState.discoveredModels, FALLBACK_MODELS)),
+            listError: null
+          });
+        }
+
+        return discoverModels(apiKey).then(function (disc) {
+          if (disc.ok && disc.models.length > 0) {
+            scannerState.discoveredModels = disc.models;
+            scannerState.cachedModelKey = apiKey;
+            return {
+              candidates: dedupeList(disc.models.concat(FALLBACK_MODELS)),
+              listError: null
+            };
+          }
+          return {
+            candidates: FALLBACK_MODELS.slice(),
+            listError: disc.error
+          };
+        });
+      }
+
+      function callGenerateWithFallback(apiKey, payload, forceFreshDiscovery) {
+        if (forceFreshDiscovery) {
+          scannerState.activeModel = null;
+          scannerState.discoveredModels = null;
+        }
+
+        return buildCandidateOrder(apiKey).then(function (info) {
+          var candidates = info.candidates;
+          var lastError = info.listError;
+
+          function tryIndex(idx) {
+            if (idx >= candidates.length) {
+              var finalMsg = lastError ? lastError.formatted : 'No se encontró ningún modelo compatible para esta clave.';
+              return Promise.reject(new Error(finalMsg));
+            }
+
+            var modelName = candidates[idx];
+            var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+              encodeURIComponent(modelName) +
+              ':generateContent?key=' +
+              encodeURIComponent(apiKey);
+
+            return fetch(endpoint, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            }).then(function (resp) {
+              return resp.text().then(function (text) {
+                if (resp.ok) {
+                  scannerState.activeModel = modelName;
+                  scannerState.cachedModelKey = apiKey;
+                  return { model: modelName, data: JSON.parse(text) };
+                }
+
+                var errObj = extractGoogleError(resp.status, text);
+                lastError = errObj;
+
+                // Si es 404 (modelo no encontrado / obsoleto), saltamos al siguiente candidato automáticamente
+                if (resp.status === 404) {
+                  return tryIndex(idx + 1);
+                }
+
+                // Si es 400 por argumento no soportado en un modelo concreto, probamos siguiente si quedan candidatos
+                if (resp.status === 400 && errObj.message.toLowerCase().indexOf('model') !== -1 && idx + 1 < candidates.length) {
+                  return tryIndex(idx + 1);
+                }
+
+                // Para 401/403/429 u otro error definitivo devolvemos el detalle exacto de Google
+                return Promise.reject(new Error(errObj.formatted));
+              });
+            }).catch(function (err) {
+              // Si es un error ya formateado con HTTP, propagamos; si es error de red, devolvemos detalle
+              if (err && err.message && err.message.indexOf('HTTP ') === 0) {
+                throw err;
+              }
+              throw new Error('Error de red (' + modelName + '): ' + (err && err.message ? err.message : 'Fallo de conexión'));
+            });
+          }
+
+          return tryIndex(0);
+        });
+      }
+
+      function parseGeminiJson(rawText) {
+        if (!rawText) throw new Error('Gemini devolvió una respuesta vacía.');
+        var cleaned = String(rawText).trim();
+        // Eliminar bloques ```json ... ``` o ``` ... ```
+        cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+        // Extraer primer objeto JSON si viene acompañado de texto extra
+        var firstBrace = cleaned.indexOf('{');
+        var lastBrace = cleaned.lastIndexOf('}');
+        if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+          cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+        }
+        var obj = JSON.parse(cleaned);
+        if (!obj || typeof obj !== 'object') {
+          throw new Error('El formato JSON devuelto no es un objeto válido.');
+        }
+        return {
+          nombre_plato: String(obj.nombre_plato || 'Plato analizado'),
+          calorias: Math.round(Number(obj.calorias) || 0),
+          proteina_g: Math.round(Number(obj.proteina_g) || 0),
+          hidratos_g: Math.round(Number(obj.hidratos_g) || 0),
+          grasas_g: Math.round(Number(obj.grasas_g) || 0),
+          ingredientes: Array.isArray(obj.ingredientes) ? obj.ingredientes.map(function (ing) {
+            return {
+              nombre: String(ing.nombre || 'Ingrediente'),
+              cantidad: String(ing.cantidad || ''),
+              kcal: Math.round(Number(ing.kcal) || 0),
+              proteina_g: Math.round(Number(ing.proteina_g) || 0)
+            };
+          }) : [],
+          consejo_deficit: String(obj.consejo_deficit || 'Ajusta el resto del día para mantener tu objetivo de 2.150 kcal.')
+        };
+      }
+
+      function compressImageFile(file) {
+        return new Promise(function (resolve, reject) {
+          var objectUrl = null;
+          function drawFromImg(img) {
+            try {
+              var maxSide = 1024;
+              var w = img.naturalWidth || img.width;
+              var h = img.naturalHeight || img.height;
+              if (!w || !h) {
+                reject(new Error('No se pudieron leer las dimensiones de la foto.'));
+                return;
+              }
+              if (w > maxSide || h > maxSide) {
+                if (w >= h) {
+                  h = Math.round((h * maxSide) / w);
+                  w = maxSide;
+                } else {
+                  w = Math.round((w * maxSide) / h);
+                  h = maxSide;
+                }
+              }
+              var canvas = document.getElementById('compress-canvas');
+              canvas.width = w;
+              canvas.height = h;
+              var ctx = canvas.getContext('2d');
+              ctx.clearRect(0, 0, w, h);
+              ctx.drawImage(img, 0, 0, w, h);
+              var jpegDataUrl = canvas.toDataURL('image/jpeg', 0.78);
+              var base64 = jpegDataUrl.split(',')[1];
+              if (!base64) {
+                reject(new Error('No se pudo comprimir la imagen a JPEG.'));
+                return;
+              }
+              resolve({ dataUrl: jpegDataUrl, base64: base64, mimeType: 'image/jpeg' });
+            } catch (err) {
+              reject(new Error('Error procesando la imagen en el dispositivo: ' + err.message));
+            } finally {
+              if (objectUrl && window.URL && window.URL.revokeObjectURL) {
+                try { window.URL.revokeObjectURL(objectUrl); } catch (e) {}
+              }
+            }
+          }
+
+          if (window.URL && window.URL.createObjectURL) {
+            objectUrl = window.URL.createObjectURL(file);
+            var img = new Image();
+            img.onload = function () { drawFromImg(img); };
+            img.onerror = function () {
+              // Fallback a FileReader si objectURL falla en algún formato
+              var reader = new FileReader();
+              reader.onerror = function () { reject(new Error('No se pudo cargar la foto seleccionada.')); };
+              reader.onload = function (ev) {
+                var img2 = new Image();
+                img2.onload = function () { drawFromImg(img2); };
+                img2.onerror = function () { reject(new Error('Formato de imagen no compatible en este visor.')); };
+                img2.src = ev.target.result;
+              };
+              reader.readAsDataURL(file);
+            };
+            img.src = objectUrl;
+          } else {
+            var reader = new FileReader();
+            reader.onerror = function () { reject(new Error('No se pudo leer la imagen.')); };
+            reader.onload = function (ev) {
+              var img = new Image();
+              img.onload = function () { drawFromImg(img); };
+              img.onerror = function () { reject(new Error('Imagen no válida.')); };
+              img.src = ev.target.result;
+            };
+            reader.readAsDataURL(file);
+          }
+        });
+      }
+
+      function testApiKey() {
+        var apiKey = getActiveApiKey();
+        if (!apiKey) {
+          scannerState.keyTestStatus = {
+            ok: false,
+            message: 'Pega primero tu API Key (AQ... o AIza...) antes de probar.'
+          };
+          render();
+          return;
+        }
+
+        state.customApiKey = apiKey;
+        saveState();
+
+        scannerState.testingKey = true;
+        scannerState.keyTestStatus = null;
+        render();
+
+        var pingPayload = {
+          contents: [{ role: 'user', parts: [{ text: 'Responde solo OK' }] }],
+          generationConfig: { maxOutputTokens: 8 }
+        };
+
+        callGenerateWithFallback(apiKey, pingPayload, true)
+          .then(function (res) {
+            scannerState.keyTestStatus = {
+              ok: true,
+              message: 'Clave válida y activa · Modelo listo para usar: ' + res.model
+            };
+            scannerState.error = null;
+          })
+          .catch(function (err) {
+            scannerState.keyTestStatus = {
+              ok: false,
+              message: err && err.message ? err.message : 'No se pudo validar la clave.'
+            };
+          })
+          .finally(function () {
+            scannerState.testingKey = false;
+            render();
+          });
+      }
+
+      function analyzePlate() {
+        if (!scannerState.base64 || scannerState.loading) return;
+
+        var apiKey = getActiveApiKey();
+        if (!apiKey) {
+          scannerState.error = 'Falta tu API Key. Pégala abajo en "⚙️ API Key", pulsa Guardar y vuelve a intentarlo.';
+          render();
+          return;
+        }
+
+        state.customApiKey = apiKey;
+        saveState();
+
+        scannerState.loading = true;
+        scannerState.error = null;
+        render();
+
+        var extraNote = scannerState.note && scannerState.note.trim()
+          ? 'Nota del usuario: "' + scannerState.note.trim() + '".'
+          : 'Sin notas adicionales.';
+
+        var prompt =
+          'Analiza esta foto de comida como nutricionista deportivo. ' +
+          'El usuario está en déficit calórico con objetivo de 2.150 kcal/día y 150 g de proteína/día. ' +
+          extraNote + ' ' +
+          'Devuelve ÚNICAMENTE un objeto JSON válido (sin texto adicional ni bloques markdown) con exactamente estas claves:\n' +
+          '{\n' +
+          '  "nombre_plato": "string corto descriptivo en español",\n' +
+          '  "calorias": 0,\n' +
+          '  "proteina_g": 0,\n' +
+          '  "hidratos_g": 0,\n' +
+          '  "grasas_g": 0,\n' +
+          '  "ingredientes": [\n' +
+          '    { "nombre": "string", "cantidad": "ej. 180 g o 1 ud", "kcal": 0, "proteina_g": 0 }\n' +
+          '  ],\n' +
+          '  "consejo_deficit": "string corto (1-2 frases) en español sobre cómo encaja en su déficit"\n' +
+          '}\n' +
+          'Todos los valores numéricos deben ser números reales realistas, no texto.';
+
+        var payload = {
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { text: prompt },
+                {
+                  inlineData: {
+                    mimeType: scannerState.mimeType || 'image/jpeg',
+                    data: scannerState.base64
+                  }
+                }
+              ]
+            }
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.2
+          }
+        };
+
+        callGenerateWithFallback(apiKey, payload, false)
+          .then(function (res) {
+            var cand = res.data && res.data.candidates && res.data.candidates[0];
+            var parts = cand && cand.content && cand.content.parts;
+            var rawText = '';
+            if (Array.isArray(parts)) {
+              for (var i = 0; i < parts.length; i++) {
+                if (parts[i].text) rawText += parts[i].text;
+              }
+            }
+            var parsed = parseGeminiJson(rawText);
+            parsed._model = res.model;
+            scannerState.result = parsed;
+            scannerState.error = null;
+          })
+          .catch(function (err) {
+            scannerState.error = err && err.message ? err.message : 'Error desconocido al analizar la foto.';
+          })
+          .finally(function () {
+            scannerState.loading = false;
+            render();
+          });
+      }
+
+      // =========================================================================
+      // 8. CÁLCULOS DE PROGRESO
+      // =========================================================================
+      function isMealDone(dayId, mealKey) {
+        return !!(state.completedMeals[dayId] && state.completedMeals[dayId][mealKey]);
+      }
+
+      function getMealVariantIdx(dayId, mealKey, totalOpts) {
+        var idx = (state.mealVariants[dayId] && state.mealVariants[dayId][mealKey]) || 0;
+        return idx % totalOpts;
+      }
+
+      function isSuppDone(dayId, suppId) {
+        return !!(state.supplements[dayId] && state.supplements[dayId][suppId]);
+      }
+
+      function getDayProgress(day) {
+        var kcal = 0;
+        var prot = 0;
+        var doneCount = 0;
+        for (var i = 0; i < day.meals.length; i++) {
+          var m = day.meals[i];
+          if (isMealDone(day.id, m.key)) {
+            var opt = m.options[getMealVariantIdx(day.id, m.key, m.options.length)];
+            kcal += opt.kcal;
+            prot += opt.prot;
+            doneCount++;
+          }
+        }
+        var extras = state.extraMeals[day.id] || [];
+        for (var j = 0; j < extras.length; j++) {
+          kcal += Number(extras[j].kcal) || 0;
+          prot += Number(extras[j].prot) || 0;
+        }
+        return {
+          kcal: Math.round(kcal),
+          prot: Math.round(prot),
+          doneCount: doneCount,
+          total: day.meals.length
+        };
+      }
+
+      // =========================================================================
+      // 9. RENDERIZADO DE VISTAS
+      // =========================================================================
+      function renderHeader() {
+        var day = WEEKLY_MENU[state.selectedDayIdx] || WEEKLY_MENU[todayIndex];
+        var pill = document.getElementById('header-pill');
+        var strip = document.getElementById('day-strip');
+
+        if (state.activeTab === 'menu') {
+          pill.textContent = (state.selectedDayIdx === todayIndex) ? (day.short + ' · HOY') : day.label;
+          strip.style.display = 'grid';
+          var html = '';
+          for (var i = 0; i < WEEKLY_MENU.length; i++) {
+            var d = WEEKLY_MENU[i];
+            var prog = getDayProgress(d);
+            var dotClass = prog.doneCount === prog.total ? 'full' : (prog.doneCount > 0 ? 'partial' : '');
+            var isToday = (i === todayIndex);
+            html +=
+              '<button type="button" class="day-btn ' + (i === state.selectedDayIdx ? 'active ' : '') + (isToday ? 'is-today' : '') + '" data-action="select-day" data-idx="' + i + '">' +
+                '<span class="day-icon">' + d.workoutIcon + '</span>' +
+                '<span class="day-letter">' + d.short + '</span>' +
+                '<span class="day-dot ' + dotClass + '"></span>' +
+              '</button>';
+          }
+          strip.innerHTML = html;
+        } else {
+          strip.style.display = 'none';
+          if (state.activeTab === 'nevera') pill.textContent = '🧊 Nevera';
+          else if (state.activeTab === 'improvisar') pill.textContent = '⚡ Improvisar';
+          else pill.textContent = '📸 Escáner IA';
+        }
+
+        var navBtns = document.querySelectorAll('.nav-btn');
+        for (var n = 0; n < navBtns.length; n++) {
+          var isAct = navBtns[n].getAttribute('data-tab') === state.activeTab;
+          navBtns[n].classList.toggle('active', isAct);
+        }
+      }
+
+      function renderMenuTab() {
+        var day = WEEKLY_MENU[state.selectedDayIdx] || WEEKLY_MENU[todayIndex];
+        var isToday = (state.selectedDayIdx === todayIndex);
+        var prog = getDayProgress(day);
+        var kcalPct = Math.min(100, Math.round((prog.kcal / 2150) * 100));
+        var protPct = Math.min(100, Math.round((prog.prot / 150) * 100));
+        var extras = state.extraMeals[day.id] || [];
+        var html = '';
+
+        // Resumen del día + barras de progreso
+        html +=
+          '<section class="card">' +
+            '<div class="row-between">' +
+              '<div>' +
+                '<h2 class="day-title">' + day.label + (isToday ? ' · Hoy' : '') + '</h2>' +
+                '<p class="muted-xs">' + prog.doneCount + ' de ' + prog.total + ' comidas marcadas' + (extras.length ? ' + ' + extras.length + ' extra' + (extras.length > 1 ? 's' : '') : '') + '</p>' +
+              '</div>' +
+              '<span class="workout-tag ' + day.tagClass + '">' + day.workoutIcon + ' ' + day.workout + '</span>' +
+            '</div>' +
+            '<div class="progress-group">' +
+              '<div>' +
+                '<div class="progress-label">' +
+                  '<span>Calorías del día</span>' +
+                  '<span class="' + (prog.kcal > 2250 ? 'text-amber' : 'text-emerald') + '">' + prog.kcal + ' / 2.150 kcal</span>' +
+                '</div>' +
+                '<div class="progress-track"><div class="progress-fill ' + (prog.kcal > 2250 ? 'fill-amber' : 'fill-emerald') + '" style="width:' + kcalPct + '%"></div></div>' +
+              '</div>' +
+              '<div>' +
+                '<div class="progress-label">' +
+                  '<span>Proteína del día</span>' +
+                  '<span class="text-cyan">' + prog.prot + ' / 150 g</span>' +
+                '</div>' +
+                '<div class="progress-track"><div class="progress-fill fill-cyan" style="width:' + protPct + '%"></div></div>' +
+              '</div>' +
+            '</div>' +
+          '</section>';
+
+        if (day.alert) {
+          html += '<div class="card-alert">' + day.alert + '</div>';
+        }
+
+        // 4 comidas con 3 opciones equivalentes cada una
+        for (var i = 0; i < day.meals.length; i++) {
+          var meal = day.meals[i];
+          var done = isMealDone(day.id, meal.key);
+          var vIdx = getMealVariantIdx(day.id, meal.key, meal.options.length);
+          var opt = meal.options[vIdx];
+
+          html +=
+            '<article class="meal-card ' + (done ? 'done' : '') + '">' +
+              '<div class="meal-top">' +
+                '<button type="button" class="check-btn ' + (done ? 'checked' : '') + '" data-action="toggle-meal" data-day="' + day.id + '" data-meal="' + meal.key + '" aria-label="Marcar ' + meal.title + ' como hecho">✓</button>' +
+                '<div class="meal-body">' +
+                  '<div class="meal-header">' +
+                    '<h3 class="meal-title">' + meal.icon + ' ' + meal.title + ' <span class="alt-badge">Opción ' + (vIdx + 1) + '/3</span></h3>' +
+                    '<div class="meal-macros"><span class="text-emerald">' + opt.kcal + ' kcal</span> · <span class="text-cyan">' + opt.prot + ' g P</span></div>' +
+                  '</div>' +
+                  '<p class="meal-name">' + escapeHtml(opt.name) + '</p>' +
+                  '<p class="meal-items">' + escapeHtml(opt.items) + '</p>' +
+                  '<div class="meal-footer">' +
+                    '<p class="meal-prep"><strong>Prep:</strong> ' + escapeHtml(opt.prep) + '</p>' +
+                    '<button type="button" class="btn" data-action="switch-meal" data-day="' + day.id + '" data-meal="' + meal.key + '">🔄 Cambiar</button>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
+            '</article>';
+        }
+
+        // Extras y platos escaneados
+        html += '<section class="card ' + (extras.length ? 'card-emerald' : '') + '">';
+        html += '<div class="row-between"><p class="section-kicker" style="margin:0;">📸 Extras y platos escaneados</p><span class="muted-xs" style="margin:0;">' + extras.length + '</span></div>';
+        if (extras.length === 0) {
+          html += '<p class="muted-xs mt-8">No hay extras añadidos para ' + day.label + '. Puedes sumarlos desde Escáner IA o Improvisar.</p>';
+        } else {
+          for (var e = 0; e < extras.length; e++) {
+            var ex = extras[e];
+            html +=
+              '<div class="extra-item">' +
+                '<div style="min-width:0;">' +
+                  '<p class="extra-name">' + (ex.source === 'ia' ? '✨ ' : '⚡ ') + escapeHtml(ex.name) + '</p>' +
+                  '<p class="extra-meta"><span class="text-emerald">' + ex.kcal + ' kcal</span> · <span class="text-cyan">' + ex.prot + ' g P</span>' +
+                  (typeof ex.carbs === 'number' ? ' · ' + ex.carbs + ' g HC · ' + ex.fat + ' g G' : '') + '</p>' +
+                '</div>' +
+                '<button type="button" class="btn btn-danger-ghost" data-action="delete-extra" data-day="' + day.id + '" data-id="' + ex.id + '" aria-label="Eliminar">✕</button>' +
+              '</div>';
+          }
+        }
+        html += '</section>';
+
+        // Suplementación diaria
+        html += '<section class="card"><p class="section-kicker">💊 Suplementación diaria</p><div class="supp-grid">';
+        for (var s = 0; s < SUPPLEMENTS.length; s++) {
+          var supp = SUPPLEMENTS[s];
+          var sDone = isSuppDone(day.id, supp.id);
+          html +=
+            '<button type="button" class="supp-chip ' + (sDone ? 'done' : '') + '" data-action="toggle-supp" data-day="' + day.id + '" data-supp="' + supp.id + '">' +
+              '<span class="supp-top"><span>' + supp.label + '</span><span>' + (sDone ? '✓' : '○') + '</span></span>' +
+              '<span class="supp-sub">' + supp.time + '</span>' +
+            '</button>';
+        }
+        html += '</div></section>';
+
+        // Reset progreso del día sin confirm()
+        html += '<div class="center-text">';
+        if (pendingResetDay) {
+          html +=
+            '<div class="card" style="display:inline-flex;align-items:center;gap:10px;padding:10px 14px;">' +
+              '<span class="muted-xs" style="margin:0;color:#fff;">¿Resetear ' + day.label + '?</span>' +
+              '<button type="button" class="btn" style="background:var(--rose-soft);color:var(--rose);border-color:var(--rose-border);" data-action="confirm-reset" data-day="' + day.id + '">Sí, resetear</button>' +
+              '<button type="button" class="btn" data-action="cancel-reset">Cancelar</button>' +
+            '</div>';
+        } else {
+          html += '<button type="button" class="btn btn-danger-ghost" data-action="request-reset">↺ Resetear progreso de ' + day.label + '</button>';
+        }
+        html += '</div>';
+
+        return html;
+      }
+
+      function renderNeveraTab() {
+        var html = '';
+
+        html +=
+          '<section class="card-alert">' +
+            '<strong>🚨 Prioridad de conservación (consumir o congelar ya):</strong><br>' +
+            '• <strong>Consumir en 48 h:</strong> los <strong>400 g de salmón fresco</strong> (2 raciones) y la carne picada/pollo que uses hoy y mañana.<br>' +
+            '• <strong>Congelar hoy en porciones:</strong> la mitad de la <strong>carne picada (500 g en 2 bolsas)</strong>, <strong>1 bandeja de pechuga (570 g)</strong> y <strong>1 bandeja de contramuslo (550 g)</strong> para que no caduquen.' +
+          '</section>';
+
+        // Formulario añadir artículo
+        html +=
+          '<section class="card">' +
+            '<p class="section-kicker">➕ Añadir artículo a la lista</p>' +
+            '<form id="add-inv-form" class="stack-sm">' +
+              '<div class="form-row">' +
+                '<input id="new-inv-name" class="input" type="text" placeholder="Ej: Arroz, pechuga pavo, plátanos..." required />' +
+                '<input id="new-inv-qty" class="input" type="text" placeholder="Cant." style="max-width:96px;" />' +
+              '</div>' +
+              '<div class="form-row">' +
+                '<select id="new-inv-cat" class="select">' +
+                  DEFAULT_INVENTORY.map(function (c) {
+                    return '<option value="' + c.id + '">' + c.category + '</option>';
+                  }).join('') +
+                '</select>' +
+                '<button type="submit" class="btn btn-primary" style="padding:11px 16px;">Añadir</button>' +
+              '</div>' +
+            '</form>' +
+          '</section>';
+
+        var totalItems = 0;
+        var checkedItems = 0;
+
+        for (var c = 0; c < DEFAULT_INVENTORY.length; c++) {
+          var cat = DEFAULT_INVENTORY[c];
+          var custom = state.customInventory.filter(function (x) { return x.catId === cat.id; });
+          var all = cat.items.concat(custom);
+
+          html +=
+            '<section class="card">' +
+              '<div class="row-between">' +
+                '<h3 class="section-title">' + cat.category + '</h3>' +
+                '<span class="muted-xs" style="margin:0;">' + cat.badge + '</span>' +
+              '</div>' +
+              '<div class="inv-list">';
+
+          for (var j = 0; j < all.length; j++) {
+            var it = all[j];
+            var isChk = !!state.inventoryChecked[it.id];
+            totalItems++;
+            if (isChk) checkedItems++;
+            html +=
+              '<button type="button" class="inv-row ' + (isChk ? 'checked' : '') + '" data-action="toggle-inv" data-id="' + it.id + '">' +
+                '<span class="inv-left">' +
+                  '<span class="inv-box">✓</span>' +
+                  '<span class="inv-name">' + escapeHtml(it.name) + '</span>' +
+                '</span>' +
+                '<span class="inv-qty">' + escapeHtml(it.qty || '') + '</span>' +
+              '</button>';
+          }
+          html += '</div></section>';
+        }
+
+        html +=
+          '<div class="row-between" style="padding:0 4px;">' +
+            '<span class="muted-xs" style="margin:0;">Tachados: <strong>' + checkedItems + ' / ' + totalItems + '</strong></span>' +
+            '<button type="button" class="btn btn-danger-ghost" data-action="clear-inv">↺ Resetear tachados</button>' +
+          '</div>';
+
+        return html;
+      }
+
+      function calcBuilderTotals() {
+        var kcal = 0;
+        var prot = 0;
+        var labels = [];
+        for (var i = 0; i < state.builderRows.length; i++) {
+          var row = state.builderRows[i];
+          var item = findCatalogItem(row.itemId);
+          var q = Math.max(0, Number(row.qty) || 0);
+          kcal += item.kcalPerUnit * q;
+          prot += item.protPerUnit * q;
+          if (q > 0) {
+            labels.push(item.label.split('(')[0].trim() + ' (' + q + (item.unit === 'g' ? 'g' : ' ' + item.unit) + ')');
+          }
+        }
+        return {
+          kcal: Math.round(kcal),
+          prot: Math.round(prot),
+          summary: labels.join(' + ') || 'Plato improvisado'
+        };
+      }
+
+      function renderImprovisarTab() {
+        var activeDay = WEEKLY_MENU[state.selectedDayIdx] || WEEKLY_MENU[todayIndex];
+        var totals = calcBuilderTotals();
+        var html = '';
+
+        // 1. Armador rápido de platos
+        html +=
+          '<section class="card stack-md">' +
+            '<div class="row-between">' +
+              '<div>' +
+                '<h2 class="section-title">⚡ Armador rápido de platos</h2>' +
+                '<p class="muted-xs">Combina ingredientes reales de tu nevera y ajusta gramos o unidades.</p>' +
+              '</div>' +
+            '</div>' +
+            '<div class="stat-grid-2">' +
+              '<div class="stat-box"><span class="stat-box-label">Calorías plato</span><span class="stat-box-val text-emerald">' + totals.kcal + ' kcal</span></div>' +
+              '<div class="stat-box"><span class="stat-box-label">Proteína plato</span><span class="stat-box-val text-cyan">' + totals.prot + ' g</span></div>' +
+            '</div>' +
+            '<div class="stack-sm">';
+
+        for (var i = 0; i < state.builderRows.length; i++) {
+          var row = state.builderRows[i];
+          var item = findCatalogItem(row.itemId);
+          var rowKcal = Math.round(item.kcalPerUnit * (Number(row.qty) || 0));
+          var rowProt = Math.round(item.protPerUnit * (Number(row.qty) || 0));
+
+          html +=
+            '<div class="builder-row">' +
+              '<div class="form-row">' +
+                '<select class="select" data-builder-item="' + row.rowId + '">' +
+                  IMPROVISE_CATALOG.map(function (c) {
+                    return '<option value="' + c.id + '"' + (c.id === row.itemId ? ' selected' : '') + '>' + escapeHtml(c.label) + '</option>';
+                  }).join('') +
+                '</select>' +
+                (state.builderRows.length > 1
+                  ? '<button type="button" class="btn btn-danger-ghost" data-action="remove-builder-row" data-row="' + row.rowId + '" aria-label="Quitar ingrediente">✕</button>'
+                  : '') +
+              '</div>' +
+              '<div class="row-between">' +
+                '<div class="stepper">' +
+                  '<button type="button" class="step-btn" data-action="step-builder" data-row="' + row.rowId + '" data-dir="-1">−</button>' +
+                  '<input class="input" type="number" min="0" step="' + item.step + '" style="width:82px;text-align:center;padding:8px 6px;" data-builder-qty="' + row.rowId + '" value="' + row.qty + '" />' +
+                  '<button type="button" class="step-btn" data-action="step-builder" data-row="' + row.rowId + '" data-dir="1">+</button>' +
+                  '<span class="muted-xs" style="margin:0;font-weight:700;">' + item.unit + '</span>' +
+                '</div>' +
+                '<span class="meal-macros"><span class="text-emerald">' + rowKcal + ' kcal</span> · <span class="text-cyan">' + rowProt + 'g P</span></span>' +
+              '</div>' +
+            '</div>';
+        }
+
+        html +=
+            '</div>' +
+            '<div class="form-row">' +
+              '<button type="button" class="btn btn-secondary" style="flex:1;" data-action="add-builder-row">+ Ingrediente</button>' +
+              '<button type="button" class="btn btn-primary" style="flex:2;padding:11px 14px;" data-action="add-improvised">➕ Sumar al día actual (' + activeDay.short + ')</button>' +
+            '</div>' +
+          '</section>';
+
+        // 2. Seguimiento de peso en ayunas + SVG inline
+        var sortedDesc = state.weights.slice().sort(function (a, b) {
+          return String(b.date).localeCompare(String(a.date));
+        });
+        var latestW = sortedDesc.length ? Number(sortedDesc[0].weight) : 90.5;
+        var lost = +(90.5 - latestW).toFixed(1);
+        var wPct = Math.min(100, Math.max(0, Math.round((lost / (90.5 - 75.0)) * 100)));
+
+        var chartPoints = sortedDesc.slice(0, 12).reverse();
+        var chartSvg = '';
+        if (chartPoints.length >= 1) {
+          var minVal = 75.0;
+          var maxVal = 91.5;
+          for (var k = 0; k < chartPoints.length; k++) {
+            var wv = Number(chartPoints[k].weight);
+            if (wv - 1 < minVal) minVal = wv - 1;
+            if (wv + 1 > maxVal) maxVal = wv + 1;
+          }
+          var span = Math.max(2, maxVal - minVal);
+          var plotLeft = 34;
+          var plotRight = 286;
+          var plotTop = 14;
+          var plotBottom = 94;
+          var plotH = plotBottom - plotTop;
+          var goalY = plotBottom - ((75.0 - minVal) / span) * plotH;
+
+          var poly = [];
+          var dots = '';
+          var xLabels = '';
+          for (var p = 0; p < chartPoints.length; p++) {
+            var x = chartPoints.length === 1
+              ? (plotLeft + plotRight) / 2
+              : plotLeft + (p / (chartPoints.length - 1)) * (plotRight - plotLeft);
+            var y = plotBottom - ((Number(chartPoints[p].weight) - minVal) / span) * plotH;
+            poly.push(x.toFixed(1) + ',' + y.toFixed(1));
+            dots += '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="4" fill="#10b981" stroke="#0b111b" stroke-width="1.8" />';
+            if (p === 0 || p === chartPoints.length - 1 || chartPoints.length <= 5) {
+              xLabels += '<text x="' + x.toFixed(1) + '" y="110" text-anchor="middle" fill="#9aa7bd" font-size="9" font-family="-apple-system,sans-serif">' + escapeHtml(formatShortDate(chartPoints[p].date)) + '</text>';
+            }
+          }
+
+          chartSvg =
+            '<div class="chart-box">' +
+              '<svg viewBox="0 0 300 116" style="width:100%;height:116px;display:block;">' +
+                '<line x1="' + plotLeft + '" y1="' + goalY.toFixed(1) + '" x2="' + plotRight + '" y2="' + goalY.toFixed(1) + '" stroke="#10b981" stroke-opacity="0.45" stroke-dasharray="4,3" stroke-width="1.2" />' +
+                '<text x="4" y="' + (goalY + 3).toFixed(1) + '" fill="#10b981" font-size="9" font-weight="700" font-family="-apple-system,sans-serif">75kg</text>' +
+                '<text x="4" y="' + (plotTop + 4) + '" fill="#6f7f99" font-size="9" font-family="-apple-system,sans-serif">' + maxVal.toFixed(0) + 'kg</text>' +
+                (chartPoints.length > 1
+                  ? '<polyline fill="none" stroke="#10b981" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" points="' + poly.join(' ') + '" />'
+                  : '') +
+                dots +
+                xLabels +
+              '</svg>' +
+            '</div>';
+        }
+
+        html +=
+          '<section class="card stack-sm">' +
+            '<div class="row-between">' +
+              '<div>' +
+                '<h2 class="section-title">⚖️ Peso en ayunas</h2>' +
+                '<p class="muted-xs">Inicio 90,5 kg → Objetivo 75,0 kg</p>' +
+              '</div>' +
+              '<span class="header-pill">' + (lost >= 0 ? '−' + lost.toFixed(1) : '+' + Math.abs(lost).toFixed(1)) + ' kg</span>' +
+            '</div>' +
+            '<div>' +
+              '<div class="progress-label"><span>Actual: ' + latestW.toFixed(1) + ' kg</span><span class="text-emerald">' + wPct + '% del objetivo</span></div>' +
+              '<div class="progress-track"><div class="progress-fill fill-emerald" style="width:' + wPct + '%"></div></div>' +
+            '</div>' +
+            chartSvg +
+            '<form id="weight-form" class="stack-xs mt-8">' +
+              '<div class="form-row">' +
+                '<input id="weight-date" class="input" type="date" value="' + getTodayDateISO() + '" style="flex:1.1;" required />' +
+                '<input id="weight-input" class="input" type="number" step="0.1" min="45" max="150" placeholder="Ej: 89.8 kg" style="flex:1;" required />' +
+              '</div>' +
+              '<button type="submit" class="btn btn-primary btn-full">Registrar pesaje en ayunas</button>' +
+            '</form>' +
+            '<div class="stack-xs mt-8">';
+
+        for (var w = 0; w < Math.min(8, sortedDesc.length); w++) {
+          var entry = sortedDesc[w];
+          html +=
+            '<div class="extra-item" style="margin-top:0;">' +
+              '<span class="extra-name">' + escapeHtml(formatShortDate(entry.date)) + ' · ' + Number(entry.weight).toFixed(1) + ' kg' + (w === 0 ? ' <span class="alt-badge">Último</span>' : '') + '</span>' +
+              (sortedDesc.length > 1
+                ? '<button type="button" class="btn btn-danger-ghost" data-action="delete-weight" data-id="' + entry.id + '" aria-label="Eliminar pesaje">✕</button>'
+                : '') +
+            '</div>';
+        }
+        html += '</div></section>';
+
+        return html;
+      }
+
+      function renderScannerTab() {
+        var activeDay = WEEKLY_MENU[state.selectedDayIdx] || WEEKLY_MENU[todayIndex];
+        var res = scannerState.result;
+        var html = '';
+
+        // 1. Tarjeta principal del Escáner IA
+        html +=
+          '<section class="card stack-md">' +
+            '<div class="row-between" style="align-items:flex-start;">' +
+              '<div>' +
+                '<h2 class="section-title">📸 Escáner IA de Platos</h2>' +
+                '<p class="muted-xs">Haz una foto o elige de galería; la imagen se comprime automáticamente en tu iPhone.</p>' +
+              '</div>' +
+              (scannerState.activeModel
+                ? '<span class="model-badge">Modelo activo: ' + escapeHtml(scannerState.activeModel) + '</span>'
+                : '') +
+            '</div>' +
+
+            '<input id="input-camera" class="hidden-input" type="file" accept="image/*" capture="environment" />' +
+            '<input id="input-gallery" class="hidden-input" type="file" accept="image/*" />' +
+
+            (scannerState.previewUrl
+              ? '<div class="preview-wrap">' +
+                  '<img src="' + scannerState.previewUrl + '" alt="Vista previa del plato" />' +
+                  '<button type="button" class="preview-change-btn" data-action="clear-photo">🔄 Cambiar foto</button>' +
+                '</div>'
+              : '<div class="photo-actions">' +
+                  '<button type="button" class="photo-tile photo-tile-primary" data-action="open-camera">' +
+                    '<span style="font-size:24px;">📷</span>' +
+                    '<strong style="font-size:13px;">Hacer foto</strong>' +
+                    '<span style="font-size:11px;opacity:0.85;">Cámara trasera</span>' +
+                  '</button>' +
+                  '<button type="button" class="photo-tile photo-tile-secondary" data-action="open-gallery">' +
+                    '<span style="font-size:24px;">🖼️</span>' +
+                    '<strong style="font-size:13px;">Elegir de galería</strong>' +
+                    '<span style="font-size:11px;color:var(--text-muted);">Fotos del móvil</span>' +
+                  '</button>' +
+                '</div>'
+            ) +
+
+            '<div>' +
+              '<label class="field-label" for="scanner-note">NOTA OPCIONAL (GRAMOS, ACEITE, SALSAS...)</label>' +
+              '<input id="scanner-note" class="input" type="text" placeholder="Ej: Tostada pan integral casero, 1/2 aguacate, chorrito AOVE..." value="' + escapeHtml(scannerState.note) + '" />' +
+            '</div>' +
+
+            '<button type="button" class="btn btn-primary btn-full" data-action="analyze-plate" ' + (!scannerState.base64 || scannerState.loading ? 'disabled' : '') + '>' +
+              (scannerState.loading
+                ? '<span class="spinner"></span> Analizando plato con Gemini...'
+                : '✨ Analizar plato con Gemini') +
+            '</button>' +
+
+            (scannerState.error
+              ? '<div class="card-error"><strong>⚠️ Error al conectar con Gemini:</strong><br>' + escapeHtml(scannerState.error) + '</div>'
+              : '') +
+          '</section>';
+
+        // 2. Tarjeta de resultados
+        if (res) {
+          html +=
+            '<section class="card card-emerald stack-md">' +
+              '<div class="row-between" style="align-items:flex-start;">' +
+                '<div>' +
+                  '<span class="section-kicker text-emerald" style="margin-bottom:4px;">Análisis completado</span>' +
+                  '<h3 class="section-title">' + escapeHtml(res.nombre_plato) + '</h3>' +
+                '</div>' +
+                (res._model ? '<span class="model-badge">' + escapeHtml(res._model) + '</span>' : '') +
+              '</div>' +
+
+              '<div class="stat-grid-4">' +
+                '<div class="stat-box"><span class="stat-box-label">Kcal</span><span class="stat-box-val text-emerald">' + res.calorias + '</span></div>' +
+                '<div class="stat-box"><span class="stat-box-label">Prot</span><span class="stat-box-val text-cyan">' + res.proteina_g + 'g</span></div>' +
+                '<div class="stat-box"><span class="stat-box-label">HC</span><span class="stat-box-val text-amber">' + res.hidratos_g + 'g</span></div>' +
+                '<div class="stat-box"><span class="stat-box-label">Grasas</span><span class="stat-box-val text-rose">' + res.grasas_g + 'g</span></div>' +
+              '</div>' +
+
+              '<div class="card-success">' +
+                '<strong>💡 Consejo déficit:</strong> ' + escapeHtml(res.consejo_deficit) +
+              '</div>' +
+
+              '<div>' +
+                '<p class="section-kicker">Desglose por ingrediente</p>';
+
+          for (var i = 0; i < res.ingredientes.length; i++) {
+            var ing = res.ingredientes[i];
+            html +=
+              '<div class="extra-item">' +
+                '<div style="min-width:0;">' +
+                  '<p class="extra-name">' + escapeHtml(ing.nombre) + '</p>' +
+                  (ing.cantidad ? '<p class="extra-meta">' + escapeHtml(ing.cantidad) + '</p>' : '') +
+                '</div>' +
+                '<span class="meal-macros"><span class="text-emerald">' + ing.kcal + ' kcal</span> · <span class="text-cyan">' + ing.proteina_g + 'g P</span></span>' +
+              '</div>';
+          }
+
+          html +=
+              '</div>' +
+              '<button type="button" class="btn btn-primary btn-full" data-action="add-scanned">➕ Sumar a ' + activeDay.label + '</button>' +
+            '</section>';
+        }
+
+        // 3. Historial de platos escaneados
+        if (state.scanHistory.length > 0) {
+          html += '<section class="card"><p class="section-kicker">🕒 Historial de platos escaneados</p>';
+          for (var h = 0; h < Math.min(10, state.scanHistory.length); h++) {
+            var item = state.scanHistory[h];
+            html +=
+              '<div class="extra-item">' +
+                '<div style="min-width:0;">' +
+                  '<p class="extra-name">' + escapeHtml(item.name) + '</p>' +
+                  '<p class="extra-meta">' + escapeHtml(item.date) + ' · <span class="text-emerald">' + item.kcal + ' kcal</span> · <span class="text-cyan">' + item.prot + 'g P</span></p>' +
+                '</div>' +
+                '<div class="form-row">' +
+                  '<button type="button" class="btn" data-action="readd-history" data-id="' + item.id + '">+ ' + activeDay.short + '</button>' +
+                  '<button type="button" class="btn btn-danger-ghost" data-action="delete-history" data-id="' + item.id + '" aria-label="Borrar del historial">✕</button>' +
+                '</div>' +
+              '</div>';
+          }
+          html += '</section>';
+        }
+
+        // 4. Tarjeta de configuración API Key (siempre visible y directa para Sitecase)
+        html +=
+          '<section class="card stack-sm">' +
+            '<div>' +
+              '<h3 class="section-title">⚙️ API Key (para uso en Sitecase / externo)</h3>' +
+              '<p class="muted-xs">Compatible con claves gratuitas de Google AI Studio que empiecen por <strong>AQ...</strong> o <strong>AIza...</strong>. Detecta automáticamente el mejor modelo Flash disponible.</p>' +
+            '</div>' +
+            '<input id="api-key-input" class="input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Pega tu clave AQ... o AIza..." value="' + escapeHtml(state.customApiKey) + '" />' +
+            '<div class="form-row">' +
+              '<button type="button" class="btn btn-primary" style="flex:1;padding:11px 12px;" data-action="save-apikey">Guardar</button>' +
+              '<button type="button" class="btn btn-secondary" style="flex:1.2;padding:11px 12px;" data-action="test-apikey" ' + (scannerState.testingKey ? 'disabled' : '') + '>' +
+                (scannerState.testingKey ? '<span class="spinner-light"></span> Probando...' : '🔍 Probar clave') +
+              '</button>' +
+            '</div>' +
+            (scannerState.keyTestStatus
+              ? (scannerState.keyTestStatus.ok
+                  ? '<div class="card-success">✓ ' + escapeHtml(scannerState.keyTestStatus.message) + '</div>'
+                  : '<div class="card-error">✕ ' + escapeHtml(scannerState.keyTestStatus.message) + '</div>')
+              : '') +
+          '</section>';
+
+        return html;
+      }
+
+      function render() {
+        renderHeader();
+        var main = document.getElementById('main-content');
+        if (state.activeTab === 'menu') main.innerHTML = renderMenuTab();
+        else if (state.activeTab === 'nevera') main.innerHTML = renderNeveraTab();
+        else if (state.activeTab === 'improvisar') main.innerHTML = renderImprovisarTab();
+        else main.innerHTML = renderScannerTab();
+      }
+
+      // =========================================================================
+      // 10. EVENTOS INTERACTIVOS
+      // =========================================================================
+      document.addEventListener('click', function (ev) {
+        var navBtn = ev.target.closest('.nav-btn');
+        if (navBtn) {
+          state.activeTab = navBtn.getAttribute('data-tab');
+          pendingResetDay = false;
+          saveState();
+          render();
+          window.scrollTo(0, 0);
+          return;
+        }
+
+        var btn = ev.target.closest('[data-action]');
+        if (!btn) return;
+        var action = btn.getAttribute('data-action');
+        var dayId = btn.getAttribute('data-day');
+
+        if (action === 'select-day') {
+          state.selectedDayIdx = parseInt(btn.getAttribute('data-idx'), 10) || 0;
+          pendingResetDay = false;
+          saveState();
+          render();
+        } else if (action === 'toggle-meal') {
+          var mKey = btn.getAttribute('data-meal');
+          if (!state.completedMeals[dayId]) state.completedMeals[dayId] = {};
+          state.completedMeals[dayId][mKey] = !state.completedMeals[dayId][mKey];
+          saveState();
+          render();
+        } else if (action === 'switch-meal') {
+          var sKey = btn.getAttribute('data-meal');
+          if (!state.mealVariants[dayId]) state.mealVariants[dayId] = {};
+          state.mealVariants[dayId][sKey] = ((state.mealVariants[dayId][sKey] || 0) + 1) % 3;
+          saveState();
+          render();
+          showToast('Opción cambiada (' + (state.mealVariants[dayId][sKey] + 1) + '/3)');
+        } else if (action === 'toggle-supp') {
+          var suppId = btn.getAttribute('data-supp');
+          if (!state.supplements[dayId]) state.supplements[dayId] = {};
+          state.supplements[dayId][suppId] = !state.supplements[dayId][suppId];
+          saveState();
+          render();
+        } else if (action === 'delete-extra') {
+          var exId = btn.getAttribute('data-id');
+          state.extraMeals[dayId] = (state.extraMeals[dayId] || []).filter(function (x) { return x.id !== exId; });
+          saveState();
+          render();
+          showToast('Extra eliminado');
+        } else if (action === 'request-reset') {
+          pendingResetDay = true;
+          render();
+        } else if (action === 'cancel-reset') {
+          pendingResetDay = false;
+          render();
+        } else if (action === 'confirm-reset') {
+          state.completedMeals[dayId] = {};
+          state.extraMeals[dayId] = [];
+          state.supplements[dayId] = {};
+          pendingResetDay = false;
+          saveState();
+          render();
+          showToast('Día reseteado');
+        } else if (action === 'toggle-inv') {
+          var invId = btn.getAttribute('data-id');
+          state.inventoryChecked[invId] = !state.inventoryChecked[invId];
+          saveState();
+          render();
+        } else if (action === 'clear-inv') {
+          state.inventoryChecked = {};
+          saveState();
+          render();
+          showToast('Tachados reseteados');
+        } else if (action === 'add-builder-row') {
+          state.builderRows.push({ rowId: 'b_' + Date.now(), itemId: 'aguacate', qty: 75 });
+          saveState();
+          render();
+        } else if (action === 'remove-builder-row') {
+          var rId = btn.getAttribute('data-row');
+          state.builderRows = state.builderRows.filter(function (r) { return r.rowId !== rId; });
+          saveState();
+          render();
+        } else if (action === 'step-builder') {
+          var stRowId = btn.getAttribute('data-row');
+          var dir = parseFloat(btn.getAttribute('data-dir')) || 1;
+          for (var b = 0; b < state.builderRows.length; b++) {
+            if (state.builderRows[b].rowId === stRowId) {
+              var catItem = findCatalogItem(state.builderRows[b].itemId);
+              var nextVal = +(Number(state.builderRows[b].qty || 0) + dir * catItem.step).toFixed(1);
+              state.builderRows[b].qty = Math.max(0, nextVal);
+              break;
+            }
+          }
+          saveState();
+          render();
+        } else if (action === 'add-improvised') {
+          var activeDay = WEEKLY_MENU[state.selectedDayIdx] || WEEKLY_MENU[todayIndex];
+          var totals = calcBuilderTotals();
+          if (totals.kcal <= 0) {
+            showToast('Añade alguna cantidad antes de sumar');
+            return;
+          }
+          if (!state.extraMeals[activeDay.id]) state.extraMeals[activeDay.id] = [];
+          state.extraMeals[activeDay.id].push({
+            id: 'imp_' + Date.now(),
+            name: totals.summary,
+            kcal: totals.kcal,
+            prot: totals.prot,
+            source: 'improvisar'
+          });
+          saveState();
+          render();
+          showToast('Sumado a ' + activeDay.label + ' (+' + totals.kcal + ' kcal)');
+        } else if (action === 'delete-weight') {
+          var wId = btn.getAttribute('data-id');
+          state.weights = state.weights.filter(function (w) { return w.id !== wId; });
+          saveState();
+          render();
+          showToast('Pesaje eliminado');
+        } else if (action === 'open-camera') {
+          var cam = document.getElementById('input-camera');
+          if (cam) {
+            cam.value = '';
+            cam.click();
+          }
+        } else if (action === 'open-gallery') {
+          var gal = document.getElementById('input-gallery');
+          if (gal) {
+            gal.value = '';
+            gal.click();
+          }
+        } else if (action === 'clear-photo') {
+          scannerState.previewUrl = null;
+          scannerState.base64 = null;
+          scannerState.result = null;
+          scannerState.error = null;
+          render();
+        } else if (action === 'analyze-plate') {
+          analyzePlate();
+        } else if (action === 'save-apikey') {
+          var keyVal = getActiveApiKey();
+          state.customApiKey = keyVal;
+          scannerState.activeModel = null;
+          scannerState.discoveredModels = null;
+          scannerState.cachedModelKey = null;
+          saveState();
+          showToast(keyVal ? 'API Key guardada' : 'API Key borrada');
+          render();
+        } else if (action === 'test-apikey') {
+          testApiKey();
+        } else if (action === 'add-scanned') {
+          if (!scannerState.result) return;
+          var targetDay = WEEKLY_MENU[state.selectedDayIdx] || WEEKLY_MENU[todayIndex];
+          if (!state.extraMeals[targetDay.id]) state.extraMeals[targetDay.id] = [];
+          var entry = {
+            id: 'ia_' + Date.now(),
+            name: scannerState.result.nombre_plato,
+            kcal: scannerState.result.calorias,
+            prot: scannerState.result.proteina_g,
+            carbs: scannerState.result.hidratos_g,
+            fat: scannerState.result.grasas_g,
+            source: 'ia',
+            date: formatShortDate(getTodayDateISO())
+          };
+          state.extraMeals[targetDay.id].push(entry);
+          state.scanHistory.unshift(entry);
+          if (state.scanHistory.length > 25) state.scanHistory = state.scanHistory.slice(0, 25);
+          saveState();
+          render();
+          showToast('Sumado a ' + targetDay.label + ' (+' + entry.kcal + ' kcal)');
+        } else if (action === 'readd-history') {
+          var hId = btn.getAttribute('data-id');
+          var found = null;
+          for (var f = 0; f < state.scanHistory.length; f++) {
+            if (state.scanHistory[f].id === hId) { found = state.scanHistory[f]; break; }
+          }
+          if (!found) return;
+          var dTarget = WEEKLY_MENU[state.selectedDayIdx] || WEEKLY_MENU[todayIndex];
+          if (!state.extraMeals[dTarget.id]) state.extraMeals[dTarget.id] = [];
+          state.extraMeals[dTarget.id].push(Object.assign({}, found, { id: 'ia_' + Date.now() }));
+          saveState();
+          render();
+          showToast('Sumado a ' + dTarget.label + ' (+' + found.kcal + ' kcal)');
+        } else if (action === 'delete-history') {
+          var delId = btn.getAttribute('data-id');
+          state.scanHistory = state.scanHistory.filter(function (x) { return x.id !== delId; });
+          saveState();
+          render();
+          showToast('Eliminado del historial');
+        }
+      });
+
+      document.addEventListener('change', function (ev) {
+        var target = ev.target;
+        if (!target) return;
+
+        if (target.id === 'input-camera' || target.id === 'input-gallery') {
+          var file = target.files && target.files[0];
+          if (!file) return;
+          scannerState.error = null;
+          scannerState.result = null;
+          compressImageFile(file)
+            .then(function (imgData) {
+              scannerState.previewUrl = imgData.dataUrl;
+              scannerState.base64 = imgData.base64;
+              scannerState.mimeType = imgData.mimeType;
+              render();
+            })
+            .catch(function (err) {
+              scannerState.error = err && err.message ? err.message : 'No se pudo procesar la foto.';
+              render();
+            });
+          return;
+        }
+
+        var rowItem = target.getAttribute('data-builder-item');
+        if (rowItem) {
+          var newItem = findCatalogItem(target.value);
+          for (var i = 0; i < state.builderRows.length; i++) {
+            if (state.builderRows[i].rowId === rowItem) {
+              state.builderRows[i].itemId = newItem.id;
+              state.builderRows[i].qty = newItem.defaultQty;
+              break;
+            }
+          }
+          saveState();
+          render();
+          return;
+        }
+
+        var rowQty = target.getAttribute('data-builder-qty');
+        if (rowQty) {
+          var qVal = Math.max(0, parseFloat(target.value) || 0);
+          for (var j = 0; j < state.builderRows.length; j++) {
+            if (state.builderRows[j].rowId === rowQty) {
+              state.builderRows[j].qty = qVal;
+              break;
+            }
+          }
+          saveState();
+          render();
+        }
+      });
+
+      document.addEventListener('input', function (ev) {
+        if (!ev.target) return;
+        if (ev.target.id === 'scanner-note') {
+          scannerState.note = ev.target.value;
+        } else if (ev.target.id === 'api-key-input') {
+          var val = ev.target.value.trim();
+          state.customApiKey = val;
+          if (scannerState.cachedModelKey && scannerState.cachedModelKey !== val) {
+            scannerState.activeModel = null;
+            scannerState.discoveredModels = null;
+          }
+          saveState();
+        }
+      });
+
+      document.addEventListener('submit', function (ev) {
+        if (!ev.target) return;
+        if (ev.target.id === 'weight-form') {
+          ev.preventDefault();
+          var dInp = document.getElementById('weight-date');
+          var wInp = document.getElementById('weight-input');
+          var val = parseFloat(wInp.value);
+          if (isNaN(val) || val < 40 || val > 200) return;
+          var dateVal = (dInp && dInp.value) ? dInp.value : getTodayDateISO();
+          state.weights.unshift({ id: 'w_' + Date.now(), date: dateVal, weight: val });
+          saveState();
+          render();
+          showToast('Peso registrado: ' + val.toFixed(1) + ' kg');
+        } else if (ev.target.id === 'add-inv-form') {
+          ev.preventDefault();
+          var nInp = document.getElementById('new-inv-name');
+          var qInp = document.getElementById('new-inv-qty');
+          var cInp = document.getElementById('new-inv-cat');
+          var name = nInp.value.trim();
+          if (!name) return;
+          state.customInventory.push({
+            id: 'cinv_' + Date.now(),
+            catId: cInp.value,
+            name: name,
+            qty: qInp.value.trim() || '1 ud'
+          });
+          saveState();
+          render();
+          showToast('Añadido a la nevera');
+        }
+      });
+
+      // Render inicial inmediato
+      render();
+    })();
+  </script>
+</body>
+</html>
