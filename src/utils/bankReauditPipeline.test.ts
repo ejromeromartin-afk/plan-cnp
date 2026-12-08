@@ -9,6 +9,7 @@ import {
   chunkQuestionsForReaudit,
   countPendingReaudit,
   detectBankDuplicateMap,
+  formatReauditBatchHttpError,
   REAUDIT_BATCH_SIZE,
   selectQuestionsForReaudit,
   summarizeBankReaudit,
@@ -342,4 +343,47 @@ test('Staging quick key switch, inline edit, toggle, and buildReauditCommitPlan 
   assert.equal(plan.updatedContentCount, 1);
   assert.equal(plan.keptStampedCount, 2);
   assert.equal(plan.deletedCount, 1);
+});
+
+test('formatReauditBatchHttpError always includes HTTP status and concrete reason across 404, 429, 503, and apiError', () => {
+  const static404 = formatReauditBatchHttpError({
+    status: 404,
+    batchNumber: 1,
+    totalBatches: 1,
+    rawBody: '<html><body>404: NOT_FOUND</body></html>',
+  });
+  assert.match(static404, /Error en el lote 1 de 1 \(HTTP 404\):/);
+  assert.match(static404, /\/api\/study\/reaudit-bank-batch/);
+
+  const model404 = formatReauditBatchHttpError({
+    status: 404,
+    batchNumber: 2,
+    totalBatches: 3,
+    rawBody: 'models/gemini-1.5-flash is not found',
+  });
+  assert.match(model404, /Error en el lote 2 de 3 \(HTTP 404\):/);
+  assert.match(model404, /modelo de Gemini no encontrado/i);
+
+  const structured403 = formatReauditBatchHttpError({
+    status: 403,
+    batchNumber: 1,
+    totalBatches: 2,
+    apiError: 'La clave GEMINI_API_KEY es inválida o no tiene permisos (HTTP 403).',
+  });
+  assert.match(structured403, /Error en el lote 1 de 2 \(HTTP 403\): La clave GEMINI_API_KEY/);
+  assert.doesNotMatch(structured403, /\(HTTP 403\).*\(HTTP 403\)/);
+
+  const quota429 = formatReauditBatchHttpError({
+    status: 429,
+    batchNumber: 1,
+    totalBatches: 1,
+  });
+  assert.match(quota429, /\(HTTP 429\):.*cuota/i);
+
+  const missingKey503 = formatReauditBatchHttpError({
+    status: 503,
+    batchNumber: 1,
+    totalBatches: 1,
+  });
+  assert.match(missingKey503, /\(HTTP 503\):.*GEMINI_API_KEY/);
 });

@@ -685,3 +685,75 @@ export function buildReauditCommitPlan(
     deletedCount: deleteIds.length,
   };
 }
+
+export interface ReauditBatchHttpErrorInput {
+  status: number;
+  batchNumber?: number;
+  totalBatches?: number;
+  apiError?: string | null;
+  rawBody?: string | null;
+}
+
+function extractReadableBodySnippet(rawBody?: string | null): string {
+  if (!rawBody || typeof rawBody !== 'string') return '';
+  const stripped = rawBody
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) return '';
+  return stripped.slice(0, 180);
+}
+
+/**
+ * Formats an HTTP error from `/api/study/reaudit-bank-batch` so the UI ALWAYS displays
+ * both the HTTP status code and the concrete reason returned by the server/API
+ * (e.g., missing API key, exhausted quota, model not found, or missing static-host endpoint).
+ */
+export function formatReauditBatchHttpError(input: ReauditBatchHttpErrorInput): string {
+  const { status, batchNumber, totalBatches, apiError, rawBody } = input;
+  const batchPrefix =
+    typeof batchNumber === 'number' && typeof totalBatches === 'number' && totalBatches > 0
+      ? `Error en el lote ${batchNumber} de ${totalBatches} (HTTP ${status}): `
+      : `Error en la re-auditoría (HTTP ${status}): `;
+
+  const cleanApiError = typeof apiError === 'string' ? apiError.trim() : '';
+  if (cleanApiError) {
+    const withoutDupCode = cleanApiError.replace(new RegExp(`\\s*\\(HTTP\\s*${status}\\)`, 'gi'), '').trim();
+    return `${batchPrefix}${withoutDupCode}`;
+  }
+
+  if (status === 404) {
+    const snippet = extractReadableBodySnippet(rawBody);
+    const isModelNotFound = /model|gemini|generatecontent/i.test(snippet);
+    if (isModelNotFound) {
+      return `${batchPrefix}modelo de Gemini no encontrado o no soportado (${snippet}).`;
+    }
+    return `${batchPrefix}no se encontró el endpoint /api/study/reaudit-bank-batch en el despliegue (comprueba que las funciones serverless /api estén activas y GEMINI_API_KEY configurada).`;
+  }
+
+  if (status === 401 || status === 403) {
+    return `${batchPrefix}clave de API de Gemini no válida o sin permisos.`;
+  }
+
+  if (status === 429) {
+    return `${batchPrefix}cuota de peticiones de Gemini agotada temporalmente. Espera unos segundos y pulsa «Reintentar».`;
+  }
+
+  if (status === 503) {
+    return `${batchPrefix}servicio de Gemini no disponible o clave GEMINI_API_KEY sin configurar en el servidor.`;
+  }
+
+  if (status === 504) {
+    return `${batchPrefix}tiempo de espera agotado al procesar el lote. Pulsa «Reintentar» para continuar.`;
+  }
+
+  const snippet = extractReadableBodySnippet(rawBody);
+  if (snippet) {
+    return `${batchPrefix}${snippet}`;
+  }
+
+  return `${batchPrefix}la API devolvió una respuesta inesperada. Pulsa «Reintentar».`;
+}
+

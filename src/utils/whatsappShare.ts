@@ -185,19 +185,17 @@ export function formatStudyWhatsAppMessage(
     StudyHistoryRecord,
     'label' | 'mode' | 'score' | 'correct' | 'wrong' | 'blank' | 'total' | 'date'
   >,
-  cutoff: number,
+  _cutoff = 5,
   coachUrl?: string
 ): WhatsAppSharePayload {
-  const isApto = rec.score >= cutoff;
+  const isStrong = rec.score >= 5;
   const dateShort = rec.date.slice(0, 10);
   const accPct = rec.total > 0 ? Math.round((rec.correct / rec.total) * 100) : 0;
 
   const lines = [
     `Hola Raúl, acabo de terminar un test de estudio (${dateShort}):`,
     `• Prueba: ${rec.label} (${rec.mode === 'simulacro' ? 'Simulacro oficial' : 'Estudio'})`,
-    `• Nota: ${rec.score.toFixed(2)} / 10 (Corte ${cutoff.toFixed(2)}) · ${
-      isApto ? 'APTO' : 'POR DEBAJO DEL CORTE'
-    }`,
+    `• Nota: ${rec.score.toFixed(2)} / 10`,
     `• Desglose: ${rec.correct} aciertos · ${rec.wrong} fallos · ${rec.blank} en blanco (${accPct}% acierto)`,
   ];
   if (coachUrl) {
@@ -209,18 +207,18 @@ export function formatStudyWhatsAppMessage(
     kind: 'study',
     badge: rec.mode === 'simulacro' ? 'Simulacro CNP' : 'Test de Estudio',
     title: rec.label,
-    subtitle: `${rec.total} preguntas · Corte objetivo ${cutoff.toFixed(2)}`,
+    subtitle: `${rec.total} preguntas · Escala 0–10`,
     dateLabel: dateShort,
     athleteName,
-    accent: isApto ? 'emerald' : 'amber',
+    accent: isStrong ? 'emerald' : 'amber',
     headlineValue: rec.score.toFixed(2),
-    headlineLabel: isApto ? 'APTO SOBRE CORTE' : `CORTE ${cutoff.toFixed(2)}`,
+    headlineLabel: 'NOTA / 10',
     statusTag: {
-      text: isApto ? 'APTO · POR ENCIMA DEL CORTE' : 'REPASAR FALLOS DEL TEMA',
-      tone: isApto ? 'emerald' : 'rose',
+      text: `${rec.score.toFixed(2)} / 10 · ${accPct}% ACIERTO`,
+      tone: isStrong ? 'emerald' : 'amber',
     },
     metrics: [
-      { label: 'Nota neta', value: `${rec.score.toFixed(2)}`, sub: 'escala 0–10', tone: isApto ? 'emerald' : 'amber' },
+      { label: 'Nota neta', value: `${rec.score.toFixed(2)}`, sub: 'sobre 10', tone: isStrong ? 'emerald' : 'amber' },
       { label: 'Aciertos', value: `${rec.correct}/${rec.total}`, sub: `${accPct}%`, tone: 'emerald' },
       { label: 'Fallos', value: `${rec.wrong}`, sub: 'penalizan 0,50', tone: rec.wrong > 0 ? 'rose' : 'slate' },
       { label: 'En blanco', value: `${rec.blank}`, sub: 'sin penalizar', tone: 'slate' },
@@ -231,7 +229,7 @@ export function formatStudyWhatsAppMessage(
         value: Math.max(0, rec.score),
         max: 10,
         valueLabel: `${rec.score.toFixed(2)} / 10`,
-        tone: isApto ? 'emerald' : 'amber',
+        tone: isStrong ? 'emerald' : 'amber',
       },
       {
         label: 'Aciertos',
@@ -248,7 +246,7 @@ export function formatStudyWhatsAppMessage(
         tone: 'rose',
       },
     ],
-    footerNote: `Corte CNP configurado: ${cutoff.toFixed(2)} · Plan CNP para Raúl`,
+    footerNote: 'Escala 0–10 · Plan CNP para Raúl',
     fileName: `test-estudio-raul-${dateShort}.png`,
   };
 
@@ -322,10 +320,10 @@ export function formatTopicReadWhatsAppMessage(
 export function formatPsicoWhatsAppMessage(
   athleteName: string,
   rec: PsicoHistoryRecord,
-  cutoff: number,
+  _cutoff = 5,
   coachUrl?: string
 ): WhatsAppSharePayload {
-  const isApto = rec.score >= cutoff;
+  const isStrong = rec.score >= 5;
   const dateShort = rec.date.slice(0, 10);
   const mins = Math.floor(rec.timeSpentSec / 60);
   const secs = rec.timeSpentSec % 60;
@@ -335,9 +333,7 @@ export function formatPsicoWhatsAppMessage(
   const lines = [
     `Hola Raúl, acabo de terminar un psicotécnico (${dateShort}):`,
     `• Prueba: ${rec.label}`,
-    `• Nota: ${rec.score.toFixed(2)} / 10 (Corte ${cutoff.toFixed(2)}) · ${
-      isApto ? 'APTO' : 'BAJO CORTE'
-    }`,
+    `• Nota: ${rec.score.toFixed(2)} / 10`,
     `• Desglose: ${rec.correct}/${rec.total} aciertos · ${rec.wrong} fallos · ${rec.blank} blancos · Tiempo ${timeTxt}`,
   ];
   if (coachUrl) {
@@ -352,15 +348,15 @@ export function formatPsicoWhatsAppMessage(
     subtitle: `Fórmula oficial 4 opciones (-0,33) · Tiempo ${timeTxt}`,
     dateLabel: dateShort,
     athleteName,
-    accent: isApto ? 'emerald' : 'amber',
+    accent: isStrong ? 'emerald' : 'amber',
     headlineValue: rec.score.toFixed(2),
-    headlineLabel: isApto ? 'APTO PSICOS' : `CORTE ${cutoff.toFixed(2)}`,
+    headlineLabel: 'NOTA / 10',
     statusTag: {
-      text: isApto ? 'PSICOTÉCNICO APTO' : 'SEGUIR PULIENDO VELOCIDAD',
-      tone: isApto ? 'emerald' : 'amber',
+      text: `${rec.score.toFixed(2)} / 10 · ${accPct}% PRECISIÓN`,
+      tone: isStrong ? 'emerald' : 'amber',
     },
     metrics: [
-      { label: 'Nota', value: rec.score.toFixed(2), sub: 'escala 0–10', tone: isApto ? 'emerald' : 'amber' },
+      { label: 'Nota', value: rec.score.toFixed(2), sub: 'sobre 10', tone: isStrong ? 'emerald' : 'amber' },
       { label: 'Aciertos', value: `${rec.correct}/${rec.total}`, sub: `${accPct}%`, tone: 'emerald' },
       { label: 'Fallos', value: `${rec.wrong}`, sub: 'restan 1/3', tone: rec.wrong > 0 ? 'rose' : 'slate' },
       { label: 'Tiempo', value: timeTxt, sub: 'cronometrado', tone: 'sky' },
@@ -371,7 +367,7 @@ export function formatPsicoWhatsAppMessage(
         value: Math.max(0, rec.score),
         max: 10,
         valueLabel: `${rec.score.toFixed(2)} / 10`,
-        tone: isApto ? 'emerald' : 'amber',
+        tone: isStrong ? 'emerald' : 'amber',
       },
       {
         label: 'Precisión',
@@ -556,10 +552,10 @@ export function formatDailySummaryWhatsAppMessage(input: {
     `• Horario: ${horarioTxt}`,
     `• Físico: 1.000 m proy. ${formatClock(input.projected1000mSec)} (Obj ${formatClock(input.target1000mSec)}) · Dominadas ${input.currentPullupsMax}/${input.targetPullups}`,
     `• Peso & Nutrición hoy: ${input.currentWeightKg.toFixed(1)} kg (Obj ${input.targetWeightKg.toFixed(1)} kg) · ${input.todayKcal}/${input.targetKcal} kcal · ${input.todayProt}/${input.targetProt} g prot`,
-    `• Estudio Edupol (simulacros 100p): ${
+    `• Estudio Edupol: ${
       input.studyTestsCount > 0
-        ? `Media ${input.studyAvgScore.toFixed(2)} / corte ${input.studyCutoff.toFixed(2)} (${input.studyTestsCount} sim.)`
-        : 'Sin simulacros de 100 preguntas aún'
+        ? `Media ${input.studyAvgScore.toFixed(2)} / 10 (${input.studyTestsCount} tests)`
+        : 'Sin tests registrados aún'
     }`,
   ];
   if (input.coachUrl) {
@@ -597,10 +593,10 @@ export function formatDailySummaryWhatsAppMessage(input: {
         tone: 'amber',
       },
       {
-        label: 'Media 100p',
-        value: input.studyTestsCount > 0 ? input.studyAvgScore.toFixed(2) : '—',
-        sub: `Corte ${input.studyCutoff.toFixed(2)}`,
-        tone: input.studyTestsCount > 0 && input.studyAvgScore >= input.studyCutoff ? 'emerald' : 'rose',
+        label: 'Media estudio',
+        value: input.studyTestsCount > 0 ? `${input.studyAvgScore.toFixed(2)} / 10` : '— / 10',
+        sub: `${input.studyTestsCount} tests`,
+        tone: input.studyTestsCount > 0 && input.studyAvgScore >= 5 ? 'emerald' : 'sky',
       },
     ],
     bars: [
@@ -680,10 +676,10 @@ function buildPeriodSummaryWhatsAppMessage(input: PeriodSummaryInput): WhatsAppS
     `• Proyección 1.000 m: ${formatClock(input.projected1000mSec)} (Obj ${formatClock(input.target1000mSec)})`,
     `• Peso: ${input.currentWeightKg.toFixed(1)} kg (Obj ${input.targetWeightKg.toFixed(1)} kg · ${totalWeightDelta > 0 ? '+' : ''}${totalWeightDelta.toFixed(1)} kg desde inicio)`,
     `• Cumplimiento horario: ${scheduleLine}`,
-    `• Simulacros 100p Edupol: ${
+    `• Estudio Edupol: ${
       input.studySimulacrosCount > 0
-        ? `Media ${input.studyAvgScore.toFixed(2)} / corte ${input.studyCutoff.toFixed(2)} (${input.periodSimulacrosCount} en el periodo · ${input.studySimulacrosCount} totales)`
-        : 'Sin simulacros de 100 preguntas registrados aún'
+        ? `Media ${input.studyAvgScore.toFixed(2)} / 10 (${input.periodSimulacrosCount} en el periodo · ${input.studySimulacrosCount} totales)`
+        : 'Sin tests registrados aún'
     }`,
   ];
   if (input.coachUrl) {
@@ -728,13 +724,13 @@ function buildPeriodSummaryWhatsAppMessage(input: PeriodSummaryInput): WhatsAppS
         tone: 'sky',
       },
       {
-        label: 'Media 100p',
-        value: input.studySimulacrosCount > 0 ? input.studyAvgScore.toFixed(2) : '—',
-        sub: `${input.periodSimulacrosCount} sim. (${isWeekly ? '7d' : '30d'})`,
+        label: 'Media estudio',
+        value: input.studySimulacrosCount > 0 ? `${input.studyAvgScore.toFixed(2)} / 10` : '— / 10',
+        sub: `${input.periodSimulacrosCount} tests (${isWeekly ? '7d' : '30d'})`,
         tone:
-          input.studySimulacrosCount > 0 && input.studyAvgScore >= input.studyCutoff
+          input.studySimulacrosCount > 0 && input.studyAvgScore >= 5
             ? 'emerald'
-            : 'amber',
+            : 'sky',
       },
     ],
     lineChart:
@@ -763,15 +759,15 @@ function buildPeriodSummaryWhatsAppMessage(input: PeriodSummaryInput): WhatsAppS
         tone: 'sky',
       },
       {
-        label: 'Nota media simulacros 100p',
+        label: 'Nota media de estudio',
         value: Math.max(0, input.studyAvgScore),
         max: 10,
         valueLabel:
-          input.studySimulacrosCount > 0 ? `${input.studyAvgScore.toFixed(2)} / 10` : 'Sin 100p',
+          input.studySimulacrosCount > 0 ? `${input.studyAvgScore.toFixed(2)} / 10` : '— / 10',
         tone:
-          input.studySimulacrosCount > 0 && input.studyAvgScore >= input.studyCutoff
+          input.studySimulacrosCount > 0 && input.studyAvgScore >= 5
             ? 'emerald'
-            : 'amber',
+            : 'sky',
       },
     ],
     footerNote: `Resumen ${input.period} · Plan CNP para Raúl`,

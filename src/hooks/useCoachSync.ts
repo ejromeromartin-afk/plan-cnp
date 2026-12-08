@@ -12,7 +12,12 @@ import type { StudyExamType, StudyHistoryRecord } from '../types/study';
 import type { AthleteProfile, BodyWeightEntry, WorkoutLog } from '../types/training';
 import { shouldPublishCoachSnapshot } from '../utils/cloudSyncPolicy';
 import type { ScheduleAdherenceMetrics } from '../utils/scheduleMetrics';
-import { classifyStudyExamType, splitCoachTestsByExamType } from '../utils/studyStats';
+import {
+  classifyStudyExamType,
+  computeAllStudyTestsSummary,
+  INTERNAL_COMPAT_CUTOFF,
+  splitCoachTestsByExamType,
+} from '../utils/studyStats';
 import { project1000mSeconds } from '../utils/trainingMath';
 
 const SHARE_CODE_KEY = 'plan_cnp_coach_share_code_v1';
@@ -195,9 +200,7 @@ export function useCoachSync(params: UseCoachSyncParams) {
     const clamp = (val: number, min: number, max: number) =>
       Math.max(min, Math.min(max, Number.isFinite(val) ? val : min));
 
-    const simulacrosCount = params.studyHistory.filter(
-      (t) => classifyStudyExamType(t) === 'SIMULACRO_100'
-    ).length;
+    const allTestsSummary = computeAllStudyTestsSummary(params.studyHistory);
 
     return {
       ownerId: params.user?.uid || 'local_preview',
@@ -216,9 +219,9 @@ export function useCoachSync(params: UseCoachSyncParams) {
       scheduleDailyPct: Math.round(clamp(params.scheduleMetrics.daily.pct, 0, 100)),
       scheduleWeeklyPct: Math.round(clamp(params.scheduleMetrics.weekly.pct, 0, 100)),
       scheduleMonthlyPct: Math.round(clamp(params.scheduleMetrics.monthly.pct, 0, 100)),
-      studyAvgScore: Number(clamp(params.studyAvgScore, 0, 10).toFixed(2)),
-      studyCutoff: Number(clamp(params.studyCutoff, 1, 10).toFixed(2)),
-      studyTestsCount: Math.round(clamp(simulacrosCount, 0, 5000)),
+      studyAvgScore: Number(clamp(allTestsSummary.avgScore, 0, 10).toFixed(2)),
+      studyCutoff: INTERNAL_COMPAT_CUTOFF,
+      studyTestsCount: Math.round(clamp(allTestsSummary.testsCount, 0, 5000)),
       studyBankCount: Math.round(clamp(params.studyBankCount, 0, 50000)),
       recentWorkouts: params.logs.slice(0, 12).map((l) => ({
         date: l.date,
@@ -337,8 +340,40 @@ export function useCoachSync(params: UseCoachSyncParams) {
     []
   );
 
-  // Coach snapshot writes ONLY happen on explicit user actions (manual Sync or "Actualizar" in Progreso),
-  // never as an automatic background timer on page load/hydration, preserving daily Firestore write quota.
+  // Automatically update active coachSnapshots/{shareCode} when tests are completed or deleted
+  // (signature deduplication inside executePublish skips no-op writes to preserve Firestore quota).
+  const studyHistoryFingerprint = params.studyHistory
+    .map((h) => `${h.id}:${h.score}:${h.total}`)
+    .join('|');
+  const prevHistoryFingerprintRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!params.authReady || !params.user?.uid) return;
+    if (prevHistoryFingerprintRef.current === null) {
+      prevHistoryFingerprintRef.current = studyHistoryFingerprint;
+      // On first signed-in mount with existing tests, sync once if the stored signature differs
+      // (upgrades legacy snapshots that had studyTestsCount: 0).
+      if (params.studyHistory.length > 0) {
+        const initTimer = window.setTimeout(() => {
+          void executePublish({ force: false, interactive: false });
+        }, 1200);
+        return () => window.clearTimeout(initTimer);
+      }
+      return;
+    }
+    if (prevHistoryFingerprintRef.current !== studyHistoryFingerprint) {
+      prevHistoryFingerprintRef.current = studyHistoryFingerprint;
+      const timer = window.setTimeout(() => {
+        void executePublish({ force: false, interactive: false });
+      }, 500);
+      return () => window.clearTimeout(timer);
+    }
+  }, [params.authReady, params.user?.uid, params.studyHistory.length, studyHistoryFingerprint, executePublish]);
+
+  const syncIfChanged = useCallback(async (): Promise<boolean> => {
+    return executePublish({ force: false, interactive: false });
+  }, [executePublish]);
+
   const publishNow = useCallback(
     async (options?: { force?: boolean }): Promise<boolean> => {
       return executePublish({ force: options?.force ?? true, interactive: true });
@@ -372,6 +407,7 @@ export function useCoachSync(params: UseCoachSyncParams) {
     lastPublishedAt,
     publishing,
     publishNow,
+    syncIfChanged,
     regenerateShareCode,
   };
 }

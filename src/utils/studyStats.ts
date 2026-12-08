@@ -120,3 +120,105 @@ export function computeGeneralSimulacroStats<T extends GeneralSimulacroRecordLik
     passedCount,
   };
 }
+
+/**
+ * Fixed internal numeric value sent to Firestore (`studyState.cutoff` and `coachSnapshots.studyCutoff`)
+ * solely to maintain backward compatibility with existing `firestore.rules` (which require a number in [1, 10]).
+ * Never displayed or edited in the UI.
+ */
+export const INTERNAL_COMPAT_CUTOFF = 5;
+
+export interface AllStudyTestsSummary {
+  testsCount: number;
+  avgScore: number;
+  bestScore: number;
+}
+
+/**
+ * Computes test count, average score (0–10), and best score across ALL completed tests
+ * in `studyHistory` (simulacros, topic tests, "Test de hoy", and study-mode quizzes).
+ */
+export function computeAllStudyTestsSummary<T extends Pick<GeneralSimulacroRecordLike, 'score'>>(
+  history: readonly T[]
+): AllStudyTestsSummary {
+  const valid = history.filter((rec) => rec && typeof rec.score === 'number' && Number.isFinite(rec.score));
+  const testsCount = valid.length;
+  if (testsCount === 0) {
+    return { testsCount: 0, avgScore: 0, bestScore: 0 };
+  }
+  const sum = valid.reduce((acc, rec) => acc + Math.max(0, Math.min(10, rec.score)), 0);
+  const best = Math.max(...valid.map((rec) => Math.max(0, Math.min(10, rec.score))));
+  return {
+    testsCount,
+    avgScore: Number((sum / testsCount).toFixed(2)),
+    bestScore: Number(best.toFixed(2)),
+  };
+}
+
+export interface CoachStudyDisplayStats {
+  testsCount: number;
+  avgScore: number;
+  hasTests: boolean;
+}
+
+/**
+ * Resolves the study test counter and average score for the Coach Portal "Estudio" card.
+ * If an older snapshot has `studyTestsCount === 0` while `recentTests` contains completed tests,
+ * falls back to `recentTests` so "SIN TESTS" is never displayed when tests exist.
+ */
+export function resolveCoachStudyDisplayStats(snapshot: {
+  studyTestsCount?: number;
+  studyAvgScore?: number;
+  recentTests?: ReadonlyArray<{ score: number }>;
+}): CoachStudyDisplayStats {
+  const recent = Array.isArray(snapshot.recentTests)
+    ? snapshot.recentTests.filter((t) => t && typeof t.score === 'number' && Number.isFinite(t.score))
+    : [];
+  const rawCount =
+    typeof snapshot.studyTestsCount === 'number' && Number.isFinite(snapshot.studyTestsCount)
+      ? Math.max(0, Math.round(snapshot.studyTestsCount))
+      : 0;
+  const rawAvg =
+    typeof snapshot.studyAvgScore === 'number' && Number.isFinite(snapshot.studyAvgScore)
+      ? Math.max(0, Math.min(10, Number(snapshot.studyAvgScore.toFixed(2))))
+      : 0;
+
+  if (rawCount > 0) {
+    const derivedAvg =
+      rawAvg > 0
+        ? rawAvg
+        : recent.length > 0
+          ? Number(
+              (
+                recent.reduce((acc, t) => acc + Math.max(0, Math.min(10, t.score)), 0) /
+                recent.length
+              ).toFixed(2)
+            )
+          : 0;
+    return {
+      testsCount: Math.max(rawCount, recent.length),
+      avgScore: derivedAvg,
+      hasTests: true,
+    };
+  }
+
+  if (recent.length > 0) {
+    const fallbackAvg = Number(
+      (
+        recent.reduce((acc, t) => acc + Math.max(0, Math.min(10, t.score)), 0) / recent.length
+      ).toFixed(2)
+    );
+    return {
+      testsCount: recent.length,
+      avgScore: fallbackAvg,
+      hasTests: true,
+    };
+  }
+
+  return {
+    testsCount: 0,
+    avgScore: 0,
+    hasTests: false,
+  };
+}
+

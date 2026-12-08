@@ -1,60 +1,32 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { doc, onSnapshot, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { doc, onSnapshot } from 'firebase/firestore';
 import {
   Activity,
   BookOpen,
   CalendarCheck,
-  Check,
   Dumbbell,
   Footprints,
-  Minus,
-  Plus,
   RefreshCw,
   Scale,
   Shield,
-  SlidersHorizontal,
   TrendingDown,
   Utensils,
 } from 'lucide-react';
-import {
-  auth,
-  db,
-  isFirestoreQuotaPaused,
-  raceWithFirestoreQuotaPause,
-} from '../lib/firebase';
+import { db } from '../lib/firebase';
 import {
   COACH_LOCAL_PREVIEW_PREFIX,
   type CoachSnapshotDoc,
 } from '../hooks/useCoachSync';
 import {
   computeGeneralSimulacroStats,
+  INTERNAL_COMPAT_CUTOFF,
+  resolveCoachStudyDisplayStats,
   splitCoachTestsByExamType,
 } from '../utils/studyStats';
 import { formatClock, formatPace } from '../utils/trainingMath';
 
 interface CoachPortalViewProps {
   shareCode: string;
-}
-
-const COACH_CUTOFF_STORAGE_PREFIX = 'plan_cnp_coach_cutoff_v1_';
-
-function loadLocalCoachCutoff(shareCode: string): number | null {
-  try {
-    const raw = window.localStorage.getItem(`${COACH_CUTOFF_STORAGE_PREFIX}${shareCode}`);
-    if (!raw) return null;
-    const n = parseFloat(raw);
-    return Number.isFinite(n) && n >= 1 && n <= 10 ? Number(n.toFixed(2)) : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveLocalCoachCutoff(shareCode: string, cutoff: number) {
-  try {
-    window.localStorage.setItem(`${COACH_CUTOFF_STORAGE_PREFIX}${shareCode}`, cutoff.toFixed(2));
-  } catch {
-    // Ignore storage quota issues
-  }
 }
 
 function loadLocalPreviewSnapshot(shareCode: string): CoachSnapshotDoc | null {
@@ -121,14 +93,6 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Interactive editable nota de corte (always live for the coach, and cloud-persisted when signed in as owner)
-  const [cutoffOverride, setCutoffOverride] = useState<number | null>(() =>
-    loadLocalCoachCutoff(shareCode)
-  );
-  const [cutoffInput, setCutoffInput] = useState<string>('');
-  const [cutoffSavedNotice, setCutoffSavedNotice] = useState<string | null>(null);
-  const [savingCutoff, setSavingCutoff] = useState(false);
-
   useEffect(() => {
     if (!/^[a-zA-Z0-9_-]{16,64}$/.test(shareCode)) {
       setError('El enlace del preparador no tiene un código válido.');
@@ -170,9 +134,6 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
         };
         setSnapshot(data);
         setError(null);
-        setCutoffInput((prev) =>
-          prev ? prev : String(loadLocalCoachCutoff(shareCode) ?? data.studyCutoff ?? 7.7)
-        );
         if (data.updatedAt?.toDate) {
           setUpdatedLabel(
             data.updatedAt.toDate().toLocaleString('es-ES', {
@@ -200,64 +161,11 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
     return () => unsub();
   }, [shareCode]);
 
-  const effectiveCutoff = useMemo(() => {
-    if (cutoffOverride !== null) return cutoffOverride;
-    return snapshot?.studyCutoff ?? 7.7;
-  }, [cutoffOverride, snapshot?.studyCutoff]);
-
-  useEffect(() => {
-    if (snapshot && !cutoffInput) {
-      setCutoffInput(effectiveCutoff.toFixed(2));
-    }
-  }, [snapshot, effectiveCutoff, cutoffInput]);
-
-  const applyCutoffValue = async (rawVal: number) => {
-    const clamped = Math.max(1, Math.min(10, Number(rawVal.toFixed(2))));
-    setCutoffOverride(clamped);
-    setCutoffInput(clamped.toFixed(2));
-    saveLocalCoachCutoff(shareCode, clamped);
-
-    const isOwner = Boolean(snapshot && auth.currentUser && auth.currentUser.uid === snapshot.ownerId);
-    if (isOwner && snapshot && !isFirestoreQuotaPaused()) {
-      setSavingCutoff(true);
-      try {
-        await raceWithFirestoreQuotaPause(
-          updateDoc(doc(db, 'coachSnapshots', shareCode), {
-            studyCutoff: clamped,
-            updatedAt: serverTimestamp(),
-          })
-        );
-        await raceWithFirestoreQuotaPause(
-          updateDoc(doc(db, `users/${snapshot.ownerId}/studyState`, 'current'), {
-            cutoff: clamped,
-            updatedAt: serverTimestamp(),
-          })
-        ).catch(() => {
-          // Ignore if studyState doc hasn't been created yet
-        });
-        setCutoffSavedNotice(`Nota de corte ${clamped.toFixed(2)} guardada en nube`);
-      } catch {
-        setCutoffSavedNotice(`Corte ${clamped.toFixed(2)} aplicado en este dispositivo`);
-      } finally {
-        setSavingCutoff(false);
-      }
-    } else {
-      setCutoffSavedNotice(`Corte ${clamped.toFixed(2)} aplicado en la vista del preparador`);
-    }
-    window.setTimeout(() => setCutoffSavedNotice(null), 2600);
-  };
-
-  const handleCutoffFormSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const parsed = parseFloat(cutoffInput.replace(',', '.'));
-    if (!Number.isFinite(parsed)) return;
-    void applyCutoffValue(parsed);
-  };
-
   const derived = useMemo(() => {
     if (!snapshot) return null;
     const { simulacros100, topicTests } = splitCoachTestsByExamType(snapshot.recentTests);
-    const simStats = computeGeneralSimulacroStats(simulacros100, effectiveCutoff);
+    const simStats = computeGeneralSimulacroStats(simulacros100, INTERNAL_COMPAT_CUTOFF);
+    const studyDisplay = resolveCoachStudyDisplayStats(snapshot);
 
     const simulacrosChrono = [...simulacros100].sort((a, b) =>
       String(a.date || '').localeCompare(String(b.date || ''))
@@ -266,13 +174,7 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
       String(a.date || '').localeCompare(String(b.date || ''))
     );
 
-    const aptosCount = simStats.passedCount;
-    const aptoPct =
-      simStats.generalCount > 0
-        ? Math.round((aptosCount / simStats.generalCount) * 100)
-        : 0;
-    const avgTests =
-      simStats.generalCount > 0 ? simStats.avgScore : snapshot.studyAvgScore;
+    const simAvgScore = simStats.avgScore;
     const topicAvgScore =
       topicTests.length > 0
         ? Number(
@@ -305,14 +207,13 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
     );
 
     return {
+      studyDisplay,
       simulacros100,
       simulacrosChrono,
       topicTests,
       topicTestsChrono,
+      simAvgScore,
       topicAvgScore,
-      aptosCount,
-      aptoPct,
-      avgTests,
       weightsChrono,
       weightDelta,
       weightRemaining,
@@ -321,7 +222,7 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
       kcalPct,
       protPct,
     };
-  }, [snapshot, effectiveCutoff]);
+  }, [snapshot]);
 
   return (
     <div className="min-h-screen bg-[#090e17] text-slate-100 pb-10">
@@ -467,104 +368,36 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                   </div>
                 </div>
 
-                <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3.5 space-y-1.5">
+                <div
+                  data-testid="coach-study-kpi-card"
+                  className="rounded-xl bg-[#090e17] border border-[#223047] p-3.5 space-y-1.5"
+                >
                   <div className="flex items-center justify-between text-[11px] font-semibold text-sky-300">
                     <span className="inline-flex items-center gap-1">
                       <BookOpen className="w-3.5 h-3.5" /> Estudio
                     </span>
                     <span
                       className={`font-mono-num text-[10px] font-bold ${
-                        derived.avgTests >= effectiveCutoff ? 'text-emerald-300' : 'text-rose-300'
+                        derived.studyDisplay.hasTests ? 'text-emerald-300' : 'text-slate-400'
                       }`}
                     >
-                      {snapshot.studyTestsCount > 0
-                        ? derived.avgTests >= effectiveCutoff
-                          ? 'APTO'
-                          : 'BAJO CORTE'
+                      {derived.studyDisplay.hasTests
+                        ? `${derived.studyDisplay.testsCount} ${
+                            derived.studyDisplay.testsCount === 1 ? 'TEST' : 'TESTS'
+                          }`
                         : 'SIN TESTS'}
                     </span>
                   </div>
                   <div className="font-mono-num text-2xl font-bold text-white">
-                    {snapshot.studyTestsCount > 0 ? derived.avgTests.toFixed(2) : '—'}
-                    <span className="text-sm text-amber-300 font-normal">
-                      /{effectiveCutoff.toFixed(2)}
-                    </span>
+                    {derived.studyDisplay.hasTests ? derived.studyDisplay.avgScore.toFixed(2) : '—'}{' '}
+                    <span className="text-sm text-slate-400 font-normal">/ 10</span>
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    {snapshot.studyTestsCount} tests · {snapshot.studyBankCount} preg.
+                    {derived.studyDisplay.testsCount}{' '}
+                    {derived.studyDisplay.testsCount === 1 ? 'test' : 'tests'} · {snapshot.studyBankCount} preg.
                   </div>
                 </div>
               </div>
-            </section>
-
-            {/* Editable Nota de Corte Control (Interactive for Coach) */}
-            <section
-              aria-label="Configurar nota de corte"
-              className="rounded-2xl bg-[#111927] border border-amber-400/40 p-4 sm:p-5 space-y-3"
-            >
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2 text-amber-300">
-                    <SlidersHorizontal className="w-4 h-4" />
-                    <h2 className="font-display text-lg font-bold text-white">
-                      Nota de corte editable · Simulador APTO
-                    </h2>
-                  </div>
-                  <p className="text-xs text-slate-400">
-                    Ajusta la nota de corte para recalcular al instante los aprobados y la línea de corte en las gráficas.
-                  </p>
-                </div>
-
-                <form
-                  onSubmit={handleCutoffFormSubmit}
-                  className="flex flex-wrap items-center gap-2 shrink-0"
-                >
-                  <button
-                    type="button"
-                    aria-label="Bajar nota de corte 0.1"
-                    onClick={() => void applyCutoffValue(effectiveCutoff - 0.1)}
-                    className="w-10 h-10 rounded-xl bg-[#090e17] border border-[#223047] hover:border-amber-400/60 text-slate-200 flex items-center justify-center cursor-pointer"
-                  >
-                    <Minus className="w-4 h-4" />
-                  </button>
-                  <input
-                    id="coach-cutoff-input"
-                    aria-label="Nota de corte"
-                    type="number"
-                    step="0.05"
-                    min="1"
-                    max="10"
-                    value={cutoffInput}
-                    onChange={(e) => setCutoffInput(e.target.value)}
-                    className="w-20 min-h-[40px] rounded-xl bg-[#090e17] border border-amber-400/50 px-2.5 text-center font-mono-num text-sm font-bold text-amber-300 outline-none focus:border-amber-300"
-                  />
-                  <button
-                    type="button"
-                    aria-label="Subir nota de corte 0.1"
-                    onClick={() => void applyCutoffValue(effectiveCutoff + 0.1)}
-                    className="w-10 h-10 rounded-xl bg-[#090e17] border border-[#223047] hover:border-amber-400/60 text-slate-200 flex items-center justify-center cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={savingCutoff}
-                    className="min-h-[40px] px-3.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    Aplicar corte
-                  </button>
-                </form>
-              </div>
-
-              {cutoffSavedNotice && (
-                <div
-                  role="status"
-                  className="rounded-xl bg-emerald-500/10 border border-emerald-500/35 px-3 py-2 text-xs text-emerald-300 font-medium"
-                >
-                  {cutoffSavedNotice}
-                </div>
-              )}
             </section>
 
             {/* Two Independent Study Charts: 100-Question Simulacros vs By-Topic Tests */}
@@ -583,13 +416,13 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                     </h2>
                     <p className="text-[11px] text-slate-400">
                       {derived.simulacros100.length > 0
-                        ? `${derived.aptosCount}/${derived.simulacros100.length} aptos frente a corte ${effectiveCutoff.toFixed(2)} (${derived.aptoPct}%)`
-                        : `Solo simulacros oficiales completos · Escala 0–10`}
+                        ? `${derived.simulacros100.length} simulacro${derived.simulacros100.length === 1 ? '' : 's'} oficiales · Escala 0–10`
+                        : 'Solo simulacros oficiales completos · Escala 0–10'}
                     </p>
                   </div>
                   <span className="font-mono-num text-xs font-bold text-emerald-300 bg-[#090e17] border border-[#223047] px-2.5 py-1 rounded-lg shrink-0">
                     {derived.simulacros100.length > 0
-                      ? `Media ${derived.avgTests.toFixed(2)}`
+                      ? `Media ${derived.simAvgScore.toFixed(2)} / 10`
                       : '0 sim.'}
                   </span>
                 </div>
@@ -610,7 +443,6 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                     const right = 342;
                     const top = 16;
                     const bottom = 108;
-                    const cutoffY = bottom - (effectiveCutoff / 10) * (bottom - top);
                     const coords = pts.map((t, i) => {
                       const x =
                         pts.length === 1
@@ -650,18 +482,6 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                             strokeDasharray="2,3"
                           />
                           <line x1={left} y1={bottom} x2={right} y2={bottom} stroke="#1e293b" strokeWidth="1" />
-                          <line
-                            x1={left}
-                            y1={cutoffY}
-                            x2={right}
-                            y2={cutoffY}
-                            stroke="#f59e0b"
-                            strokeDasharray="4,3"
-                            strokeWidth="1.5"
-                          />
-                          <text x="2" y={cutoffY + 3} fill="#fbbf24" fontSize="8.5" fontWeight="700">
-                            {effectiveCutoff.toFixed(1)}
-                          </text>
                           <text x="6" y={top + 4} fill="#64748b" fontSize="8.5">
                             10
                           </text>
@@ -688,7 +508,7 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                                 cx={c.x}
                                 cy={c.y}
                                 r="4.5"
-                                fill={c.score >= effectiveCutoff ? '#34d399' : '#f87171'}
+                                fill={c.score >= 5 ? '#34d399' : '#f87171'}
                                 stroke="#090e17"
                                 strokeWidth="1.8"
                               />
@@ -722,7 +542,7 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                 {derived.simulacros100.length > 0 && (
                   <div className="divide-y divide-[#223047]">
                     {derived.simulacros100.slice(0, 5).map((t, i) => {
-                      const passed = t.score >= effectiveCutoff;
+                      const isStrong = t.score >= 5;
                       return (
                         <div
                           key={`sim_${t.date}_${i}`}
@@ -736,12 +556,12 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                           </div>
                           <span
                             className={`font-mono-num font-bold px-2 py-0.5 rounded-md border shrink-0 ${
-                              passed
+                              isStrong
                                 ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
                                 : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
                             }`}
                           >
-                            {t.score.toFixed(2)}
+                            {t.score.toFixed(2)} / 10
                           </span>
                         </div>
                       );
@@ -770,7 +590,7 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                   </div>
                   <span className="font-mono-num text-xs font-bold text-sky-300 bg-[#090e17] border border-[#223047] px-2.5 py-1 rounded-lg shrink-0">
                     {derived.topicTests.length > 0
-                      ? `Media ${derived.topicAvgScore.toFixed(2)}`
+                      ? `Media ${derived.topicAvgScore.toFixed(2)} / 10`
                       : '0 tests'}
                   </span>
                 </div>
@@ -884,7 +704,7 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                             </div>
                           </div>
                           <span className="font-mono-num font-bold px-2 py-0.5 rounded-md border shrink-0 bg-sky-500/15 border-sky-500/35 text-sky-300">
-                            {t.score.toFixed(2)}
+                            {t.score.toFixed(2)} / 10
                           </span>
                         </div>
                       );
@@ -1020,22 +840,27 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
             </section>
 
             {/* Recent Workouts with Shoulder / Lumbar Safety Badges */}
+            {(() => {
+              const recentWorkouts = Array.isArray(snapshot.recentWorkouts)
+                ? snapshot.recentWorkouts
+                : [];
+              return (
             <section className="rounded-2xl bg-[#111927] border border-[#223047] p-4 sm:p-5 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-emerald-400">
                   <Activity className="w-4 h-4" />
                   <h2 className="font-display text-lg font-bold text-white">
-                    Últimos entrenamientos & Estado Articular ({snapshot.recentWorkouts.length})
+                    Últimos entrenamientos & Estado Articular ({recentWorkouts.length})
                   </h2>
                 </div>
                 <CalendarCheck className="w-4 h-4 text-slate-500" />
               </div>
 
-              {snapshot.recentWorkouts.length === 0 ? (
+              {recentWorkouts.length === 0 ? (
                 <p className="text-xs text-slate-400">Aún no hay entrenamientos registrados.</p>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                  {snapshot.recentWorkouts.map((w, idx) => {
+                  {recentWorkouts.map((w, idx) => {
                     const sh = statusBadgeStyle(w.shoulderStatus);
                     const lu = statusBadgeStyle(w.lumbarStatus);
                     return (
@@ -1076,6 +901,8 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                 </div>
               )}
             </section>
+              );
+            })()}
           </>
         )}
       </main>

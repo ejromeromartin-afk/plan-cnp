@@ -32,7 +32,7 @@ import {
   upsertCustomQuestionsInIdb,
   wipeLegacyStudyBankIdb,
 } from '../lib/localStudyBankDb';
-import { DEFAULT_CUTOFF } from '../data/studyData';
+import { INTERNAL_COMPAT_CUTOFF } from '../utils/studyStats';
 import {
   STUDY_SCHEMA_VERSION,
   type DriveTemarioIndex,
@@ -140,7 +140,7 @@ interface LocalStudySnapshot {
 }
 
 const DEFAULT_STUDY_STATE: StudyStateData = {
-  cutoff: DEFAULT_CUTOFF,
+  cutoff: INTERNAL_COMPAT_CUTOFF,
   wrongMap: {},
   favMap: {},
   qStats: {},
@@ -218,12 +218,7 @@ function loadLocalStudy(): { snapshot: LocalStudySnapshot; migratedFromLegacy: b
       snapshot: {
         schemaVersion: STUDY_SCHEMA_VERSION,
         studyState: {
-          cutoff:
-            typeof parsed.studyState?.cutoff === 'number' &&
-            parsed.studyState.cutoff >= 1 &&
-            parsed.studyState.cutoff <= 10
-              ? parsed.studyState.cutoff
-              : DEFAULT_CUTOFF,
+          cutoff: INTERNAL_COMPAT_CUTOFF,
           wrongMap: parsed.studyState?.wrongMap || {},
           favMap: parsed.studyState?.favMap || {},
           qStats: parsed.studyState?.qStats || {},
@@ -456,7 +451,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         await raceWithFirestoreQuotaPause(
           setDoc(doc(db, `users/${user.uid}/studyState`, 'current'), {
             userId: user.uid,
-            cutoff: Math.max(1, Math.min(10, Number(next.cutoff.toFixed(2)))),
+            cutoff: INTERNAL_COMPAT_CUTOFF,
             wrongMap: trimBoolMap(next.wrongMap, 1000),
             favMap: trimBoolMap(next.favMap, 1000),
             qStats: trimStatsMap(next.qStats, 1500),
@@ -548,7 +543,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         if (dirtyStudyStateRef.current && !snap.metadata.fromCache) return;
         const d = snap.data() as Partial<StudyStateData>;
         const next: StudyStateData = {
-          cutoff: typeof d.cutoff === 'number' ? d.cutoff : DEFAULT_CUTOFF,
+          cutoff: INTERNAL_COMPAT_CUTOFF,
           wrongMap: d.wrongMap || {},
           favMap: d.favMap || {},
           qStats: d.qStats || {},
@@ -686,7 +681,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       if (stateSnap.exists()) {
         const d = stateSnap.data() as Partial<StudyStateData>;
         const nextState: StudyStateData = {
-          cutoff: typeof d.cutoff === 'number' ? d.cutoff : DEFAULT_CUTOFF,
+          cutoff: INTERNAL_COMPAT_CUTOFF,
           wrongMap: d.wrongMap || {},
           favMap: d.favMap || {},
           qStats: d.qStats || {},

@@ -12,9 +12,7 @@ import {
   Footprints,
   Loader2,
   MessageCircle,
-  Minus,
   Pencil,
-  Plus,
   Scale,
   Sparkles,
   Target,
@@ -37,7 +35,11 @@ import type {
   WorkoutLog,
 } from '../types/training';
 import type { ScheduleAdherenceMetrics } from '../utils/scheduleMetrics';
-import { computeGeneralSimulacroStats } from '../utils/studyStats';
+import {
+  computeAllStudyTestsSummary,
+  computeGeneralSimulacroStats,
+  INTERNAL_COMPAT_CUTOFF,
+} from '../utils/studyStats';
 import {
   formatClock,
   formatPace,
@@ -80,7 +82,7 @@ interface ProgressWorkspaceProps {
   onShareMonthlySummaryWhatsApp: () => void;
   syncStatus: 'local' | 'syncing' | 'synced' | 'error';
   onUpdateProfile: (partial: Partial<Omit<AthleteProfile, 'userId' | 'updatedAt'>>) => Promise<void>;
-  onSetStudyCutoff: (val: number) => void;
+  onRefreshCoachSnapshot?: () => void;
   onAddWeight: (weightKg: number, dateStr?: string, note?: string) => Promise<void>;
   onDeleteWeight: (id: string) => Promise<void>;
   onClearQuestionBank: () => Promise<{ deletedCount: number }>;
@@ -106,7 +108,7 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
   onShareMonthlySummaryWhatsApp,
   syncStatus,
   onUpdateProfile,
-  onSetStudyCutoff,
+  onRefreshCoachSnapshot,
   onAddWeight,
   onDeleteWeight,
   onClearQuestionBank,
@@ -137,6 +139,11 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
     };
   }, [weighInTriggerNonce]);
 
+  // Automatically refresh coach snapshot in background if anything changed when opening Progreso
+  useEffect(() => {
+    onRefreshCoachSnapshot?.();
+  }, [onRefreshCoachSnapshot]);
+
   // Editable goals drawer state
   const [editingGoals, setEditingGoals] = useState(false);
   const [g1000m, setG1000m] = useState(formatClock(profile.target1000mSec));
@@ -145,7 +152,6 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
   const [gWeightTarget, setGWeightTarget] = useState(String(profile.targetWeightKg));
   const [gKcalTarget, setGKcalTarget] = useState(String(profile.targetKcal));
   const [gProtTarget, setGProtTarget] = useState(String(profile.targetProteinG));
-  const [gStudyCutoff, setGStudyCutoff] = useState(String(studyState.cutoff));
   const [savingGoals, setSavingGoals] = useState(false);
 
   // Gemini Coach AI tips state
@@ -161,10 +167,6 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
     setGKcalTarget(String(profile.targetKcal));
     setGProtTarget(String(profile.targetProteinG));
   }, [profile]);
-
-  useEffect(() => {
-    setGStudyCutoff(String(studyState.cutoff));
-  }, [studyState.cutoff]);
 
   const todayIso = getTodayISO();
   const todayLogs = useMemo(() => logs.filter((l) => l.date === todayIso), [logs, todayIso]);
@@ -220,9 +222,10 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
     [nutritionState.completedMeals]
   );
 
-  // Study (Edupol BOE 2026) metrics — Nota media ONLY from general 100-question simulacros
+  // Study (Edupol BOE 2026) metrics — clean 0–10 averages across tests + 100q simulacros
   const studyStats = useMemo(() => {
-    const simStats = computeGeneralSimulacroStats(studyHistory, studyState.cutoff);
+    const simStats = computeGeneralSimulacroStats(studyHistory, INTERNAL_COMPAT_CUTOFF);
+    const allStats = computeAllStudyTestsSummary(studyHistory);
     const wrongCount = studyQuestions.filter((q) => Boolean(studyState.wrongMap[q.id])).length;
 
     const blockAgg: Record<StudyBlockId, { c: number; w: number; t: number }> = {
@@ -269,16 +272,17 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
       generalSimulacros: simStats.generalSimulacros,
       count: simStats.generalCount,
       topicTestsCount: simStats.topicTestsCount,
-      totalTestsCount: simStats.totalTestsCount,
-      avg: simStats.avgScore,
-      best: simStats.bestScore,
-      aptos: simStats.passedCount,
+      totalTestsCount: allStats.testsCount,
+      avg: allStats.avgScore,
+      best: allStats.bestScore,
+      simAvg: simStats.avgScore,
+      simBest: simStats.bestScore,
       wrongCount,
       totalQuestions: studyQuestions.length,
       blockAgg,
       weakestTopics,
     };
-  }, [studyHistory, studyQuestions, studyState.cutoff, studyState.qStats, studyState.wrongMap]);
+  }, [studyHistory, studyQuestions, studyState.qStats, studyState.wrongMap]);
 
   const handleConfirmClearBank = async () => {
     setClearingBank(true);
@@ -307,7 +311,6 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
     const targetWeightKg = Math.max(40, Math.min(180, parseFloat(gWeightTarget) || profile.targetWeightKg));
     const targetKcal = Math.max(1200, Math.min(5000, parseInt(gKcalTarget, 10) || profile.targetKcal));
     const targetProteinG = Math.max(60, Math.min(350, parseInt(gProtTarget, 10) || profile.targetProteinG));
-    const cutoffVal = Math.max(1, Math.min(10, parseFloat(gStudyCutoff) || studyState.cutoff));
 
     setSavingGoals(true);
     try {
@@ -319,7 +322,6 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
         targetKcal,
         targetProteinG,
       });
-      onSetStudyCutoff(cutoffVal);
       setEditingGoals(false);
       onToast('Objetivos Plan CNP actualizados y sincronizados');
     } finally {
@@ -353,7 +355,6 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
           pesoObjetivoKg: profile.targetWeightKg,
           caloriasDiariasObjetivo: profile.targetKcal,
           proteinaDiariaObjetivoG: profile.targetProteinG,
-          notaCorteEstudioObjetivo: studyState.cutoff,
         },
         entreno: {
           proyeccion1000mActual: bestRunStats.bestProjSec ? formatClock(bestRunStats.bestProjSec) : 'sin datos',
@@ -382,10 +383,9 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
         },
         estudioEdupol: {
           preguntasEnBanco: studyStats.totalQuestions,
-          testsRealizados: studyStats.count,
-          notaMedia: Number(studyStats.avg.toFixed(2)),
-          mejorNota: Number(studyStats.best.toFixed(2)),
-          aptosSobreCorte: `${studyStats.aptos}/${studyStats.count}`,
+          testsRealizados: studyStats.totalTestsCount,
+          notaMediaSobre10: Number(studyStats.avg.toFixed(2)),
+          mejorNotaSobre10: Number(studyStats.best.toFixed(2)),
           fallosActivos: studyStats.wrongCount,
           precisionBloques: {
             A:
@@ -719,7 +719,7 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
           );
         })()}
 
-        {/* Pillar 3: Estudio BOE 2026 — ONLY 100-question General Simulacros */}
+        {/* Pillar 3: Estudio BOE 2026 — Escala 0–10 */}
         <section
           data-testid="progress-study-kpi-card"
           className="rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-3"
@@ -728,15 +728,16 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
             <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-300">
               <BookOpen className="w-4 h-4" /> Estudio · Edupol
             </span>
-            <span className="font-mono-num text-xs text-amber-300">
-              Corte {studyState.cutoff.toFixed(2)}
+            <span className="font-mono-num text-xs text-slate-400">
+              {studyStats.totalTestsCount} {studyStats.totalTestsCount === 1 ? 'test' : 'tests'}
             </span>
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <div className="text-[11px] text-slate-400">Media simulacros 100p</div>
+              <div className="text-[11px] text-slate-400">Nota media</div>
               <div className="font-mono-num text-2xl font-bold text-white">
-                {studyStats.count > 0 ? studyStats.avg.toFixed(2) : '—'}
+                {studyStats.totalTestsCount > 0 ? studyStats.avg.toFixed(2) : '—'}{' '}
+                <span className="text-sm font-normal text-slate-400">/ 10</span>
               </div>
             </div>
             <div>
@@ -751,21 +752,14 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
             <div
               className="h-full rounded-full bg-amber-400"
               style={{
-                width: `${studyStats.count > 0 ? Math.min(100, Math.round((studyStats.avg / 10) * 100)) : 0}%`,
+                width: `${studyStats.totalTestsCount > 0 ? Math.min(100, Math.round((studyStats.avg / 10) * 100)) : 0}%`,
               }}
             />
           </div>
           <p className="text-xs text-slate-400">
-            {studyStats.count > 0
-              ? `${studyStats.aptos}/${studyStats.count} simulacros 100p aptos · Mejor: ${studyStats.best.toFixed(2)}`
-              : 'Sin simulacros generales de 100 preguntas aún'}
-          </p>
-          <p className="text-[11px] text-slate-500">
-            Solo cuentan simulacros generales de 100 preguntas
-            {studyStats.topicTestsCount > 0
-              ? ` · ${studyStats.topicTestsCount} test${studyStats.topicTestsCount === 1 ? '' : 's'} por temas aparte`
-              : ''}
-            .
+            {studyStats.totalTestsCount > 0
+              ? `Mejor nota: ${studyStats.best.toFixed(2)} / 10 · ${studyStats.count} simulacros 100p y ${studyStats.topicTestsCount} por temas`
+              : 'Completa tu primer test para ver tu media sobre 10'}
           </p>
         </section>
       </div>
@@ -1455,40 +1449,17 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
                 Progreso de Estudio · Edupol BOE 2026
               </h2>
               <p className="text-xs text-slate-400">
-                Evolución exclusiva de simulacros generales de 100 preguntas frente al corte ({studyState.cutoff.toFixed(2)}) y precisión por bloques
+                Evolución de simulacros generales de 100 preguntas sobre 10 y precisión por bloques
               </p>
             </div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] text-slate-400">Corte:</span>
-              <button
-                type="button"
-                aria-label="Bajar nota de corte"
-                onClick={() =>
-                  onSetStudyCutoff(Math.max(1, Number((studyState.cutoff - 0.1).toFixed(2))))
-                }
-                className="w-7 h-7 rounded-lg bg-[#090e17] border border-[#223047] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
-              >
-                <Minus className="w-3 h-3" />
-              </button>
-              <span className="font-mono-num text-xs font-bold text-amber-300 min-w-[40px] text-center">
-                {studyState.cutoff.toFixed(2)}
-              </span>
-              <button
-                type="button"
-                aria-label="Subir nota de corte"
-                onClick={() =>
-                  onSetStudyCutoff(Math.min(10, Number((studyState.cutoff + 0.1).toFixed(2))))
-                }
-                className="w-7 h-7 rounded-lg bg-[#090e17] border border-[#223047] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
-              >
-                <Plus className="w-3 h-3" />
-              </button>
-            </div>
+            <span className="font-mono-num text-xs font-bold text-sky-300 bg-[#090e17] border border-[#223047] px-2.5 py-1 rounded-lg">
+              {studyStats.count > 0 ? `Media 100p: ${studyStats.simAvg.toFixed(2)} / 10` : '— / 10'}
+            </span>
           </div>
 
           {studyPoints.length === 0 ? (
             <div className="rounded-xl bg-[#090e17] border border-dashed border-[#223047] p-6 text-center text-xs text-slate-400">
-              Realiza tu primer simulacro general de 100 preguntas en Estudio para visualizar aquí tu curva oficial frente al corte ({studyState.cutoff.toFixed(2)}). Los tests por temas no alteran esta media.
+              Realiza tu primer simulacro general de 100 preguntas en Estudio para visualizar aquí tu curva de notas sobre 10.
             </div>
           ) : (
             (() => {
@@ -1496,7 +1467,7 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
               const right = 340;
               const top = 12;
               const bottom = 96;
-              const cutoffY = bottom - (studyState.cutoff / 10) * (bottom - top);
+              const midY = (top + bottom) / 2;
               const coords = studyPoints.map((h, i) => {
                 const x =
                   studyPoints.length === 1
@@ -1508,19 +1479,11 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
               return (
                 <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3">
                   <svg viewBox="0 0 360 112" className="w-full h-32 block" aria-label="Gráfica progreso de estudio">
-                    <line
-                      x1={left}
-                      y1={cutoffY}
-                      x2={right}
-                      y2={cutoffY}
-                      stroke="#f59e0b"
-                      strokeDasharray="4,3"
-                      strokeWidth="1.4"
-                    />
-                    <text x="4" y={cutoffY + 3} fill="#fbbf24" fontSize="9" fontWeight="700">
-                      {studyState.cutoff.toFixed(1)}
-                    </text>
+                    <line x1={left} y1={top} x2={right} y2={top} stroke="#1e293b" strokeWidth="1" />
+                    <line x1={left} y1={midY} x2={right} y2={midY} stroke="#1e293b" strokeDasharray="3,3" strokeWidth="1" />
+                    <line x1={left} y1={bottom} x2={right} y2={bottom} stroke="#1e293b" strokeWidth="1" />
                     <text x="4" y={top + 4} fill="#64748b" fontSize="9">10</text>
+                    <text x="8" y={midY + 3} fill="#64748b" fontSize="9">5</text>
                     <text x="8" y={bottom} fill="#64748b" fontSize="9">0</text>
                     {coords.length > 1 && (
                       <polyline
@@ -1538,7 +1501,7 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
                         cx={c.x}
                         cy={c.y}
                         r="4"
-                        fill={c.score >= studyState.cutoff ? '#34d399' : '#f87171'}
+                        fill={c.score >= 5 ? '#34d399' : '#f87171'}
                         stroke="#090e17"
                         strokeWidth="1.6"
                       />
@@ -2012,21 +1975,6 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
                   value={gProtTarget}
                   onChange={(e) => setGProtTarget(e.target.value)}
                   className="w-full min-h-[40px] rounded-xl bg-[#111927] border border-[#223047] px-3 font-mono-num text-sm text-white outline-none focus:border-amber-400"
-                />
-              </div>
-              <div>
-                <label htmlFor="goal-cutoff" className="text-[11px] font-semibold text-slate-300 block mb-1">
-                  Nota de corte Estudio
-                </label>
-                <input
-                  id="goal-cutoff"
-                  type="number"
-                  step="0.05"
-                  min="1"
-                  max="10"
-                  value={gStudyCutoff}
-                  onChange={(e) => setGStudyCutoff(e.target.value)}
-                  className="w-full min-h-[40px] rounded-xl bg-[#111927] border border-[#223047] px-3 font-mono-num text-sm text-white outline-none focus:border-sky-400"
                 />
               </div>
               <div className="flex items-end">

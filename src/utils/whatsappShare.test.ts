@@ -34,7 +34,7 @@ test('formatWorkoutWhatsAppMessage addresses Raúl with real metrics, shoulder/l
   assert.ok(payload.chartCard.fileName.endsWith('.png'));
 });
 
-test('formatStudyWhatsAppMessage includes APTO/NO APTO status and bars for Raúl chart card', () => {
+test('formatStudyWhatsAppMessage includes clean / 10 score without cutoff and bars for Raúl chart card', () => {
   const payload = formatStudyWhatsAppMessage(
     'Eduardo',
     {
@@ -47,12 +47,12 @@ test('formatStudyWhatsAppMessage includes APTO/NO APTO status and bars for Raúl
       total: 100,
       date: '2026-12-04T10:00:00Z',
     },
-    5.5
+    5
   );
 
   assert.match(payload.message, /Hola Raúl/);
   assert.match(payload.message, /6\.45 \/ 10/);
-  assert.match(payload.message, /APTO/);
+  assert.doesNotMatch(payload.message, /Corte|APTO|BAJO CORTE/i);
   assert.equal(payload.chartCard.headlineValue, '6.45');
   assert.ok((payload.chartCard.bars?.length ?? 0) >= 3);
 });

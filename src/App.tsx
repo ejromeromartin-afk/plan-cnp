@@ -79,7 +79,7 @@ import {
   getTodayNutritionDayId,
 } from './utils/nutritionMath';
 import { addDaysIso, computeScheduleMetrics } from './utils/scheduleMetrics';
-import { computeGeneralSimulacroStats, isGeneral100Simulacro } from './utils/studyStats';
+import { computeAllStudyTestsSummary, INTERNAL_COMPAT_CUTOFF } from './utils/studyStats';
 import {
   estimateWorkoutKcal,
   getDayKeyFromDate,
@@ -481,10 +481,6 @@ function PlanCnpApp() {
         handleApplyWeeklyTopicsBatch(dist.mergedDailyTopics);
       }
 
-      if (dist.study.detectedCutoff !== null) {
-        studyStore.setCutoff(dist.study.detectedCutoff);
-      }
-
       if (dist.hasNutritionUpdate) {
         nutritionStore.applyCustomWeeklyMenu(dist.nutrition.menu);
         if (dist.nutrition.detectedKcalGoal || dist.nutrition.detectedProtGoal) {
@@ -727,24 +723,20 @@ function PlanCnpApp() {
   );
 
   const studySummary = useMemo(() => {
-    const simStats = computeGeneralSimulacroStats(
-      studyStore.history,
-      studyStore.studyState.cutoff
-    );
+    const allStats = computeAllStudyTestsSummary(studyStore.history);
     const wrongCount = studyStore.allQuestions.filter(
       (q) => Boolean(studyStore.studyState.wrongMap[q.id])
     ).length;
     return {
       totalQuestions: studyStore.allQuestions.length,
-      testsCount: simStats.generalCount,
-      avgScore: simStats.avgScore,
-      cutoff: studyStore.studyState.cutoff,
+      testsCount: allStats.testsCount,
+      avgScore: allStats.avgScore,
+      cutoff: INTERNAL_COMPAT_CUTOFF,
       wrongCount,
     };
   }, [
     studyStore.allQuestions,
     studyStore.history,
-    studyStore.studyState.cutoff,
     studyStore.studyState.wrongMap,
   ]);
 
@@ -949,7 +941,7 @@ function PlanCnpApp() {
       const pullupsTotal = periodLogs.reduce((acc, l) => acc + (l.pullupsTotal || 0), 0);
       const totalMinutes = periodLogs.reduce((acc, l) => acc + (l.durationMin || 0), 0);
       const periodSimulacrosCount = studyStore.history.filter(
-        (h) => isGeneral100Simulacro(h) && h.date.slice(0, 10) >= startIso
+        (h) => h.date.slice(0, 10) >= startIso
       ).length;
 
       const common = {
@@ -1837,7 +1829,6 @@ function PlanCnpApp() {
             driveSyncNonce={driveSyncNonce}
             onResetTopicTouches={handleResetTopicTouches}
             onSelectDailyTopic={handleSelectDailyTopic}
-            onSetCutoff={studyStore.setCutoff}
             onConsumePrintableSimNumber={studyStore.consumeNextPrintableSimNumber}
             onSetPrintableSimCounter={studyStore.setPrintableSimCounter}
             onToggleFav={studyStore.toggleFav}
@@ -1890,7 +1881,7 @@ function PlanCnpApp() {
             syncStatus={store.syncStatus}
             weighInTriggerNonce={weighInTriggerNonce}
             onUpdateProfile={store.updateProfileGoals}
-            onSetStudyCutoff={studyStore.setCutoff}
+            onRefreshCoachSnapshot={coachSync.syncIfChanged}
             onAddWeight={handleAddWeightWithWhatsApp}
             onDeleteWeight={store.deleteBodyWeight}
             onClearQuestionBank={studyStore.clearQuestionBank}

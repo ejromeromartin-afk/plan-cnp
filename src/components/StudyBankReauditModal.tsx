@@ -32,6 +32,7 @@ import {
   chunkQuestionsForReaudit,
   countPendingReaudit,
   detectBankDuplicateMap,
+  formatReauditBatchHttpError,
   REAUDIT_BATCH_DELAY_MS,
   REAUDIT_BATCH_SIZE,
   selectQuestionsForReaudit,
@@ -193,11 +194,23 @@ export const StudyBankReauditModal: React.FC<StudyBankReauditModalProps> = ({
             }),
           });
 
-          const json = (await res.json().catch(() => null)) as {
+          const rawBody = await res.text().catch(() => '');
+          let json: {
             ok?: boolean;
             error?: string;
             data?: { items?: BankReauditServerItem[] };
-          } | null;
+          } | null = null;
+          if (rawBody) {
+            try {
+              json = JSON.parse(rawBody) as {
+                ok?: boolean;
+                error?: string;
+                data?: { items?: BankReauditServerItem[] };
+              };
+            } catch {
+              json = null;
+            }
+          }
 
           if (!res.ok || !json?.ok || !Array.isArray(json.data?.items)) {
             const isRetryableStatus =
@@ -216,11 +229,13 @@ export const StudyBankReauditModal: React.FC<StudyBankReauditModalProps> = ({
               continue;
             }
 
-            const msg =
-              json?.error ||
-              (res.status === 504
-                ? `Tiempo de espera agotado en el lote ${bIdx + 1} de ${targetBatches.length}. Pulsa «Reintentar» para continuar.`
-                : `Error en el lote ${bIdx + 1} de ${targetBatches.length} (HTTP ${res.status}).`);
+            const msg = formatReauditBatchHttpError({
+              status: res.status,
+              batchNumber: bIdx + 1,
+              totalBatches: targetBatches.length,
+              apiError: json?.error,
+              rawBody,
+            });
             setBatchError(msg);
             return;
           }

@@ -67,7 +67,7 @@ export const StudyPlanPdfImportCard: React.FC<StudyPlanPdfImportCardProps> = ({
       const dist = await onDistributeWeeklyPdfText(text, stored.name);
       if (!dist.hasAnyUpdate) {
         setError(
-          'No se detectaron temas BOE (ej. Tema 4, T14), horarios ni nota de corte en el texto del PDF.'
+          'No se detectaron temas BOE (ej. Tema 4, T14) ni horarios en el texto del PDF.'
         );
         return;
       }
@@ -181,7 +181,7 @@ export const StudyPlanPdfImportCard: React.FC<StudyPlanPdfImportCardProps> = ({
                 Arrastra tu PDF de estudio/horario semanal para sincronizar la app al instante
               </p>
               <p className="text-xs text-slate-400 mt-0.5">
-                Automático en 1 paso · Detecta temas BOE, horas por día, Curva del Olvido y nota de corte en local
+                Automático en 1 paso · Detecta temas BOE, horas por día y Curva del Olvido en local
               </p>
             </div>
           </div>

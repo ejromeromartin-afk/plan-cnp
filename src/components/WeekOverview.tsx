@@ -617,10 +617,10 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
 
           <div className="grid grid-cols-2 gap-3">
             <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3">
-              <div className="text-[11px] text-slate-400">Nota media / Corte</div>
+              <div className="text-[11px] text-slate-400">Nota media</div>
               <div className="font-mono-num text-lg font-bold text-white mt-0.5">
                 {studySummary.testsCount > 0 ? studySummary.avgScore.toFixed(2) : '—'}{' '}
-                <span className="text-xs font-normal text-amber-300">/ {studySummary.cutoff.toFixed(2)}</span>
+                <span className="text-xs font-normal text-slate-400">/ 10</span>
               </div>
             </div>
             <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3">

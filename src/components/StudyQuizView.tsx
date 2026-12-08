@@ -26,7 +26,6 @@ import {
 
 interface StudyQuizViewProps {
   quiz: ActiveStudyQuiz;
-  cutoff: number;
   favMap: Record<string, boolean>;
   wrongMap: Record<string, boolean>;
   onSelectOption: (optionIdx: number) => void;
@@ -50,7 +49,6 @@ function formatTimer(sec: number): string {
 
 export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
   quiz,
-  cutoff,
   favMap,
   wrongMap,
   onSelectOption,
@@ -116,7 +114,7 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
   // RESULTS SCREEN
   if (quiz.finished && quiz.result) {
     const r = quiz.result;
-    const passed = r.score >= cutoff;
+    const isStrongScore = r.score >= 5;
     const dudaDelta = Number((r.score - r.scoreNoDudas).toFixed(2));
 
     const filteredItems = quiz.questions
@@ -143,24 +141,15 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
               <p className="text-xs font-semibold text-slate-400">
                 {r.label} · {r.mode === 'simulacro' ? 'Simulacro DGP' : 'Modo Estudio'} · Tiempo {formatTimer(r.timeSpent)}
               </p>
-              <div className="flex items-baseline gap-3">
+              <div className="flex items-baseline gap-2.5">
                 <span
                   className={`font-mono-num text-4xl sm:text-5xl font-bold ${
-                    passed ? 'text-emerald-400' : 'text-rose-400'
+                    isStrongScore ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
                   {r.score.toFixed(2)}
                 </span>
                 <span className="text-sm font-semibold text-slate-400">/ 10</span>
-                <span
-                  className={`px-2.5 py-1 rounded-lg text-xs font-bold ${
-                    passed
-                      ? 'bg-emerald-400/15 text-emerald-300 border border-emerald-400/40'
-                      : 'bg-rose-500/15 text-rose-300 border border-rose-500/40'
-                  }`}
-                >
-                  {passed ? `APTO (Corte ${cutoff.toFixed(2)})` : `NO APTO (Corte ${cutoff.toFixed(2)})`}
-                </span>
               </div>
             </div>
 

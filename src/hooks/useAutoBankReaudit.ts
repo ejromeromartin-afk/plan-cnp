@@ -11,6 +11,7 @@ import {
 } from '../utils/autoBankReaudit';
 import {
   countPendingReaudit,
+  formatReauditBatchHttpError,
   REAUDIT_BATCH_SIZE,
   type BankReauditCommitPlan,
   type BankReauditServerItem,
@@ -175,18 +176,34 @@ export function useAutoBankReaudit({
             });
 
             lastStatus = res.status;
-            const json = (await res.json().catch(() => null)) as {
+            const rawBody = await res.text().catch(() => '');
+            let json: {
               ok?: boolean;
               error?: string;
               data?: { items?: BankReauditServerItem[] };
-            } | null;
+            } | null = null;
+            if (rawBody) {
+              try {
+                json = JSON.parse(rawBody) as {
+                  ok?: boolean;
+                  error?: string;
+                  data?: { items?: BankReauditServerItem[] };
+                };
+              } catch {
+                json = null;
+              }
+            }
 
             if (res.ok && json?.ok && Array.isArray(json.data?.items)) {
               batchItems = json.data.items;
               break;
             }
 
-            lastMsg = json?.error || `Error HTTP ${res.status} al re-auditar lote.`;
+            lastMsg = formatReauditBatchHttpError({
+              status: res.status,
+              apiError: json?.error,
+              rawBody,
+            });
             const isRetryable =
               res.status === 429 ||
               res.status === 500 ||

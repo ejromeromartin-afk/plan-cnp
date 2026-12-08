@@ -19,7 +19,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { computeGeneralSimulacroStats } from '../utils/studyStats';
+import { computeGeneralSimulacroStats, INTERNAL_COMPAT_CUTOFF } from '../utils/studyStats';
 import { BLOQUE_INFO, TEMARIO } from '../data/studyData';
 import { invalidateDriveAccessToken } from '../lib/firebase';
 import { fetchTemarioEdupolPdfs, type DriveFolderOption } from '../lib/googleDrive';
@@ -133,7 +133,6 @@ interface StudyWorkspaceProps {
   driveSyncNonce: number;
   onResetTopicTouches: () => void;
   onSelectDailyTopic: (dayKey: DayKey, topicNum: number) => void;
-  onSetCutoff: (val: number) => void;
   onConsumePrintableSimNumber: () => number;
   onSetPrintableSimCounter: (nextLastUsed: number) => void;
   onToggleFav: (id: string) => void;
@@ -206,7 +205,6 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   driveSyncNonce,
   onResetTopicTouches,
   onSelectDailyTopic,
-  onSetCutoff,
   onConsumePrintableSimNumber,
   onSetPrintableSimCounter,
   onToggleFav,
@@ -352,13 +350,6 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   // Temario filter
   const [temarioSearch, setTemarioSearch] = useState('');
   const [temarioBlock, setTemarioBlock] = useState<'ALL' | StudyBlockId>('ALL');
-
-  // Cutoff edit input
-  const [cutoffInput, setCutoffInput] = useState(String(studyState.cutoff));
-
-  useEffect(() => {
-    setCutoffInput(String(studyState.cutoff));
-  }, [studyState.cutoff]);
 
   // Unified Temario PDF list combining Google Drive TEMARIO EDUPOL + local Temario PDFs (strictly excluding Question Bank / Test PDFs)
   const availablePdfs = useMemo<DrivePdfFile[]>(() => {
@@ -1538,11 +1529,10 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
 
   // Overall study KPIs (average score strictly from general 100-question simulacros)
   const statsSummary = useMemo(() => {
-    const simStats = computeGeneralSimulacroStats(history, studyState.cutoff);
+    const simStats = computeGeneralSimulacroStats(history, INTERNAL_COMPAT_CUTOFF);
     const count = simStats.generalCount;
     const avg = simStats.avgScore;
     const best = simStats.bestScore;
-    const aptos = simStats.passedCount;
 
     const blockAgg: Record<StudyBlockId, { c: number; w: number; t: number }> = {
       A: { c: 0, w: 0, t: 0 },
@@ -1575,11 +1565,10 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
       generalSimulacros: simStats.generalSimulacros,
       avg,
       best,
-      aptos,
       blockAgg,
       weakest,
     };
-  }, [history, studyState.cutoff, topicStats]);
+  }, [history, topicStats]);
 
   // Ebbinghaus Forgetting Curve dataset (auto-synced with weekly schedule, daily topics, tests, and PDFs)
   const forgettingCurveDataset = useMemo(
@@ -1602,7 +1591,6 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
       <>
         <StudyQuizView
           quiz={activeQuiz}
-          cutoff={studyState.cutoff}
           favMap={studyState.favMap}
           wrongMap={studyState.wrongMap}
           onSelectOption={(optIdx) => {
@@ -1989,7 +1977,6 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
       {/* SUB-TAB PSICOS: Psicotécnicos Oficiales CNP */}
       {subTab === 'psicos' && (
         <StudyPsicosView
-          cutoff={studyState.cutoff}
           onPsicoFinished={(record) => onSharePsicoResult?.(record)}
           onToast={onToast}
         />
@@ -2861,22 +2848,26 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             onResetToZero={onResetTopicTouches}
           />
 
-          {/* Top KPI Row + Cutoff Editor */}
+          {/* Top KPI Row + Block Accuracy */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             <section className="lg:col-span-8 rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-display text-2xl font-bold text-white">
-                  Evolución simulacros generales 100p vs corte ({studyState.cutoff.toFixed(2)})
+                  Evolución simulacros generales 100p (escala 0–10)
                 </h2>
-                <span className="text-xs font-mono-num text-emerald-400 font-semibold">
-                  {statsSummary.aptos}/{statsSummary.count} aptos
-                  {statsSummary.topicTestsCount > 0 ? ` · ${statsSummary.topicTestsCount} test por temas aparte` : ''}
+                <span className="text-xs font-mono-num text-sky-300 font-semibold">
+                  {statsSummary.count > 0
+                    ? `Media ${statsSummary.avg.toFixed(2)} / 10 · ${statsSummary.count} sim.`
+                    : '— / 10'}
+                  {statsSummary.topicTestsCount > 0
+                    ? ` · ${statsSummary.topicTestsCount} test por temas`
+                    : ''}
                 </span>
               </div>
 
               {statsSummary.generalSimulacros.length === 0 ? (
                 <p className="text-xs text-slate-400 py-8 text-center">
-                  Completa tu primer simulacro general de 100 preguntas para ver tu nota media y evolución frente a la nota de corte. Los tests por temas no alteran esta media.
+                  Completa tu primer simulacro general de 100 preguntas para ver tu evolución sobre 10.
                 </p>
               ) : (
                 (() => {
@@ -2885,7 +2876,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                   const right = 340;
                   const top = 12;
                   const bottom = 104;
-                  const cutoffY = bottom - (studyState.cutoff / 10) * (bottom - top);
+                  const midY = (top + bottom) / 2;
                   const coords = pts.map((h, i) => {
                     const x =
                       pts.length === 1
@@ -2897,20 +2888,14 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                   return (
                     <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3">
                       <svg viewBox="0 0 360 120" className="w-full h-36 block" aria-label="Gráfica evolución de notas Edupol">
-                        <line
-                          x1={left}
-                          y1={cutoffY}
-                          x2={right}
-                          y2={cutoffY}
-                          stroke="#f59e0b"
-                          strokeDasharray="4,3"
-                          strokeWidth="1.4"
-                        />
-                        <text x="4" y={cutoffY + 3} fill="#fbbf24" fontSize="9" fontWeight="700">
-                          {studyState.cutoff.toFixed(1)}
-                        </text>
+                        <line x1={left} y1={top} x2={right} y2={top} stroke="#1e293b" strokeWidth="1" />
+                        <line x1={left} y1={midY} x2={right} y2={midY} stroke="#1e293b" strokeDasharray="3,3" strokeWidth="1" />
+                        <line x1={left} y1={bottom} x2={right} y2={bottom} stroke="#1e293b" strokeWidth="1" />
                         <text x="4" y={top + 4} fill="#64748b" fontSize="9">
                           10
+                        </text>
+                        <text x="8" y={midY + 3} fill="#64748b" fontSize="9">
+                          5
                         </text>
                         <text x="8" y={bottom} fill="#64748b" fontSize="9">
                           0
@@ -2931,7 +2916,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                             cx={c.x}
                             cy={c.y}
                             r="4"
-                            fill={c.score >= studyState.cutoff ? '#34d399' : '#f87171'}
+                            fill={c.score >= 5 ? '#34d399' : '#f87171'}
                             stroke="#090e17"
                             strokeWidth="1.6"
                           />
@@ -2944,37 +2929,12 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             </section>
 
             <section className="lg:col-span-4 rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-4">
-              <h3 className="font-display text-xl font-bold text-white">Nota de corte objetivo</h3>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const v = parseFloat(cutoffInput);
-                  if (!Number.isFinite(v) || v < 1 || v > 10) return;
-                  onSetCutoff(v);
-                  onToast(`Nota de corte fijada en ${v.toFixed(2)}`);
-                }}
-                className="flex items-center gap-2"
-              >
-                <label htmlFor="cutoff-input" className="sr-only">
-                  Nota de corte objetivo
-                </label>
-                <input
-                  id="cutoff-input"
-                  type="number"
-                  step="0.05"
-                  min="1"
-                  max="10"
-                  value={cutoffInput}
-                  onChange={(e) => setCutoffInput(e.target.value)}
-                  className="w-24 min-h-[40px] rounded-xl bg-[#090e17] border border-[#223047] px-3 text-center font-mono-num text-sm font-bold text-white outline-none focus:border-amber-400"
-                />
-                <button
-                  type="submit"
-                  className="flex-1 min-h-[40px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs cursor-pointer"
-                >
-                  Guardar corte
-                </button>
-              </form>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display text-xl font-bold text-white">Resumen sobre 10</h3>
+                <span className="font-mono-num text-sm font-bold text-sky-300">
+                  {statsSummary.count > 0 ? `${statsSummary.avg.toFixed(2)} / 10` : '— / 10'}
+                </span>
+              </div>
 
               <div className="space-y-2.5 pt-2 border-t border-[#223047]">
                 <div className="text-xs font-bold text-slate-300">Precisión por bloque</div>
@@ -3052,7 +3012,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               ) : (
                 <div className="divide-y divide-[#223047]">
                   {history.slice(0, 20).map((h) => {
-                    const ok = h.score >= studyState.cutoff;
+                    const isStrong = h.score >= 5;
                     return (
                       <div
                         key={h.id}
@@ -3068,10 +3028,10 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                         <div className="flex items-center gap-2 shrink-0">
                           <span
                             className={`font-mono-num text-sm font-bold ${
-                              ok ? 'text-emerald-400' : 'text-rose-400'
+                              isStrong ? 'text-emerald-400' : 'text-rose-400'
                             }`}
                           >
-                            {h.score.toFixed(2)}
+                            {h.score.toFixed(2)} <span className="text-[11px] font-normal text-slate-400">/ 10</span>
                           </span>
                           <button
                             type="button"

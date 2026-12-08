@@ -57,3 +57,13 @@ test('treats 403 invalid API key as non-transient', () => {
   assert.equal(isTransientGeminiError(err403), false);
   assert.equal(extractFriendlyGeminiError(err403, 'Fallback').status, 403);
 });
+
+test('extracts HTTP 404 model NOT_FOUND with clear Spanish message', () => {
+  const err404 = new Error(
+    '{"error":{"code":404,"message":"models/gemini-1.5-flash is not found for API version v1beta","status":"NOT_FOUND"}}'
+  );
+  assert.equal(isTransientGeminiError(err404), false);
+  const friendly = extractFriendlyGeminiError(err404, 'Fallback');
+  assert.equal(friendly.status, 404);
+  assert.match(friendly.message, /modelo de Gemini|no disponible|404/i);
+});

@@ -150,6 +150,20 @@ export function extractFriendlyGeminiError(
     };
   }
   if (
+    lower.includes('"code":404') ||
+    lower.includes('status 404') ||
+    lower.includes('http 404') ||
+    lower.includes('not_found') ||
+    lower.includes('is not found') ||
+    lower.includes('not supported for generatecontent')
+  ) {
+    return {
+      status: 404,
+      message:
+        'Modelo de Gemini no encontrado o no disponible en esta cuenta (HTTP 404). Reintenta para usar un modelo de respaldo válido.',
+    };
+  }
+  if (
     lower.includes('503') ||
     lower.includes('unavailable') ||
     lower.includes('high demand') ||

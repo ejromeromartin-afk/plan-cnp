@@ -157,3 +157,58 @@ test('classifyStudyExamType and splitCoachTestsByExamType strictly separate SIMU
   assert.ok(simulacros100.every((t) => t.examType === 'SIMULACRO_100'));
   assert.ok(topicTests.every((t) => t.examType === 'TEST_TEMA'));
 });
+
+test('computeAllStudyTestsSummary counts ALL completed tests (simulacros, topic tests, Test de hoy, estudio)', async () => {
+  const { computeAllStudyTestsSummary, INTERNAL_COMPAT_CUTOFF } = await import('./studyStats');
+  assert.equal(INTERNAL_COMPAT_CUTOFF, 5);
+
+  const mixedHistory = [
+    { label: 'Test de hoy · Tema 5', mode: 'estudio', total: 20, score: 8.0 },
+    { label: 'Tema 4 · Derecho Penal', mode: 'simulacro', total: 30, score: 7.0 },
+    { label: 'Simulacro General (100 preg.)', mode: 'simulacro', total: 100, score: 6.0 },
+  ];
+
+  const summary = computeAllStudyTestsSummary(mixedHistory);
+  assert.equal(summary.testsCount, 3);
+  assert.equal(summary.avgScore, 7.0);
+  assert.equal(summary.bestScore, 8.0);
+
+  const empty = computeAllStudyTestsSummary([]);
+  assert.equal(empty.testsCount, 0);
+  assert.equal(empty.avgScore, 0);
+  assert.equal(empty.bestScore, 0);
+});
+
+test('resolveCoachStudyDisplayStats never shows SIN TESTS when recentTests exist even if legacy studyTestsCount is 0', async () => {
+  const { resolveCoachStudyDisplayStats } = await import('./studyStats');
+
+  // Legacy snapshot where studyTestsCount only counted 100q simulacros (0) while recentTests had topic tests
+  const legacy = resolveCoachStudyDisplayStats({
+    studyTestsCount: 0,
+    studyAvgScore: 0,
+    recentTests: [{ score: 8.2 }, { score: 6.8 }],
+  });
+  assert.equal(legacy.hasTests, true);
+  assert.equal(legacy.testsCount, 2);
+  assert.equal(legacy.avgScore, 7.5);
+
+  // Fresh synced snapshot with total > recentTests window (e.g. 14 tests total, 10 recent)
+  const fresh = resolveCoachStudyDisplayStats({
+    studyTestsCount: 14,
+    studyAvgScore: 7.64,
+    recentTests: [{ score: 8.0 }, { score: 7.5 }],
+  });
+  assert.equal(fresh.hasTests, true);
+  assert.equal(fresh.testsCount, 14);
+  assert.equal(fresh.avgScore, 7.64);
+
+  // Truly empty
+  const none = resolveCoachStudyDisplayStats({
+    studyTestsCount: 0,
+    studyAvgScore: 0,
+    recentTests: [],
+  });
+  assert.equal(none.hasTests, false);
+  assert.equal(none.testsCount, 0);
+  assert.equal(none.avgScore, 0);
+});

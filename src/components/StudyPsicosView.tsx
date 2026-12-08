@@ -48,7 +48,6 @@ function formatTimer(sec: number): string {
 }
 
 interface StudyPsicosViewProps {
-  cutoff: number;
   onPsicoFinished: (record: PsicoHistoryRecord) => void;
   onToast: (msg: string) => void;
 }
@@ -67,7 +66,6 @@ interface ActivePsicoSession {
 }
 
 export const StudyPsicosView: React.FC<StudyPsicosViewProps> = ({
-  cutoff,
   onPsicoFinished,
   onToast,
 }) => {
@@ -482,10 +480,10 @@ export const StudyPsicosView: React.FC<StudyPsicosViewProps> = ({
                 <div className="flex items-center gap-1.5 shrink-0">
                   <span
                     className={`font-mono-num font-bold ${
-                      h.score >= Math.min(5, cutoff) ? 'text-emerald-400' : 'text-rose-400'
+                      h.score >= 5 ? 'text-emerald-400' : 'text-rose-400'
                     }`}
                   >
-                    {h.score.toFixed(2)}
+                    {h.score.toFixed(2)} <span className="text-[10px] font-normal text-slate-400">/ 10</span>
                   </span>
                   <button
                     type="button"
