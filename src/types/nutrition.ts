@@ -6,6 +6,8 @@ export interface MealOption {
   name: string;
   kcal: number;
   prot: number;
+  carbs?: number;
+  fat?: number;
   items: string;
   prep: string;
 }
@@ -75,6 +77,8 @@ export interface ExtraMealEntry {
   name: string;
   kcal: number;
   prot: number;
+  carbs?: number;
+  fat?: number;
   source: 'Improvisado' | 'Escáner IA' | 'Manual';
   time: string;
 }
@@ -108,10 +112,57 @@ export interface ScanHistoryEntry {
   dayId: NutritionDayId;
 }
 
+export type IngredientUnit = 'g' | 'ud';
+
+export interface CustomFoodItem {
+  id: string;
+  name: string;
+  kcalPer100g: number;
+  protPer100g: number;
+  carbsPer100g: number;
+  fatPer100g: number;
+  defaultUnit: IngredientUnit;
+  gramsPerUnit?: number;
+  unitLabel?: string;
+}
+
+export interface StructuredMealIngredient {
+  id: string;
+  foodId?: string;
+  name: string;
+  qty: number;
+  unit: IngredientUnit;
+  gramsPerUnit?: number;
+  unitLabel?: string;
+  kcalPer100g: number;
+  protPer100g: number;
+  carbsPer100g: number;
+  fatPer100g: number;
+  kcal: number;
+  prot: number;
+  carbs: number;
+  fat: number;
+  isEstimated?: boolean;
+}
+
+export interface SavedMealTemplate {
+  id: string;
+  name: string;
+  ingredients: StructuredMealIngredient[];
+  kcal: number;
+  prot: number;
+  carbs: number;
+  fat: number;
+  prep?: string;
+  createdAt: string;
+}
+
 export interface AddedMealIngredient {
   text: string;
   kcal: number;
   prot: number;
+  carbs?: number;
+  fat?: number;
 }
 
 export interface MealOptionEdit {
@@ -119,17 +170,23 @@ export interface MealOptionEdit {
   customName?: boolean;
   kcal: number;
   prot: number;
+  carbs?: number;
+  fat?: number;
   items: string;
   prep: string;
   customPrep?: boolean;
   removedItems: string[];
   addedItems: AddedMealIngredient[];
+  ingredients?: StructuredMealIngredient[];
+  dateIso?: string;
 }
 
 export interface NutritionStateData {
   completedMeals: Record<string, boolean>;
   mealVariants: Record<string, number>;
   mealEdits?: Record<string, MealOptionEdit>;
+  customFoods?: CustomFoodItem[];
+  savedMeals?: SavedMealTemplate[];
   extraMeals: Record<string, ExtraMealEntry[]>;
   supplements: Record<string, boolean>;
   inventoryChecked: Record<string, boolean>;

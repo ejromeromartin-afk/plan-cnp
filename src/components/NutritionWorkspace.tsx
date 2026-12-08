@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Camera,
   Check,
+  ChevronLeft,
+  ChevronRight,
   FileUp,
   Flame,
   Image as ImageIcon,
@@ -24,6 +26,7 @@ import {
   WEEKLY_MENU,
 } from '../data/nutritionData';
 import type {
+  CustomFoodItem,
   ImproviseRow,
   MealKey,
   MealOptionEdit,
@@ -31,12 +34,15 @@ import type {
   NutritionDayPlan,
   NutritionStateData,
   PlateScanResult,
+  SavedMealTemplate,
 } from '../types/nutrition';
 import type { AthleteProfile } from '../types/training';
 import {
-  getMealEditKey,
+  formatDateShortEs,
+  getIsoDateForNutritionDay,
   isMealOptionModified,
   resolveEffectiveMealOption,
+  resolveMealEditForDate,
 } from '../utils/mealEditor';
 import {
   computeDayNutritionTotals,
@@ -61,13 +67,21 @@ interface NutritionWorkspaceProps {
     dayId: NutritionDayId,
     mealKey: MealKey,
     variantIdx: number,
-    nextEdit: MealOptionEdit
+    nextEdit: MealOptionEdit,
+    dateIso?: string
   ) => void;
   onRestoreMealOption: (
     dayId: NutritionDayId,
     mealKey: MealKey,
-    variantIdx: number
+    variantIdx: number,
+    dateIso?: string
   ) => void;
+  onAddCustomFood: (food: Omit<CustomFoodItem, 'id'>) => CustomFoodItem | null;
+  onDeleteCustomFood: (foodId: string) => void;
+  onSaveMealTemplate: (
+    template: Omit<SavedMealTemplate, 'id' | 'createdAt'>
+  ) => SavedMealTemplate | null;
+  onDeleteMealTemplate: (templateId: string) => void;
   onDistributeWeeklyPdfText: (
     text: string,
     sourceLabel: string
@@ -146,6 +160,10 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
   onResetCustomWeeklyMenu,
   onUpdateMealOption,
   onRestoreMealOption,
+  onAddCustomFood,
+  onDeleteCustomFood,
+  onSaveMealTemplate,
+  onDeleteMealTemplate,
   onDistributeWeeklyPdfText,
   onToggleMeal,
   onCycleVariant,
@@ -164,14 +182,26 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
   const todayDayId = getTodayNutritionDayId();
   const [subTab, setSubTab] = useState<NutritionSubTab>('menu');
   const [selectedDayId, setSelectedDayId] = useState<NutritionDayId>(() => todayDayId);
+  const [weekOffset, setWeekOffset] = useState<number>(0);
   const [showTopPdfImport, setShowTopPdfImport] = useState(false);
   const [editingMeal, setEditingMeal] = useState<{
     dayId: NutritionDayId;
     dayLabel: string;
+    dateIso: string;
     mealKey: MealKey;
     mealTitle: string;
     variantIdx: number;
   } | null>(null);
+
+  const selectedDateIso = useMemo(
+    () => getIsoDateForNutritionDay(selectedDayId, weekOffset),
+    [selectedDayId, weekOffset]
+  );
+  const selectedDateShort = useMemo(
+    () => formatDateShortEs(selectedDateIso),
+    [selectedDateIso]
+  );
+  const isCurrentWeek = weekOffset === 0;
 
   // Nevera custom item form
   const [invName, setInvName] = useState('');
@@ -264,10 +294,22 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
       computeDayNutritionTotals(selectedDayId, nutritionState, {
         targetKcal: profile.targetKcal,
         targetProt: profile.targetProteinG,
-        burnedKcal: selectedDayId === todayDayId ? todayBurnedKcal : 0,
+        burnedKcal: isCurrentWeek && selectedDayId === todayDayId ? todayBurnedKcal : 0,
         weeklyMenu,
+        dateIso: selectedDateIso,
+        allowLegacyFallback: isCurrentWeek,
       }),
-    [selectedDayId, nutritionState, profile.targetKcal, profile.targetProteinG, todayDayId, todayBurnedKcal, weeklyMenu]
+    [
+      selectedDayId,
+      nutritionState,
+      profile.targetKcal,
+      profile.targetProteinG,
+      todayDayId,
+      todayBurnedKcal,
+      weeklyMenu,
+      selectedDateIso,
+      isCurrentWeek,
+    ]
   );
 
   const impTotals = useMemo(() => computeImproviseTotals(impRows), [impRows]);
@@ -393,19 +435,22 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
           {showTopPdfImport ? 'Ocultar PDF' : 'Subir Menú PDF'}
         </button>
 
-        {/* Tiny Macros Strip */}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[11px] font-mono-num">
+        {/* Live 4-Macro Strip (derived in real time from active date ingredients) */}
+        <div
+          data-testid="daily-macros-strip"
+          className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[11px] font-mono-num"
+        >
           <span className="font-sans font-bold text-slate-200 text-xs">
-            {activeDay.label}
+            {activeDay.label} · {selectedDateShort}
           </span>
 
-          {/* Micro Calories */}
-          <div className="flex items-center gap-1.5 min-w-[130px]">
+          {/* Calories */}
+          <div className="flex items-center gap-1.5">
             <span className="text-slate-400">Kcal</span>
             <span className="font-bold text-white">
               {dayTotals.eatenKcal}/{dayTotals.kcalTarget}
             </span>
-            <div className="w-12 h-1.5 rounded-full bg-[#1a2538] overflow-hidden">
+            <div className="w-10 h-1.5 rounded-full bg-[#1a2538] overflow-hidden">
               <div
                 className={`h-full rounded-full transition-all ${
                   dayTotals.eatenKcal > dayTotals.kcalTarget ? 'bg-amber-400' : 'bg-emerald-400'
@@ -415,16 +460,44 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Micro Protein */}
-          <div className="flex items-center gap-1.5 min-w-[120px]">
-            <span className="text-slate-400">Prot</span>
+          {/* Protein */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-slate-400">P</span>
             <span className="font-bold text-sky-400">
               {dayTotals.eatenProt}/{dayTotals.protTarget}g
             </span>
-            <div className="w-12 h-1.5 rounded-full bg-[#1a2538] overflow-hidden">
+            <div className="w-9 h-1.5 rounded-full bg-[#1a2538] overflow-hidden">
               <div
                 className="h-full rounded-full bg-sky-400 transition-all"
                 style={{ width: `${dayTotals.protPct}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Carbs */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-slate-400">HC</span>
+            <span className="font-bold text-amber-300">
+              {dayTotals.eatenCarbs}/{dayTotals.carbsTarget}g
+            </span>
+            <div className="w-8 h-1.5 rounded-full bg-[#1a2538] overflow-hidden">
+              <div
+                className="h-full rounded-full bg-amber-300 transition-all"
+                style={{ width: `${dayTotals.carbsPct}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Fat */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-slate-400">G</span>
+            <span className="font-bold text-rose-300">
+              {dayTotals.eatenFat}/{dayTotals.fatTarget}g
+            </span>
+            <div className="w-8 h-1.5 rounded-full bg-[#1a2538] overflow-hidden">
+              <div
+                className="h-full rounded-full bg-rose-300 transition-all"
+                style={{ width: `${dayTotals.fatPct}%` }}
               />
             </div>
           </div>
@@ -466,34 +539,89 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
       {/* SUB-TAB 1: MENÚ */}
       {subTab === 'menu' && (
         <div className="space-y-4">
-          {/* Compact Weekday Selector (Lun-Dom) so user can inspect any day of the weekly menu */}
-          <div
-            role="group"
-            aria-label="Seleccionar día del menú semanal"
-            className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
-          >
-            {weeklyMenu.map((day) => {
-              const isSelected = day.id === selectedDayId;
-              const isToday = day.id === todayDayId;
-              return (
+          {/* Weekday & Date Selector + Live Planned Day Totals */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div
+              role="group"
+              aria-label="Seleccionar día del menú semanal"
+              className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+            >
+              {weeklyMenu.map((day) => {
+                const isSelected = day.id === selectedDayId;
+                const isToday = isCurrentWeek && day.id === todayDayId;
+                const dayDateShort = formatDateShortEs(
+                  getIsoDateForNutritionDay(day.id, weekOffset)
+                );
+                return (
+                  <button
+                    key={day.id}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => setSelectedDayId(day.id)}
+                    className={`min-h-[34px] px-2.5 sm:px-3 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-emerald-400 border-emerald-400 text-slate-950 font-bold'
+                        : isToday
+                        ? 'bg-emerald-500/10 border-emerald-400/45 text-emerald-300 hover:text-white'
+                        : 'bg-[#111927] border-[#223047] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {day.short} {dayDateShort}
+                    {isToday ? ' · Hoy' : ''}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Compact Week Switcher & Live Planned Total */}
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              <div
+                data-testid="planned-day-totals"
+                className="px-2.5 py-1 rounded-lg bg-[#111927] border border-[#223047] text-[11px] font-mono-num text-slate-300"
+              >
+                <span className="font-sans text-slate-400 mr-1.5">Plan día:</span>
+                <span className="font-bold text-emerald-400">{dayTotals.plannedKcal} kcal</span>
+                <span className="mx-1 text-slate-600">·</span>
+                <span className="font-bold text-sky-400">{dayTotals.plannedProt}g P</span>
+                <span className="mx-1 text-slate-600">·</span>
+                <span className="text-amber-300">{dayTotals.plannedCarbs}g HC</span>
+                <span className="mx-1 text-slate-600">·</span>
+                <span className="text-rose-300">{dayTotals.plannedFat}g G</span>
+              </div>
+
+              <div className="inline-flex items-center gap-1 rounded-lg bg-[#111927] border border-[#223047] p-0.5">
                 <button
-                  key={day.id}
                   type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => setSelectedDayId(day.id)}
-                  className={`min-h-[34px] px-3 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                    isSelected
-                      ? 'bg-emerald-400 border-emerald-400 text-slate-950 font-bold'
-                      : isToday
-                      ? 'bg-emerald-500/10 border-emerald-400/45 text-emerald-300 hover:text-white'
-                      : 'bg-[#111927] border-[#223047] text-slate-400 hover:text-white'
-                  }`}
+                  onClick={() => setWeekOffset((w) => w - 1)}
+                  aria-label="Semana anterior"
+                  className="w-7 h-7 rounded-md text-slate-300 hover:text-white hover:bg-[#1a2538] inline-flex items-center justify-center cursor-pointer"
                 >
-                  {day.short}
-                  {isToday ? ' · Hoy' : ''}
+                  <ChevronLeft className="w-3.5 h-3.5" />
                 </button>
-              );
-            })}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWeekOffset(0);
+                    setSelectedDayId(todayDayId);
+                  }}
+                  className="px-2 h-7 rounded-md text-[11px] font-semibold text-slate-300 hover:text-white cursor-pointer"
+                >
+                  {weekOffset === 0
+                    ? 'Esta sem.'
+                    : weekOffset > 0
+                    ? `+${weekOffset} sem.`
+                    : `${weekOffset} sem.`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWeekOffset((w) => w + 1)}
+                  aria-label="Semana siguiente"
+                  className="w-7 h-7 rounded-md text-slate-300 hover:text-white hover:bg-[#1a2538] inline-flex items-center justify-center cursor-pointer"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* 4 Meal Cards */}
@@ -502,9 +630,19 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
               const key = `${activeDay.id}_${meal.key}`;
               const variantIdx = nutritionState.mealVariants[key] || 0;
               const baseOpt = meal.options[variantIdx] || meal.options[0];
-              const editKey = getMealEditKey(activeDay.id, meal.key, variantIdx);
-              const savedEdit = nutritionState.mealEdits?.[editKey];
-              const resolved = resolveEffectiveMealOption(baseOpt, savedEdit);
+              const savedEdit = resolveMealEditForDate(
+                nutritionState.mealEdits,
+                activeDay.id,
+                meal.key,
+                variantIdx,
+                selectedDateIso,
+                isCurrentWeek
+              );
+              const resolved = resolveEffectiveMealOption(
+                baseOpt,
+                savedEdit,
+                nutritionState.customFoods
+              );
               const opt = resolved.option;
               const isDone = Boolean(nutritionState.completedMeals[key]);
               const defaultDay = WEEKLY_MENU.find((d) => d.id === activeDay.id);
@@ -523,19 +661,22 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
                   }`}
                 >
                   <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-400">
                         <span>
                           {meal.title} · Opción {variantIdx + 1}/{meal.options.length}
                         </span>
                         {isEdited && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-400/15 border border-amber-400/40 text-[10px] font-bold text-amber-300 normal-case tracking-normal">
-                            Editado
+                            Editado · {selectedDateShort}
                           </span>
                         )}
                       </span>
-                      <span className="font-mono-num text-xs font-bold text-emerald-400">
-                        {opt.kcal} kcal · {opt.prot} g P
+                      <span className="font-mono-num text-xs font-bold flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="text-emerald-400">{opt.kcal} kcal</span>
+                        <span className="text-sky-400">{opt.prot}g P</span>
+                        <span className="text-amber-300/90">{opt.carbs}g HC</span>
+                        <span className="text-rose-300/90">{opt.fat}g G</span>
                       </span>
                     </div>
                     <h3 className="text-base font-bold text-white leading-snug">{opt.name}</h3>
@@ -585,6 +726,7 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
                         setEditingMeal({
                           dayId: activeDay.id,
                           dayLabel: activeDay.label,
+                          dateIso: selectedDateIso,
                           mealKey: meal.key,
                           mealTitle: meal.title,
                           variantIdx,
@@ -1432,43 +1574,78 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
         const editBaseOpt = editSlot?.options[editingMeal.variantIdx] || editSlot?.options[0];
         if (!editBaseOpt) return null;
 
-        const editKey = getMealEditKey(
+        const savedEdit = resolveMealEditForDate(
+          nutritionState.mealEdits,
           editingMeal.dayId,
           editingMeal.mealKey,
-          editingMeal.variantIdx
+          editingMeal.variantIdx,
+          editingMeal.dateIso,
+          isCurrentWeek
         );
-        const savedEdit = nutritionState.mealEdits?.[editKey];
+        const resolvedCurrent = resolveEffectiveMealOption(
+          editBaseOpt,
+          savedEdit,
+          nutritionState.customFoods
+        );
         const baseDay = WEEKLY_MENU.find((d) => d.id === editingMeal.dayId);
         const baseSlot = baseDay?.meals.find((m) => m.key === editingMeal.mealKey);
         const defaultOpt = baseSlot?.options[editingMeal.variantIdx] || baseSlot?.options[0];
         const canRestore = Boolean(savedEdit) || isMealOptionModified(editBaseOpt, defaultOpt);
+        const editDateShort = formatDateShortEs(editingMeal.dateIso);
+        const isMealDone = Boolean(
+          nutritionState.completedMeals[`${editingMeal.dayId}_${editingMeal.mealKey}`]
+        );
 
         return (
           <MealEditorModal
+            dayId={editingMeal.dayId}
             dayLabel={editingMeal.dayLabel}
+            dateIso={editingMeal.dateIso}
+            dateShort={editDateShort}
+            mealKey={editingMeal.mealKey}
             mealTitle={editingMeal.mealTitle}
             optionIndex={editingMeal.variantIdx}
             baseOption={editBaseOpt}
             existingEdit={savedEdit}
             canRestoreDefault={canRestore}
+            customFoods={nutritionState.customFoods || []}
+            savedMeals={nutritionState.savedMeals || []}
+            weeklyMenu={weeklyMenu}
+            nutritionState={nutritionState}
+            dayTotalsBeforeEdit={dayTotals}
+            isMealCompleted={isMealDone}
+            currentEffectiveMacros={{
+              kcal: resolvedCurrent.option.kcal,
+              prot: resolvedCurrent.option.prot,
+              carbs: resolvedCurrent.option.carbs,
+              fat: resolvedCurrent.option.fat,
+            }}
+            onAddCustomFood={onAddCustomFood}
+            onDeleteCustomFood={onDeleteCustomFood}
+            onSaveMealTemplate={onSaveMealTemplate}
+            onDeleteMealTemplate={onDeleteMealTemplate}
             onSave={(updated) => {
               onUpdateMealOption(
                 editingMeal.dayId,
                 editingMeal.mealKey,
                 editingMeal.variantIdx,
-                updated
+                updated,
+                editingMeal.dateIso
               );
               setEditingMeal(null);
-              onToast(`${editingMeal.mealTitle} actualizado (${updated.kcal} kcal · ${updated.prot} g P)`);
+              onToast(
+                `${editingMeal.mealTitle} (${editDateShort}): ${updated.kcal} kcal · ${updated.prot}g P · ${updated.carbs ?? 0}g HC · ${updated.fat ?? 0}g G`
+              );
             }}
             onRestoreDefault={() => {
               onRestoreMealOption(
                 editingMeal.dayId,
                 editingMeal.mealKey,
-                editingMeal.variantIdx
+                editingMeal.variantIdx,
+                editingMeal.dateIso
               );
               setEditingMeal(null);
-              onToast(`${editingMeal.mealTitle} restaurado al menú original`);
+              onToast(`${editingMeal.mealTitle} (${editDateShort}) restaurado al menú original`);
             }}
             onClose={() => setEditingMeal(null)}
           />

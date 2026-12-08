@@ -104,3 +104,93 @@ test('computeDayNutritionTotals uses exact edited macros from mealEdits immediat
   assert.equal(totals.protPct, Math.round((17 / 150) * 100));
 });
 
+test('computeDayNutritionTotals derives real-time kcal, P, HC, G from date-scoped structured ingredients', () => {
+  const dateIso = '2026-12-08';
+  const totals = computeDayNutritionTotals(
+    'mar',
+    {
+      completedMeals: { mar_comida: true },
+      mealVariants: {},
+      mealEdits: {
+        [`${dateIso}_comida_0`]: {
+          name: 'Pechuga + Arroz',
+          kcal: 1, // stale number must be ignored!
+          prot: 1,
+          items: 'stale',
+          prep: '',
+          removedItems: [],
+          addedItems: [],
+          dateIso,
+          ingredients: [
+            {
+              id: 'i1',
+              foodId: 'pechuga_pollo',
+              name: 'Pechuga de pollo (crudo)',
+              qty: 200,
+              unit: 'g',
+              kcalPer100g: 112,
+              protPer100g: 22.8,
+              carbsPer100g: 0,
+              fatPer100g: 1.8,
+              kcal: 0,
+              prot: 0,
+              carbs: 0,
+              fat: 0,
+            },
+            {
+              id: 'i2',
+              foodId: 'arroz_blanco',
+              name: 'Arroz blanco (en crudo)',
+              qty: 100,
+              unit: 'g',
+              kcalPer100g: 360,
+              protPer100g: 7,
+              carbsPer100g: 79,
+              fatPer100g: 0.7,
+              kcal: 0,
+              prot: 0,
+              carbs: 0,
+              fat: 0,
+            },
+          ],
+        },
+      },
+      extraMeals: {},
+    },
+    { targetKcal: 2150, targetProt: 150, dateIso, allowLegacyFallback: true }
+  );
+
+  // 200g chicken (224 kcal, 45.6 P, 0 HC, 3.6 G) + 100g rice (360 kcal, 7 P, 79 HC, 0.7 G)
+  assert.equal(totals.eatenKcal, 584);
+  assert.equal(totals.eatenProt, 53);
+  assert.equal(totals.eatenCarbs, 79);
+  assert.equal(totals.eatenFat, 4);
+
+  // Next week (2026-12-15) does NOT inherit 2026-12-08's edit!
+  const nextWeekTotals = computeDayNutritionTotals(
+    'mar',
+    {
+      completedMeals: { '2026-12-15_comida': true },
+      mealVariants: {},
+      mealEdits: {
+        [`${dateIso}_comida_0`]: {
+          name: 'Pechuga + Arroz',
+          kcal: 584,
+          prot: 53,
+          items: '200 g Pechuga + 100 g Arroz.',
+          prep: '',
+          removedItems: [],
+          addedItems: [],
+          dateIso,
+        },
+      },
+      extraMeals: {},
+    },
+    { targetKcal: 2150, targetProt: 150, dateIso: '2026-12-15', allowLegacyFallback: false }
+  );
+  // Uses Martes comida option 0 base template (690 kcal, 56g P)
+  assert.equal(nextWeekTotals.eatenKcal, 690);
+  assert.equal(nextWeekTotals.eatenProt, 56);
+});
+
+

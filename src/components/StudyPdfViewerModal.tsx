@@ -407,6 +407,8 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
             <PdfCanvasViewer
               pdfBytes={pdfBytes}
               fileName={file.name}
+              temaNum={temaNum}
+              fileId={file.id}
               isFullscreen={isFullscreen}
             />
           )}

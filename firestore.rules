@@ -226,7 +226,39 @@ service cloud.firestore {
         && data.completedMeals.size() <= 40
         && data.mealVariants is map
         && data.mealVariants.size() <= 40
-        && (!('mealEdits' in data) || (data.mealEdits is map && data.mealEdits.size() <= 84))
+        && (!('mealEdits' in data) || (data.mealEdits is map && data.mealEdits.size() <= 120))
+        && (!('customFoods' in data)
+          || (data.customFoods is list
+            && data.customFoods.size() <= 80
+            && (data.customFoods.size() == 0
+              || (data.customFoods[0] is map
+                && data.customFoods[0].id is string
+                && data.customFoods[0].id.size() >= 1
+                && data.customFoods[0].id.size() <= 64
+                && data.customFoods[0].name is string
+                && data.customFoods[0].name.size() >= 1
+                && data.customFoods[0].name.size() <= 100
+                && data.customFoods[0].kcalPer100g is number
+                && data.customFoods[0].protPer100g is number
+                && data.customFoods[0].carbsPer100g is number
+                && data.customFoods[0].fatPer100g is number))))
+        && (!('savedMeals' in data)
+          || (data.savedMeals is list
+            && data.savedMeals.size() <= 40
+            && (data.savedMeals.size() == 0
+              || (data.savedMeals[0] is map
+                && data.savedMeals[0].id is string
+                && data.savedMeals[0].id.size() >= 1
+                && data.savedMeals[0].id.size() <= 64
+                && data.savedMeals[0].name is string
+                && data.savedMeals[0].name.size() >= 1
+                && data.savedMeals[0].name.size() <= 140
+                && data.savedMeals[0].ingredients is list
+                && data.savedMeals[0].ingredients.size() <= 30
+                && data.savedMeals[0].kcal is number
+                && data.savedMeals[0].prot is number
+                && data.savedMeals[0].carbs is number
+                && data.savedMeals[0].fat is number))))
         && data.extraMeals is map
         && data.extraMeals.size() <= 10
         && data.supplements is map
@@ -498,6 +530,19 @@ service cloud.firestore {
         && data.preguntasJson is string && data.preguntasJson.size() <= 900000;
     }
 
+    // Validation Blueprint: PdfAnnotationDocument (compact JSON string to avoid nested arrays)
+    function isValidPdfAnnotation(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.docKey is string
+        && data.docKey.size() >= 1 && data.docKey.size() <= 160
+        && data.pagesJson is string
+        && data.pagesJson.size() >= 2 && data.pagesJson.size() <= 800000
+        && data.updatedAt is timestamp;
+    }
+
     // 1. Athlete Profile (shared across all modules)
     match /users/{userId}/profile/{docId} {
       allow get: if isOwner(userId) && isValidId(userId) && docId == 'athlete';
@@ -631,7 +676,7 @@ service cloud.firestore {
         && isValidId(userId)
         && docId == 'current'
         && incoming().keys().hasAll(['userId', 'completedMeals', 'mealVariants', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt'])
-        && incoming().keys().hasOnly(['userId', 'completedMeals', 'mealVariants', 'mealEdits', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'completedMeals', 'mealVariants', 'mealEdits', 'customFoods', 'savedMeals', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt'])
         && incoming().updatedAt == request.time
         && isValidNutritionState(incoming(), userId);
       allow update: if isVerifiedOwner(userId)
@@ -640,7 +685,7 @@ service cloud.firestore {
         && isValidNutritionState(incoming(), userId)
         && incoming().userId == existing().userId
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['completedMeals', 'mealVariants', 'mealEdits', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['completedMeals', 'mealVariants', 'mealEdits', 'customFoods', 'savedMeals', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt']);
       allow delete: if false;
     }
 
@@ -761,6 +806,27 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['days', 'sourceLabel', 'updatedAt']);
       allow delete: if false;
+    }
+
+    // 11c. Stylus & Highlighter PDF Annotations (per sanitized docId, serialized pagesJson)
+    match /users/{userId}/pdfAnnotations/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(docId);
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(docId)
+        && incoming().keys().hasAll(['userId', 'docKey', 'pagesJson', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'docKey', 'pagesJson', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidPdfAnnotation(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(docId)
+        && isValidPdfAnnotation(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['docKey', 'pagesJson', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(docId);
     }
 
     // 12. Personal Trainer Read-Only Progress Snapshot (unguessable shareCode, zero PII)

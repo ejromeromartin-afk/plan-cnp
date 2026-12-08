@@ -415,7 +415,15 @@
         },
         "mealEdits": {
           "type": "object",
-          "description": "Map of day_meal_variant keys to user-edited meal overrides {name, customName, kcal, prot, items, prep, customPrep, removedItems, addedItems} (max 84 keys)."
+          "description": "Map of date_meal_variant or day_meal_variant keys to user-edited meal overrides with structured ingredients and derived kcal/prot/carbs/fat (max 120 keys)."
+        },
+        "customFoods": {
+          "type": "array",
+          "description": "Bounded list (max 80) of user-defined custom foods with per-100g kcal, protein, carbs, and fat."
+        },
+        "savedMeals": {
+          "type": "array",
+          "description": "Bounded list (max 40) of reusable saved meal templates with structured ingredients."
         },
         "extraMeals": {
           "type": "object",
@@ -850,6 +858,34 @@
         }
       },
       "required": ["fileId", "nombreArchivo", "estado", "fechaAnalisis", "resumen", "preguntasJson"]
+    },
+    "PdfAnnotationDocument": {
+      "title": "PdfAnnotationDocument",
+      "description": "Normalized stylus & highlighter PDF annotations per topic/document stored as a compact JSON string to avoid nested array limits and minimize Firestore writes.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "docKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "pagesJson": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 800000,
+          "description": "Compact JSON string mapping page numbers to normalized stroke arrays ({ [pageNumber]: Stroke[] })."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "docKey", "pagesJson", "updatedAt"]
     }
   },
   "firestore": {
@@ -904,6 +940,10 @@
     "/users/{userId}/weeklySchedule/{docId}": {
       "schema": { "$ref": "#/entities/WeeklySchedule" },
       "description": "User's automatic and editable weekly daily schedule with 90-day adherence history and optional Gemini AI summary (docId = 'current')."
+    },
+    "/users/{userId}/pdfAnnotations/{docId}": {
+      "schema": { "$ref": "#/entities/PdfAnnotationDocument" },
+      "description": "Per-PDF stylus and highlighter stroke annotations serialized as pagesJson (docId strictly matches ^[a-zA-Z0-9_\\-]+$)."
     },
     "/coachSnapshots/{shareCode}": {
       "schema": { "$ref": "#/entities/CoachSnapshot" },

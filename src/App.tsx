@@ -713,6 +713,8 @@ function PlanCnpApp() {
         targetProt: store.profile.targetProteinG,
         burnedKcal: todayBurnedKcal,
         weeklyMenu: nutritionStore.weeklyMenu,
+        dateIso: todayIso,
+        allowLegacyFallback: true,
       }),
     [
       nutritionStore.state,
@@ -720,6 +722,7 @@ function PlanCnpApp() {
       store.profile.targetKcal,
       store.profile.targetProteinG,
       todayBurnedKcal,
+      todayIso,
     ]
   );
 
@@ -1798,6 +1801,10 @@ function PlanCnpApp() {
             onResetCustomWeeklyMenu={nutritionStore.resetCustomWeeklyMenu}
             onUpdateMealOption={nutritionStore.updateMealOption}
             onRestoreMealOption={nutritionStore.restoreMealOption}
+            onAddCustomFood={nutritionStore.addCustomFood}
+            onDeleteCustomFood={nutritionStore.deleteCustomFood}
+            onSaveMealTemplate={nutritionStore.saveMealTemplate}
+            onDeleteMealTemplate={nutritionStore.deleteMealTemplate}
             onDistributeWeeklyPdfText={handleDistributeNutritionPdfText}
             onToggleMeal={nutritionStore.toggleMeal}
             onCycleVariant={nutritionStore.cycleMealVariant}

@@ -11,6 +11,7 @@ import {
 } from '../lib/firebase';
 import { WEEKLY_MENU } from '../data/nutritionData';
 import type {
+  CustomFoodItem,
   CustomInventoryItem,
   ExtraMealEntry,
   MealKey,
@@ -18,13 +19,19 @@ import type {
   NutritionDayId,
   NutritionDayPlan,
   NutritionStateData,
+  SavedMealTemplate,
   ScanHistoryEntry,
 } from '../types/nutrition';
 import {
+  getDateMealEditKey,
   getMealEditKey,
   restoreMealOptionInMenu,
+  sanitizeCustomFood,
+  sanitizeCustomFoodsList,
   sanitizeMealEditsMap,
   sanitizeMealOptionEdit,
+  sanitizeSavedMeal,
+  sanitizeSavedMealsList,
 } from '../utils/mealEditor';
 import { sanitizeNutritionStateForFirestore } from '../utils/nutritionMath';
 
@@ -67,6 +74,8 @@ const DEFAULT_NUTRITION_STATE: NutritionStateData = {
   completedMeals: {},
   mealVariants: {},
   mealEdits: {},
+  customFoods: [],
+  savedMeals: [],
   extraMeals: {},
   supplements: {},
   inventoryChecked: {},
@@ -83,6 +92,8 @@ function loadLocalNutrition(): NutritionStateData {
       completedMeals: parsed.completedMeals && typeof parsed.completedMeals === 'object' ? parsed.completedMeals : {},
       mealVariants: parsed.mealVariants && typeof parsed.mealVariants === 'object' ? parsed.mealVariants : {},
       mealEdits: sanitizeMealEditsMap(parsed.mealEdits),
+      customFoods: sanitizeCustomFoodsList(parsed.customFoods),
+      savedMeals: sanitizeSavedMealsList(parsed.savedMeals),
       extraMeals: parsed.extraMeals && typeof parsed.extraMeals === 'object' ? parsed.extraMeals : {},
       supplements: parsed.supplements && typeof parsed.supplements === 'object' ? parsed.supplements : {},
       inventoryChecked: parsed.inventoryChecked && typeof parsed.inventoryChecked === 'object' ? parsed.inventoryChecked : {},
@@ -176,6 +187,8 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
           completedMeals: data.completedMeals || {},
           mealVariants: data.mealVariants || {},
           mealEdits: sanitizeMealEditsMap(data.mealEdits),
+          customFoods: sanitizeCustomFoodsList(data.customFoods),
+          savedMeals: sanitizeSavedMealsList(data.savedMeals),
           extraMeals: data.extraMeals || {},
           supplements: data.supplements || {},
           inventoryChecked: data.inventoryChecked || {},
@@ -218,6 +231,8 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
           completedMeals: data.completedMeals || {},
           mealVariants: data.mealVariants || {},
           mealEdits: sanitizeMealEditsMap(data.mealEdits),
+          customFoods: sanitizeCustomFoodsList(data.customFoods),
+          savedMeals: sanitizeSavedMealsList(data.savedMeals),
           extraMeals: data.extraMeals || {},
           supplements: data.supplements || {},
           inventoryChecked: data.inventoryChecked || {},
@@ -247,33 +262,49 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
   );
 
   const updateMealOption = useCallback(
-    (dayId: NutritionDayId, mealKey: MealKey, variantIdx: number, nextEdit: MealOptionEdit) => {
-      const editKey = getMealEditKey(dayId, mealKey, variantIdx);
-      const cleanEdit = sanitizeMealOptionEdit(nextEdit);
+    (
+      dayId: NutritionDayId,
+      mealKey: MealKey,
+      variantIdx: number,
+      nextEdit: MealOptionEdit,
+      dateIso?: string
+    ) => {
+      const editKey = dateIso
+        ? getDateMealEditKey(dateIso, mealKey, variantIdx)
+        : getMealEditKey(dayId, mealKey, variantIdx);
+      const cleanEdit = sanitizeMealOptionEdit(
+        dateIso ? { ...nextEdit, dateIso } : nextEdit
+      );
       if (!cleanEdit) return;
       mutate((prev) => ({
         ...prev,
-        mealEdits: {
+        mealEdits: sanitizeMealEditsMap({
           ...(prev.mealEdits || {}),
           [editKey]: cleanEdit,
-        },
+        }),
       }));
     },
     [mutate]
   );
 
   const restoreMealOption = useCallback(
-    (dayId: NutritionDayId, mealKey: MealKey, variantIdx: number) => {
-      const editKey = getMealEditKey(dayId, mealKey, variantIdx);
+    (
+      dayId: NutritionDayId,
+      mealKey: MealKey,
+      variantIdx: number,
+      dateIso?: string
+    ) => {
+      const legacyKey = getMealEditKey(dayId, mealKey, variantIdx);
+      const dateKey = dateIso ? getDateMealEditKey(dateIso, mealKey, variantIdx) : null;
       mutate((prev) => {
         const nextEdits = { ...(prev.mealEdits || {}) };
-        delete nextEdits[editKey];
+        if (dateKey) delete nextEdits[dateKey];
+        delete nextEdits[legacyKey];
         return {
           ...prev,
           mealEdits: nextEdits,
         };
       });
-      // Also clean up any legacy local customWeeklyMenu override for this slot if present
       if (customWeeklyMenu) {
         const nextMenu = restoreMealOptionInMenu(
           weeklyMenuRef.current,
@@ -286,6 +317,59 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
       }
     },
     [mutate, customWeeklyMenu, applyCustomWeeklyMenu]
+  );
+
+  const addCustomFood = useCallback(
+    (food: Omit<CustomFoodItem, 'id'>): CustomFoodItem | null => {
+      const clean = sanitizeCustomFood({
+        ...food,
+        id: `cf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      });
+      if (!clean) return null;
+      mutate((prev) => ({
+        ...prev,
+        customFoods: [clean, ...(prev.customFoods || [])].slice(0, 80),
+      }));
+      return clean;
+    },
+    [mutate]
+  );
+
+  const deleteCustomFood = useCallback(
+    (foodId: string) => {
+      mutate((prev) => ({
+        ...prev,
+        customFoods: (prev.customFoods || []).filter((f) => f.id !== foodId),
+      }));
+    },
+    [mutate]
+  );
+
+  const saveMealTemplate = useCallback(
+    (template: Omit<SavedMealTemplate, 'id' | 'createdAt'>): SavedMealTemplate | null => {
+      const clean = sanitizeSavedMeal({
+        ...template,
+        id: `sm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: new Date().toISOString().slice(0, 10),
+      });
+      if (!clean) return null;
+      mutate((prev) => ({
+        ...prev,
+        savedMeals: [clean, ...(prev.savedMeals || [])].slice(0, 40),
+      }));
+      return clean;
+    },
+    [mutate]
+  );
+
+  const deleteMealTemplate = useCallback(
+    (templateId: string) => {
+      mutate((prev) => ({
+        ...prev,
+        savedMeals: (prev.savedMeals || []).filter((m) => m.id !== templateId),
+      }));
+    },
+    [mutate]
   );
 
   const toggleMeal = useCallback(
@@ -460,6 +544,10 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
     resetCustomWeeklyMenu,
     updateMealOption,
     restoreMealOption,
+    addCustomFood,
+    deleteCustomFood,
+    saveMealTemplate,
+    deleteMealTemplate,
     toggleMeal,
     cycleMealVariant,
     addExtraMeal,
