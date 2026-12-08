@@ -1,5 +1,6 @@
 import type {
   CircuitExerciseItem,
+  DayKey,
   RunDayId,
   RunWorkoutPlan,
   StrengthDayId,
@@ -328,7 +329,7 @@ export function removeStepSafe(steps: StrengthStep[], idx: number): StrengthStep
   return steps.filter((_, i) => i !== idx);
 }
 
-export function makeCustomStepId(dayId: StrengthDayId): string {
+export function makeCustomStepId(dayId: DayKey): string {
   const prefix = dayId === 'martes' ? 'm_custom_' : 'j_custom_';
   return `${prefix}${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
@@ -444,7 +445,7 @@ export function serializeStrengthPlanForFirestore(
 
   return {
     userId: userId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'local',
-    dayId: plan.id,
+    dayId: plan.id === 'jueves' ? 'jueves' : 'martes',
     name: String(plan.name || 'Sesión de Fuerza').trim().slice(0, 100) || 'Sesión de Fuerza',
     shortName: String(plan.shortName || 'Fuerza').trim().slice(0, 60) || 'Fuerza',
     subtitle: String(plan.subtitle || '').trim().slice(0, 240),
@@ -557,7 +558,10 @@ export function serializeRunPlanForFirestore(
 
   return {
     userId: userId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'local',
-    dayId: plan.id,
+    dayId:
+      plan.id === 'miercoles' || plan.id === 'viernes' || plan.id === 'lunes'
+        ? plan.id
+        : 'lunes',
     title: String(plan.title || 'Sesión de Carrera').trim().slice(0, 100) || 'Sesión de Carrera',
     subtitle: String(plan.subtitle || '').trim().slice(0, 240),
     location: String(plan.location || 'Antiguo Cauce del Río Turia').trim().slice(0, 120),
@@ -615,5 +619,210 @@ export function deserializeRunPlanFromFirestore(
       typeof raw.intervalRestSec === 'number' && raw.intervalRestSec > 0
         ? raw.intervalRestSec
         : fallback.intervalRestSec,
+  };
+}
+
+/**
+ * Upgrades untouched legacy default running plans stored in localStorage so users
+ * automatically receive the updated Wednesday (Pistas Turia / Burjassot) and Friday
+ * (Tirada Larga Intensa) defaults without overwriting custom edits.
+ */
+export function migrateLegacyDefaultRunPlans(
+  saved: Partial<Record<RunDayId, RunWorkoutPlan>> | undefined,
+  defaults: Record<RunDayId, RunWorkoutPlan>
+): Record<RunDayId, RunWorkoutPlan> {
+  const lunes = saved?.lunes?.title ? saved.lunes : defaults.lunes;
+
+  const isLegacyMiercoles =
+    saved?.miercoles?.title === 'Series 6 × 400 m (Ritmo Vivo)' &&
+    saved?.miercoles?.location === 'Antiguo Cauce del Río Turia';
+  const miercoles =
+    !saved?.miercoles?.title || isLegacyMiercoles ? defaults.miercoles : saved.miercoles;
+
+  const isLegacyViernes =
+    saved?.viernes?.title === '5 km Progresivos' &&
+    saved?.viernes?.targetDistanceKm === 5;
+  const viernes =
+    !saved?.viernes?.title || isLegacyViernes ? defaults.viernes : saved.viernes;
+
+  return { lunes, miercoles, viernes };
+}
+
+export interface ParsedTrainingPdfSessionRun {
+  dayId: RunDayId;
+  title: string;
+  subtitle: string;
+  location: string;
+  targetDistanceKm: number;
+  targetPaceLabel: string;
+  structure: string[];
+  cues: string[];
+  isInterval?: boolean;
+  intervalReps?: number;
+  intervalDistanceM?: number;
+  intervalTargetSecMin?: number;
+  intervalTargetSecMax?: number;
+  intervalRestSec?: number;
+}
+
+export interface ParsedTrainingPdfSessionStrength {
+  dayId: StrengthDayId;
+  name: string;
+  subtitle: string;
+  location: string;
+  duration: string;
+  exercises: Array<{
+    title: string;
+    sets: number;
+    targetReps: number;
+    restSec: number;
+    cue: string;
+    phase?: string;
+  }>;
+}
+
+export interface ParsedTrainingPdfResult {
+  summary: string;
+  runPlans: Partial<Record<RunDayId, RunWorkoutPlan>>;
+  strengthPlans: Partial<Record<StrengthDayId, StrengthWorkoutPlan>>;
+}
+
+export function sanitizeParsedTrainingPdf(
+  raw: {
+    summary?: string;
+    runSessions?: Array<Partial<ParsedTrainingPdfSessionRun>>;
+    strengthSessions?: Array<Partial<ParsedTrainingPdfSessionStrength>>;
+  },
+  currentRunPlans: Record<RunDayId, RunWorkoutPlan>,
+  currentStrengthPlans: Record<StrengthDayId, StrengthWorkoutPlan>
+): ParsedTrainingPdfResult {
+  const runPlans: Partial<Record<RunDayId, RunWorkoutPlan>> = {};
+  const strengthPlans: Partial<Record<StrengthDayId, StrengthWorkoutPlan>> = {};
+
+  if (Array.isArray(raw.runSessions)) {
+    for (const s of raw.runSessions) {
+      const dayId = String(s?.dayId || '').toLowerCase().trim() as RunDayId;
+      if (dayId !== 'lunes' && dayId !== 'miercoles' && dayId !== 'viernes') continue;
+      if (!s.title || !String(s.title).trim()) continue;
+      const base = currentRunPlans[dayId];
+      runPlans[dayId] = deserializeRunPlanFromFirestore(
+        {
+          dayId,
+          title: String(s.title).trim().slice(0, 100),
+          subtitle: String(s.subtitle || base.subtitle).trim().slice(0, 240),
+          location: String(s.location || base.location).trim().slice(0, 120),
+          targetDistanceKm:
+            typeof s.targetDistanceKm === 'number' && s.targetDistanceKm > 0
+              ? Math.min(50, Number(s.targetDistanceKm.toFixed(2)))
+              : base.targetDistanceKm,
+          targetPaceLabel: String(s.targetPaceLabel || base.targetPaceLabel).trim().slice(0, 60),
+          structure:
+            Array.isArray(s.structure) && s.structure.length > 0
+              ? s.structure.map((line) => String(line).trim().slice(0, 240)).filter(Boolean).slice(0, 10)
+              : base.structure,
+          cues:
+            Array.isArray(s.cues) && s.cues.length > 0
+              ? s.cues.map((line) => String(line).trim().slice(0, 240)).filter(Boolean).slice(0, 8)
+              : base.cues,
+          isInterval: typeof s.isInterval === 'boolean' ? s.isInterval : base.isInterval,
+          intervalReps:
+            typeof s.intervalReps === 'number' && s.intervalReps > 0
+              ? Math.min(30, Math.round(s.intervalReps))
+              : base.intervalReps,
+          intervalDistanceM:
+            typeof s.intervalDistanceM === 'number' && s.intervalDistanceM > 0
+              ? Math.min(5000, Math.round(s.intervalDistanceM))
+              : base.intervalDistanceM,
+          intervalTargetSecMin:
+            typeof s.intervalTargetSecMin === 'number' && s.intervalTargetSecMin > 0
+              ? Math.min(3600, Math.round(s.intervalTargetSecMin))
+              : base.intervalTargetSecMin,
+          intervalTargetSecMax:
+            typeof s.intervalTargetSecMax === 'number' && s.intervalTargetSecMax > 0
+              ? Math.min(3600, Math.round(s.intervalTargetSecMax))
+              : base.intervalTargetSecMax,
+          intervalRestSec:
+            typeof s.intervalRestSec === 'number' && s.intervalRestSec > 0
+              ? Math.min(600, Math.round(s.intervalRestSec))
+              : base.intervalRestSec,
+        },
+        base
+      );
+    }
+  }
+
+  if (Array.isArray(raw.strengthSessions)) {
+    for (const s of raw.strengthSessions) {
+      const dayId = String(s?.dayId || '').toLowerCase().trim() as StrengthDayId;
+      if (dayId !== 'martes' && dayId !== 'jueves') continue;
+      if (!Array.isArray(s.exercises) || s.exercises.length === 0) continue;
+      const base = currentStrengthPlans[dayId];
+      const mappedSteps: StrengthStep[] = s.exercises
+        .filter((ex) => ex && typeof ex.title === 'string' && ex.title.trim().length > 0)
+        .slice(0, 20)
+        .map((ex, idx) => {
+          const title = String(ex.title).trim().slice(0, 120);
+          const lower = title.toLowerCase();
+          const isPullup = lower.includes('dominada');
+          const sets = Math.max(1, Math.min(15, Math.round(Number(ex.sets) || 4)));
+          const targetReps = Math.max(1, Math.min(100, Math.round(Number(ex.targetReps) || 8)));
+          const rest = Math.max(20, Math.min(300, Math.round(Number(ex.restSec) || 90)));
+          const phase = String(ex.phase || 'Fase 2 · Fuerza Principal').trim().slice(0, 80);
+          const phaseTone: StrengthStep['phaseTone'] = phase.toLowerCase().includes('calent')
+            ? 'amber'
+            : phase.toLowerCase().includes('descarga') || phase.toLowerCase().includes('estir')
+            ? 'emerald'
+            : 'sky';
+          const step: StrengthStep = {
+            id: `${dayId}_pdf_${idx + 1}`,
+            phase,
+            phaseTone,
+            type: 'sets',
+            title: `${idx + 1}.º ${title}`,
+            subtitle: String(ex.cue || 'Importado desde PDF de entrenamiento').trim().slice(0, 200),
+            svg: isPullup
+              ? 'pullup'
+              : lower.includes('press') && lower.includes('banca')
+              ? 'bench'
+              : lower.includes('press')
+              ? 'ohp'
+              : lower.includes('remo')
+              ? 'dbrow'
+              : lower.includes('peso muerto') || lower.includes('rdl')
+              ? 'rdl'
+              : lower.includes('zancada') || lower.includes('sentadilla') || lower.includes('búlgara')
+              ? 'bulgarian'
+              : 'cablerow',
+            sets,
+            targetReps,
+            rest,
+            useWeight: !isPullup,
+            isPullup,
+            metrics: [],
+            cue: String(ex.cue || 'Ejecución controlada cuidando hombro derecho y lumbar.').trim().slice(0, 320),
+          };
+          step.metrics = buildAutoMetrics(step);
+          return step;
+        });
+
+      if (mappedSteps.length > 0) {
+        strengthPlans[dayId] = {
+          ...base,
+          name: String(s.name || base.name).trim().slice(0, 100),
+          subtitle: String(s.subtitle || base.subtitle).trim().slice(0, 240),
+          location: String(s.location || base.location).trim().slice(0, 120),
+          duration: String(s.duration || base.duration).trim().slice(0, 40),
+          highlights: deriveStrengthHighlights(mappedSteps),
+          steps: mappedSteps,
+        };
+      }
+    }
+  }
+
+  return {
+    summary:
+      String(raw.summary || 'Plan de entrenamiento extraído del PDF.').trim().slice(0, 500),
+    runPlans,
+    strengthPlans,
   };
 }

@@ -1,18 +1,28 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
   CheckCircle2,
   Clock,
   Flag,
+  Loader2,
+  Pencil,
   RotateCcw,
+  Sparkles,
   Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import { BLOQUE_INFO } from '../data/studyData';
-import type { ActiveStudyQuiz, StudyBlockId } from '../types/study';
+import type { ActiveStudyQuiz, StudyBlockId, StudyQuestion } from '../types/study';
 import { getTemaInfo } from '../utils/studyEngine';
+import {
+  getBoeBlockForQuestion,
+  getCorrectOptionIndex,
+  getCorrectOptionLetter,
+} from '../utils/studyQuestionV2';
 
 interface StudyQuizViewProps {
   quiz: ActiveStudyQuiz;
@@ -27,6 +37,8 @@ interface StudyQuizViewProps {
   onExitQuiz: () => void;
   onMarkDominated: (questionId: string) => void;
   onRetryFailed: () => void;
+  onReportInvalidQuestion: (question: StudyQuestion) => void | Promise<void>;
+  onEditQuestion?: (question: StudyQuestion) => void;
 }
 
 function formatTimer(sec: number): string {
@@ -49,10 +61,57 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
   onExitQuiz,
   onMarkDominated,
   onRetryFailed,
+  onReportInvalidQuestion,
+  onEditQuestion,
 }) => {
   const [confirmExit, setConfirmExit] = useState(false);
   const [confirmFinish, setConfirmFinish] = useState(false);
+  const [confirmInvalidId, setConfirmInvalidId] = useState<string | null>(null);
   const [reviewFilter, setReviewFilter] = useState<'all' | 'wrong' | 'blank' | 'duda'>('all');
+  const [aiExplanations, setAiExplanations] = useState<
+    Record<string, { explicacion: string; referencia: string; regla_memoria: string }>
+  >({});
+  const [aiExplainLoadingId, setAiExplainLoadingId] = useState<string | null>(null);
+  const [aiExplainErrorMap, setAiExplainErrorMap] = useState<Record<string, string>>({});
+
+  const handleRequestAiExplanation = async (question: StudyQuestion) => {
+    if (aiExplainLoadingId === question.id) return;
+    setAiExplainLoadingId(question.id);
+    setAiExplainErrorMap((prev) => {
+      const next = { ...prev };
+      delete next[question.id];
+      return next;
+    });
+    try {
+      const resp = await fetch('/api/study/explain-question', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tema: question.tema ?? 1,
+          enunciado: question.enunciado,
+          opciones: question.opciones.map((o) => o.texto),
+          correcta: getCorrectOptionIndex(question.opciones),
+          ref: question.retroalimentacion.slice(0, 160),
+        }),
+      });
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        data?: { explicacion: string; referencia: string; regla_memoria: string };
+        error?: string;
+      };
+      if (!resp.ok || !json.ok || !json.data?.explicacion) {
+        throw new Error(json.error || 'No se pudo generar la explicación con IA.');
+      }
+      setAiExplanations((prev) => ({ ...prev, [question.id]: json.data! }));
+    } catch (err) {
+      setAiExplainErrorMap((prev) => ({
+        ...prev,
+        [question.id]: err instanceof Error ? err.message : 'Error consultando al generador IA.',
+      }));
+    } finally {
+      setAiExplainLoadingId(null);
+    }
+  };
 
   // RESULTS SCREEN
   if (quiz.finished && quiz.result) {
@@ -68,7 +127,8 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
         duda: quiz.dudas[i],
       }))
       .filter((item) => {
-        if (reviewFilter === 'wrong') return item.ans !== null && item.ans !== item.q.correcta;
+        if (reviewFilter === 'wrong')
+          return item.ans !== null && item.ans !== getCorrectOptionIndex(item.q.opciones);
         if (reviewFilter === 'blank') return item.ans === null;
         if (reviewFilter === 'duda') return item.duda;
         return true;
@@ -218,7 +278,9 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
 
           <div className="space-y-3">
             {filteredItems.map(({ q, i, ans, duda }) => {
-              const isCorrect = ans === q.correcta;
+              const corrIdx = getCorrectOptionIndex(q.opciones);
+              const boeBlock = getBoeBlockForQuestion(q);
+              const isCorrect = ans === corrIdx;
               const isBlank = ans === null;
               const isStillWrong = Boolean(wrongMap[q.id]);
               return (
@@ -230,7 +292,9 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono-num font-bold text-slate-300">#{i + 1}</span>
                       <span className="px-2 py-0.5 rounded bg-[#172234] text-sky-300 font-semibold">
-                        Tema {q.tema} · Bloque {q.bloque}
+                        {q.bloque === 'TEORIA' && q.tema !== null
+                          ? `Tema ${q.tema} · Bloque ${boeBlock ?? 'A'}`
+                          : q.bloque}
                       </span>
                       <span
                         className={`font-bold ${
@@ -267,14 +331,59 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                       >
                         <Star className="w-3.5 h-3.5" />
                       </button>
+                      {onEditQuestion && (
+                        <button
+                          type="button"
+                          onClick={() => onEditQuestion(q)}
+                          aria-label={`Editar pregunta ${i + 1}`}
+                          title="Editar esta pregunta directamente"
+                          className="min-h-[30px] px-2.5 rounded-lg border border-sky-400/40 bg-sky-400/10 hover:bg-sky-400/20 text-sky-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" aria-hidden="true" /> Editar
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setConfirmInvalidId(confirmInvalidId === q.id ? null : q.id)}
+                        aria-label={`Reportar pregunta ${i + 1} como inválida y quitarla del banco`}
+                        title="Reportar pregunta como inválida y eliminarla del banco"
+                        className="min-h-[30px] px-2 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <AlertTriangle className="w-3 h-3" /> Inválida
+                      </button>
                     </div>
                   </div>
+
+                  {confirmInvalidId === q.id && (
+                    <div className="rounded-lg bg-rose-500/12 border border-rose-500/45 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-100">
+                      <span>¿Reportar esta pregunta como inválida y eliminarla del banco?</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmInvalidId(null)}
+                          className="px-2.5 py-1 rounded-md bg-[#111927] border border-[#223047] text-slate-200 font-semibold cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmInvalidId(null);
+                            void onReportInvalidQuestion(q);
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-rose-500 hover:bg-rose-400 text-white font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" /> Quitar del banco
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <p className="text-sm font-semibold text-white leading-relaxed">{q.enunciado}</p>
 
                   <div className="space-y-1.5">
                     {q.opciones.map((opt, optIdx) => {
-                      const isRightOpt = optIdx === q.correcta;
+                      const isRightOpt = opt.esCorrecta;
                       const isChosenWrong = ans === optIdx && !isRightOpt;
                       return (
                         <div
@@ -288,18 +397,59 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                           }`}
                         >
                           <strong className="mr-2">{['A', 'B', 'C'][optIdx]})</strong>
-                          {opt}
+                          {opt.texto}
                         </div>
                       );
                     })}
                   </div>
 
-                  {(q.ref || q.exp) && (
-                    <div className="rounded-lg bg-[#111927] border border-[#223047] p-3 text-xs text-slate-300 leading-relaxed">
-                      {q.ref && <strong className="text-sky-300 mr-1.5">[{q.ref}]</strong>}
-                      {q.exp}
+                  {(q.retroalimentacion || q.notaActualizacion) && (
+                    <div className="rounded-lg bg-[#111927] border border-[#223047] p-3 text-xs text-slate-300 leading-relaxed space-y-1">
+                      {q.retroalimentacion && <p>{q.retroalimentacion}</p>}
+                      {q.notaActualizacion && (
+                        <p className="text-[11px] text-amber-300">
+                          Nota BOE: {q.notaActualizacion}
+                        </p>
+                      )}
                     </div>
                   )}
+
+                  {/* AI Explanation (Gemini 4 Hydrogen) */}
+                  <div className="space-y-2">
+                    {!aiExplanations[q.id] ? (
+                      <button
+                        type="button"
+                        disabled={aiExplainLoadingId === q.id}
+                        onClick={() => void handleRequestAiExplanation(q)}
+                        className="min-h-[34px] px-3 rounded-lg bg-amber-400/12 border border-amber-400/40 text-amber-200 hover:bg-amber-400 hover:text-slate-950 text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        {aiExplainLoadingId === q.id ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" /> Generando explicación IA...
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="w-3.5 h-3.5" /> Explicar con IA (BOE 2026)
+                          </>
+                        )}
+                      </button>
+                    ) : (
+                      <div className="rounded-lg bg-amber-500/10 border border-amber-400/35 p-3 space-y-1.5 text-xs">
+                        <div className="font-bold text-amber-300 inline-flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5" /> Explicación IA · {aiExplanations[q.id].referencia}
+                        </div>
+                        <p className="text-slate-200 leading-relaxed">{aiExplanations[q.id].explicacion}</p>
+                        {aiExplanations[q.id].regla_memoria && (
+                          <p className="text-[11px] text-emerald-300 font-medium">
+                            Truco memoria: {aiExplanations[q.id].regla_memoria}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    {aiExplainErrorMap[q.id] && (
+                      <p className="text-[11px] text-rose-300">{aiExplainErrorMap[q.id]}</p>
+                    )}
+                  </div>
                 </article>
               );
             })}
@@ -311,7 +461,10 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
 
   // ACTIVE QUIZ SCREEN
   const q = quiz.questions[quiz.idx];
-  const temaInfo = getTemaInfo(q.tema);
+  const temaInfo = q.tema !== null ? getTemaInfo(q.tema) : null;
+  const boeBlock = getBoeBlockForQuestion(q);
+  const activeCorrectIdx = getCorrectOptionIndex(q.opciones);
+  const activeCorrectLetter = getCorrectOptionLetter(q.opciones);
   const chosen = quiz.answers[quiz.idx];
   const isDuda = quiz.dudas[quiz.idx];
   const isFav = Boolean(favMap[q.id]);
@@ -416,9 +569,11 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
         <section className="lg:col-span-8 rounded-2xl bg-[#111927] border border-[#223047] p-5 sm:p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-sky-400">
-              Tema {q.tema} · Bloque {q.bloque} — {temaInfo.titulo}
+              {q.bloque === 'TEORIA' && q.tema !== null && temaInfo
+                ? `Tema ${q.tema} · Bloque ${boeBlock ?? 'A'} — ${temaInfo.titulo}`
+                : q.bloque}
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={onToggleDuda}
@@ -442,8 +597,52 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
               >
                 <Star className="w-3.5 h-3.5" />
               </button>
+              <button
+                type="button"
+                onClick={() => setConfirmInvalidId(confirmInvalidId === q.id ? null : q.id)}
+                aria-label="Reportar pregunta como inválida y eliminarla del banco"
+                title="Reportar pregunta como inválida y quitarla de la app"
+                className={`min-h-[34px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  confirmInvalidId === q.id
+                    ? 'bg-rose-500 border-rose-400 text-white'
+                    : 'bg-rose-500/10 border-rose-500/40 text-rose-300 hover:bg-rose-500/20 hover:text-rose-200'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>Reportar inválida</span>
+              </button>
             </div>
           </div>
+
+          {confirmInvalidId === q.id && (
+            <div
+              role="alert"
+              className="rounded-xl bg-rose-500/12 border border-rose-500/45 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-100"
+            >
+              <span>
+                ¿Reportar esta pregunta como <strong>inválida</strong> y eliminarla de esta prueba y del banco de preguntas?
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmInvalidId(null)}
+                  className="px-3 py-1.5 rounded-lg bg-[#111927] border border-[#223047] text-slate-200 font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmInvalidId(null);
+                    void onReportInvalidQuestion(q);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Sí, quitar de la app
+                </button>
+              </div>
+            </div>
+          )}
 
           <h2 className="text-base sm:text-lg font-bold text-white leading-relaxed">
             {q.enunciado}
@@ -456,7 +655,7 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
               let badgeClass = 'bg-[#111927] border-[#223047] text-slate-300';
 
               if (showStudyFeedback) {
-                if (optIdx === q.correcta) {
+                if (opt.esCorrecta) {
                   cardClass = 'bg-emerald-500/15 border-emerald-400 text-white';
                   badgeClass = 'bg-emerald-400 border-emerald-400 text-slate-950';
                 } else if (isSelected) {
@@ -473,7 +672,7 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                   key={optIdx}
                   type="button"
                   disabled={showStudyFeedback}
-                  aria-label={`Opción ${['A', 'B', 'C'][optIdx]}: ${opt}`}
+                  aria-label={`Opción ${['A', 'B', 'C'][optIdx]}: ${opt.texto}`}
                   onClick={() => onSelectOption(optIdx)}
                   className={`w-full rounded-xl border p-3.5 flex items-start gap-3 text-left transition-colors cursor-pointer disabled:cursor-default ${cardClass}`}
                 >
@@ -482,7 +681,7 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                   >
                     {['A', 'B', 'C'][optIdx]}
                   </span>
-                  <span className="text-sm leading-snug pt-0.5">{opt}</span>
+                  <span className="text-sm leading-snug pt-0.5">{opt.texto}</span>
                 </button>
               );
             })}
@@ -496,17 +695,61 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
 
           {showStudyFeedback && (
             <div
-              className={`rounded-xl border p-4 text-xs leading-relaxed ${
-                chosen === q.correcta
+              className={`rounded-xl border p-4 text-xs leading-relaxed space-y-2.5 ${
+                chosen === activeCorrectIdx
                   ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-100'
                   : 'bg-rose-500/10 border-rose-400/40 text-rose-100'
               }`}
             >
-              <div className="font-bold mb-1">
-                {chosen === q.correcta ? 'Respuesta correcta' : `Incorrecta · La correcta es ${['A', 'B', 'C'][q.correcta]}`}
-                {q.ref ? ` · ${q.ref}` : ''}
+              <div>
+                <div className="font-bold mb-1">
+                  {chosen === activeCorrectIdx
+                    ? 'Respuesta correcta'
+                    : `Incorrecta · La correcta es ${activeCorrectLetter}`}
+                </div>
+                <p className="text-slate-200">
+                  {q.retroalimentacion || 'Sin explicación adicional.'}
+                </p>
+                {q.notaActualizacion && (
+                  <p className="text-[11px] text-amber-300 mt-1">
+                    Nota BOE: {q.notaActualizacion}
+                  </p>
+                )}
               </div>
-              <p className="text-slate-200">{q.exp || 'Sin explicación adicional.'}</p>
+
+              {!aiExplanations[q.id] ? (
+                <button
+                  type="button"
+                  disabled={aiExplainLoadingId === q.id}
+                  onClick={() => void handleRequestAiExplanation(q)}
+                  className="min-h-[34px] px-3 rounded-lg bg-amber-400/15 border border-amber-400/45 text-amber-200 hover:bg-amber-400 hover:text-slate-950 text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {aiExplainLoadingId === q.id ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" /> Explicando con IA...
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-3.5 h-3.5" /> Ampliar explicación con IA
+                    </>
+                  )}
+                </button>
+              ) : (
+                <div className="rounded-lg bg-[#090e17]/80 border border-amber-400/35 p-3 space-y-1">
+                  <div className="font-bold text-amber-300 inline-flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5" /> IA · {aiExplanations[q.id].referencia}
+                  </div>
+                  <p className="text-slate-200">{aiExplanations[q.id].explicacion}</p>
+                  {aiExplanations[q.id].regla_memoria && (
+                    <p className="text-[11px] text-emerald-300 font-medium">
+                      Regla: {aiExplanations[q.id].regla_memoria}
+                    </p>
+                  )}
+                </div>
+              )}
+              {aiExplainErrorMap[q.id] && (
+                <p className="text-[11px] text-rose-300">{aiExplainErrorMap[q.id]}</p>
+              )}
             </div>
           )}
 
@@ -557,7 +800,7 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
               if (a !== null) {
                 if (quiz.mode === 'estudio') {
                   cls =
-                    a === item.correcta
+                    a === getCorrectOptionIndex(item.opciones)
                       ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
                       : 'bg-rose-500/20 border-rose-400 text-rose-300';
                 } else {

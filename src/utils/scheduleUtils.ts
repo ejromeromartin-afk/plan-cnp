@@ -90,20 +90,22 @@ export function sortScheduleBlocks(blocks: ScheduleBlock[]): ScheduleBlock[] {
 export function reorderScheduleBlocks(
   blocks: ScheduleBlock[],
   fromIndex: number,
-  toIndex: number
+  toIndex: number,
+  blockCount = 1
 ): ScheduleBlock[] {
+  const count = Math.max(1, Math.floor(blockCount) || 1);
   if (
     fromIndex === toIndex ||
     fromIndex < 0 ||
     toIndex < 0 ||
-    fromIndex >= blocks.length ||
-    toIndex >= blocks.length
+    fromIndex + count > blocks.length ||
+    toIndex > blocks.length - count
   ) {
     return blocks;
   }
 
   const startIdx = Math.min(fromIndex, toIndex);
-  const endIdx = Math.max(fromIndex, toIndex);
+  const endIdx = Math.max(fromIndex + count - 1, toIndex + count - 1);
 
   // Capture original gaps between consecutive slots inside [startIdx .. endIdx]
   const origGaps: number[] = [];
@@ -113,8 +115,8 @@ export function reorderScheduleBlocks(
   }
 
   const reordered = [...blocks];
-  const [moved] = reordered.splice(fromIndex, 1);
-  reordered.splice(toIndex, 0, moved);
+  const movedSlice = reordered.splice(fromIndex, count);
+  reordered.splice(toIndex, 0, ...movedSlice);
 
   let cursor = timeToMinutes(blocks[startIdx].start);
   for (let i = startIdx; i <= endIdx; i += 1) {
@@ -294,9 +296,9 @@ export function buildDefaultDaySchedule(
 
   if (dayKey === 'miercoles') {
     return [
-      mk(1, '07:00', '08:00', 'Desayuno ligero pre-series', 'comida', 'Energía rápida para series en el Turia'),
-      mk(2, '08:00', '08:30', 'Trayecto ida · Río Turia', 'trayecto', 'Desplazamiento a zona de series'),
-      mk(3, '08:30', '09:30', `Carrera · ${runX?.title || 'Series 6 × 400 m (Ritmo Vivo)'}`, 'entreno', `${runX?.location || 'Río Turia'} · ${runX?.targetPaceLabel || '1:40–1:45 / 400 m'}`),
+      mk(1, '07:00', '08:00', 'Desayuno ligero pre-series', 'comida', 'Energía rápida para series en pistas (Turia o Burjassot)'),
+      mk(2, '08:00', '08:30', 'Trayecto ida · Pistas Turia / Burjassot', 'trayecto', 'Desplazamiento a pistas de atletismo'),
+      mk(3, '08:30', '09:30', `Carrera · ${runX?.title || 'Series 6 × 400 m (Pistas Turia / Burjassot)'}`, 'entreno', `${runX?.location || 'Pistas Río Turia o Burjassot'} · ${runX?.targetPaceLabel || '1:40–1:45 / 400 m'}`),
       mk(4, '09:30', '10:00', 'Trayecto vuelta a casa', 'trayecto', 'Enfriamiento suave'),
       mk(5, '10:00', '10:30', 'Ducha y estiramientos', 'ducha', 'Ducha fría gemelos/isquios'),
       mk(6, '10:30', '11:30', 'Estudio Bloque 1 · Tema del día', 'estudio', 'Bloque B / Tema asignado Edupol'),
@@ -332,7 +334,7 @@ export function buildDefaultDaySchedule(
     return [
       mk(1, '07:00', '08:00', 'Pesaje en ayunas y Desayuno', 'comida', 'Registrar peso de viernes en Progreso + Menú Viernes'),
       mk(2, '08:00', '08:30', 'Trayecto ida · Río Turia', 'trayecto', 'Desplazamiento al cauce del Turia'),
-      mk(3, '08:30', '09:30', `Carrera · ${runV?.title || '5 km Progresivos'}`, 'entreno', `${runV?.location || 'Río Turia'} · ${runV?.targetPaceLabel || '5:45 → 5:15/km'}`),
+      mk(3, '08:30', '09:30', `Carrera · ${runV?.title || 'Tirada Larga Intensa (7–8 km)'}`, 'entreno', `${runV?.location || 'Antiguo Cauce del Río Turia'} · ${runV?.targetPaceLabel || "5'15\"–5'30\"/km"}`),
       mk(4, '09:30', '10:00', 'Trayecto vuelta a casa', 'trayecto', 'Vuelta suave'),
       mk(5, '10:00', '10:30', 'Ducha y recuperación', 'ducha', 'Ducha y estiramiento suave'),
       mk(6, '10:30', '11:30', 'Estudio Bloque 1 · Tema del día', 'estudio', 'Estudio principal del tema asignado'),

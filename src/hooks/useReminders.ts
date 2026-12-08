@@ -57,8 +57,12 @@ export function useReminders(
 ) {
   const [settings, setSettings] = useState<ReminderSettings>(() => loadSettings());
   const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>(() => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
-    return Notification.permission;
+    try {
+      if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+      return Notification.permission;
+    } catch {
+      return 'unsupported';
+    }
   });
   const [activeBanner, setActiveBanner] = useState<DueReminder | null>(null);
 

@@ -5,9 +5,17 @@ import type {
   StudyHistoryRecord,
   StudyMode,
   StudyQuestion,
+  StudyQuestionOption,
   StudyQuizConfig,
   StudyStateData,
 } from '../types/study';
+import { classifyStudyExamType } from './studyStats';
+import {
+  getBoeBlockForQuestion,
+  getCorrectOptionIndex,
+  normalizeStudyQuestionV2,
+  shuffleQuestionOptionsSafe,
+} from './studyQuestionV2';
 
 export function getBlockForTema(tema: number): StudyBlockId {
   const n = Math.max(1, Math.min(45, Math.round(tema) || 1));
@@ -59,10 +67,17 @@ export function buildStudyQuizQuestions(
   let label = 'Simulacro General CNP';
 
   if (config.scope === 'general') {
-    const desired = config.count === 0 ? allQuestions.length : Math.min(config.count, allQuestions.length);
-    const aPool = shuffleArray(allQuestions.filter((q) => q.bloque === 'A'));
-    const bPool = shuffleArray(allQuestions.filter((q) => q.bloque === 'B'));
-    const cPool = shuffleArray(allQuestions.filter((q) => q.bloque === 'C'));
+    const desired =
+      config.count === 0 ? allQuestions.length : Math.min(config.count, allQuestions.length);
+    const aPool = shuffleArray(
+      allQuestions.filter((q) => getBoeBlockForQuestion(q) === 'A')
+    );
+    const bPool = shuffleArray(
+      allQuestions.filter((q) => getBoeBlockForQuestion(q) === 'B')
+    );
+    const cPool = shuffleArray(
+      allQuestions.filter((q) => getBoeBlockForQuestion(q) === 'C')
+    );
 
     const targetA = Math.round(desired * 0.6);
     const targetB = Math.round(desired * 0.2);
@@ -81,21 +96,24 @@ export function buildStudyQuizQuestions(
     }
 
     return {
-      questions: shuffleArray(chosen),
+      questions: shuffleArray(chosen).map((q) => shuffleQuestionOptionsSafe(q)),
       label: `Simulacro General (${chosen.length} preg.)`,
     };
   }
 
   if (config.scope === 'bloque') {
-    pool = allQuestions.filter((q) => q.bloque === config.bloque);
+    pool = allQuestions.filter((q) => getBoeBlockForQuestion(q) === config.bloque);
     label = `Bloque ${config.bloque}`;
   } else if (config.scope === 'temas') {
     const selectedSet = new Set(config.temas);
-    pool = allQuestions.filter((q) => selectedSet.has(q.tema));
+    pool = allQuestions.filter((q) => q.tema !== null && selectedSet.has(q.tema));
     label =
       config.temas.length === 1
         ? `Tema ${config.temas[0]}`
-        : `${config.temas.length} temas (${config.temas.slice(0, 3).map((t) => `T${t}`).join(', ')}${config.temas.length > 3 ? '...' : ''})`;
+        : `${config.temas.length} temas (${config.temas
+            .slice(0, 3)
+            .map((t) => `T${t}`)
+            .join(', ')}${config.temas.length > 3 ? '...' : ''})`;
   } else if (config.scope === 'fallos') {
     pool = allQuestions.filter((q) => Boolean(state.wrongMap[q.id]));
     label = 'Repaso de Fallos';
@@ -108,7 +126,9 @@ export function buildStudyQuizQuestions(
   }
 
   const shuffled = shuffleArray(pool);
-  const sliced = config.count === 0 ? shuffled : shuffled.slice(0, config.count);
+  const sliced = (config.count === 0 ? shuffled : shuffled.slice(0, config.count)).map((q) =>
+    shuffleQuestionOptionsSafe(q)
+  );
   return { questions: sliced, label };
 }
 
@@ -144,25 +164,27 @@ export function evaluateStudyQuiz(params: {
   questions.forEach((q, idx) => {
     const ans = answers[idx];
     const isDuda = Boolean(dudas[idx]);
-    const b = blockStats[q.bloque];
-    b.t += 1;
+    const boeBlock = getBoeBlockForQuestion(q);
+    const b = boeBlock ? blockStats[boeBlock] : null;
+    if (b) b.t += 1;
 
     if (ans === null || ans === undefined) {
       blank += 1;
-      b.b += 1;
+      if (b) b.b += 1;
       return;
     }
 
     if (isDuda) dudaCount += 1;
 
-    if (ans === q.correcta) {
+    const correctIdx = getCorrectOptionIndex(q.opciones);
+    if (ans === correctIdx) {
       correct += 1;
-      b.c += 1;
+      if (b) b.c += 1;
       correctIds.push(q.id);
       if (isDuda) dudaRight += 1;
     } else {
       wrong += 1;
-      b.w += 1;
+      if (b) b.w += 1;
       wrongIds.push(q.id);
       if (isDuda) dudaWrong += 1;
     }
@@ -171,12 +193,20 @@ export function evaluateStudyQuiz(params: {
   const total = questions.length;
   const score = calcDgpScore(correct, wrong, total);
   const scoreNoDudas = calcDgpScore(correct - dudaRight, wrong - dudaWrong, total);
+  const trimmedLabel = label.slice(0, 160);
+  const examType = classifyStudyExamType({
+    label: trimmedLabel,
+    mode,
+    total,
+    score,
+  });
 
   const record: StudyHistoryRecord = {
     id: `sh_${Date.now()}`,
     date: new Date().toISOString(),
-    label: label.slice(0, 160),
+    label: trimmedLabel,
     mode,
+    examType,
     total,
     correct,
     wrong,
@@ -211,23 +241,21 @@ function normalizeRawQuestion(
   defaultSource: string,
   indexOffset: number
 ): StudyQuestion | null {
-  const enunciado = String(
-    raw.enunciado ?? raw.pregunta ?? raw.question ?? raw.texto ?? ''
-  )
+  const enunciado = String(raw.enunciado ?? raw.pregunta ?? raw.question ?? raw.texto ?? '')
     .trim()
     .slice(0, 1000);
   if (enunciado.length < 5) return null;
 
-  let opciones: string[] = [];
+  let opcionesInput: Array<string | StudyQuestionOption> = [];
   if (Array.isArray(raw.opciones)) {
-    opciones = raw.opciones.map((o) => String(o ?? '').trim());
+    opcionesInput = raw.opciones as Array<string | StudyQuestionOption>;
   } else {
     const a = String(raw.a ?? raw.opcionA ?? raw.opA ?? '').trim();
     const b = String(raw.b ?? raw.opcionB ?? raw.opB ?? '').trim();
     const c = String(raw.c ?? raw.opcionC ?? raw.opC ?? '').trim();
-    if (a && b && c) opciones = [a, b, c];
+    if (a && b && c) opcionesInput = [a, b, c];
   }
-  if (opciones.length < 3 || !opciones[0] || !opciones[1] || !opciones[2]) return null;
+  if (opcionesInput.length !== 3) return null;
 
   const rawCorr = raw.correcta ?? raw.respuesta ?? raw.answer ?? 0;
   let correcta: 0 | 1 | 2 = 0;
@@ -240,35 +268,45 @@ function normalizeRawQuestion(
     else correcta = 0;
   }
 
-  const temaNum = Math.max(1, Math.min(45, parseInt(String(raw.tema ?? 1), 10) || 1));
-  const bloque = getBlockForTema(temaNum);
-  const rawId = typeof raw.id === 'string' && /^[a-zA-Z0-9_-]{3,80}$/.test(raw.id)
-    ? raw.id
-    : `imp_${Date.now()}_${indexOffset}_${Math.random().toString(36).slice(2, 6)}`;
+  const rawId =
+    typeof raw.id === 'string' && /^[a-zA-Z0-9_-]{3,80}$/.test(raw.id)
+      ? raw.id
+      : `imp_${Date.now()}_${indexOffset}_${Math.random().toString(36).slice(2, 6)}`;
 
-  return {
-    id: rawId,
-    tema: temaNum,
-    bloque,
-    enunciado,
-    opciones: [
-      opciones[0].slice(0, 400),
-      opciones[1].slice(0, 400),
-      opciones[2].slice(0, 400),
-    ],
-    correcta,
-    ref: String(raw.ref ?? raw.referencia ?? '').trim().slice(0, 160),
-    exp: String(raw.exp ?? raw.explicacion ?? '').trim().slice(0, 1200),
-    fuente: String(raw.fuente ?? defaultSource).trim().slice(0, 80) || defaultSource,
-    ts: typeof raw.ts === 'number' && raw.ts > 0 ? raw.ts : Date.now() + indexOffset,
-    isBase: false,
-  };
+  return normalizeStudyQuestionV2(
+    {
+      id: rawId,
+      bloque: typeof raw.bloque === 'string' ? raw.bloque : 'TEORIA',
+      tema:
+        raw.tema === null
+          ? null
+          : raw.tema !== undefined
+          ? parseInt(String(raw.tema), 10)
+          : 1,
+      enunciado,
+      opciones: opcionesInput,
+      correcta,
+      permitirBarajado:
+        typeof raw.permitirBarajado === 'boolean' ? raw.permitirBarajado : true,
+      retroalimentacion:
+        typeof raw.retroalimentacion === 'string' ? raw.retroalimentacion : undefined,
+      ref: String(raw.ref ?? raw.referencia ?? '').trim(),
+      exp: String(raw.exp ?? raw.explicacion ?? '').trim(),
+      actualizadaBOE:
+        typeof raw.actualizadaBOE === 'boolean' ? raw.actualizadaBOE : true,
+      notaActualizacion:
+        typeof raw.notaActualizacion === 'string' ? raw.notaActualizacion : undefined,
+      origen: String(raw.origen ?? raw.fuente ?? defaultSource).trim() || defaultSource,
+      ts: typeof raw.ts === 'number' && raw.ts > 0 ? raw.ts : Date.now() + indexOffset,
+    },
+    { defaultOrigen: defaultSource }
+  );
 }
 
 /**
  * Universal parser supporting:
  * 1. Edupol full backup JSON (`{ tipo: 'cnp_full_backup', customQuestions, history, ... }`)
- * 2. Standard JSON array of questions (`[{ tema, enunciado, opciones, correcta, ref, exp }]`)
+ * 2. Schema v2 or legacy JSON array of questions
  * 3. Semicolon CSV (`tema;enunciado;opcionA;opcionB;opcionC;correcta;ref;exp`)
  */
 export function parseUniversalStudyImport(
@@ -278,12 +316,10 @@ export function parseUniversalStudyImport(
   const trimmed = String(rawText || '').trim();
   if (!trimmed) return { questions: [], skipped: 0 };
 
-  // Try JSON first
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
       const parsed = JSON.parse(trimmed) as unknown;
 
-      // Edupol full backup format
       if (
         parsed &&
         typeof parsed === 'object' &&
@@ -345,7 +381,6 @@ export function parseUniversalStudyImport(
     }
   }
 
-  // Semicolon-separated CSV format: tema;enunciado;A;B;C;correcta;ref;exp
   const lines = trimmed
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -360,7 +395,7 @@ export function parseUniversalStudyImport(
       return;
     }
     if (i === 0 && isNaN(parseInt(cols[0], 10)) && cols[0].toLowerCase().includes('tema')) {
-      return; // Skip CSV header row
+      return;
     }
     const q = normalizeRawQuestion(
       {
@@ -400,4 +435,34 @@ export function deduplicateQuestions(
   }
 
   return { added, duplicates };
+}
+
+export function removeQuestionFromActiveQuiz<
+  T extends {
+    questions: StudyQuestion[];
+    answers: Array<number | null>;
+    dudas: boolean[];
+    idx: number;
+  }
+>(quiz: T, questionId: string): T | null {
+  const removeIdx = quiz.questions.findIndex((q) => q.id === questionId);
+  if (removeIdx === -1) return quiz;
+
+  const nextQuestions = quiz.questions.filter((_, i) => i !== removeIdx);
+  if (nextQuestions.length === 0) return null;
+
+  const nextAnswers = quiz.answers.filter((_, i) => i !== removeIdx);
+  const nextDudas = quiz.dudas.filter((_, i) => i !== removeIdx);
+  const nextIdx =
+    quiz.idx > removeIdx
+      ? quiz.idx - 1
+      : Math.min(quiz.idx, nextQuestions.length - 1);
+
+  return {
+    ...quiz,
+    questions: nextQuestions,
+    answers: nextAnswers,
+    dudas: nextDudas,
+    idx: Math.max(0, nextIdx),
+  };
 }

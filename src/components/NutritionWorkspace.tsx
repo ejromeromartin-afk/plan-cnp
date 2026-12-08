@@ -3,11 +3,15 @@ import {
   AlertTriangle,
   Camera,
   Check,
+  FileUp,
   Flame,
   Image as ImageIcon,
+  Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Sparkles,
   Trash2,
   Utensils,
@@ -21,24 +25,53 @@ import {
 } from '../data/nutritionData';
 import type {
   ImproviseRow,
+  MealKey,
+  MealOptionEdit,
   NutritionDayId,
+  NutritionDayPlan,
   NutritionStateData,
   PlateScanResult,
 } from '../types/nutrition';
 import type { AthleteProfile } from '../types/training';
+import {
+  getMealEditKey,
+  isMealOptionModified,
+  resolveEffectiveMealOption,
+} from '../utils/mealEditor';
 import {
   computeDayNutritionTotals,
   computeImproviseTotals,
   getTodayNutritionDayId,
 } from '../utils/nutritionMath';
 import { getTodayISO } from '../utils/trainingMath';
+import type { MasterWeeklyPdfDistribution } from '../utils/weeklyPlanPdfParser';
+import { MealEditorModal } from './MealEditorModal';
+import { NutritionPdfImportCard } from './NutritionPdfImportCard';
 
 type NutritionSubTab = 'menu' | 'nevera' | 'improvisar' | 'escaner';
 
 interface NutritionWorkspaceProps {
   profile: AthleteProfile;
   nutritionState: NutritionStateData;
+  weeklyMenu: NutritionDayPlan[];
+  hasCustomMenu: boolean;
   todayBurnedKcal: number;
+  onResetCustomWeeklyMenu: () => void;
+  onUpdateMealOption: (
+    dayId: NutritionDayId,
+    mealKey: MealKey,
+    variantIdx: number,
+    nextEdit: MealOptionEdit
+  ) => void;
+  onRestoreMealOption: (
+    dayId: NutritionDayId,
+    mealKey: MealKey,
+    variantIdx: number
+  ) => void;
+  onDistributeWeeklyPdfText: (
+    text: string,
+    sourceLabel: string
+  ) => Promise<MasterWeeklyPdfDistribution>;
   onToggleMeal: (dayId: NutritionDayId, mealKey: 'desayuno' | 'comida' | 'merienda' | 'cena') => void;
   onCycleVariant: (dayId: NutritionDayId, mealKey: 'desayuno' | 'comida' | 'merienda' | 'cena') => void;
   onAddExtraMeal: (
@@ -107,7 +140,13 @@ async function compressImageToBase64(file: File): Promise<{ base64: string; prev
 export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
   profile,
   nutritionState,
+  weeklyMenu,
+  hasCustomMenu,
   todayBurnedKcal,
+  onResetCustomWeeklyMenu,
+  onUpdateMealOption,
+  onRestoreMealOption,
+  onDistributeWeeklyPdfText,
   onToggleMeal,
   onCycleVariant,
   onAddExtraMeal,
@@ -124,7 +163,15 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
 }) => {
   const todayDayId = getTodayNutritionDayId();
   const [subTab, setSubTab] = useState<NutritionSubTab>('menu');
-  const [selectedDayId, setSelectedDayId] = useState<NutritionDayId>(todayDayId);
+  const [selectedDayId, setSelectedDayId] = useState<NutritionDayId>(() => todayDayId);
+  const [showTopPdfImport, setShowTopPdfImport] = useState(false);
+  const [editingMeal, setEditingMeal] = useState<{
+    dayId: NutritionDayId;
+    dayLabel: string;
+    mealKey: MealKey;
+    mealTitle: string;
+    variantIdx: number;
+  } | null>(null);
 
   // Nevera custom item form
   const [invName, setInvName] = useState('');
@@ -147,9 +194,69 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<PlateScanResult | null>(null);
 
+  // Buscador IA de alimentos fuera de menú (Extras y escaneos)
+  const [aiFoodQuery, setAiFoodQuery] = useState('');
+  const [aiFoodLoading, setAiFoodLoading] = useState(false);
+  const [aiFoodError, setAiFoodError] = useState<string | null>(null);
+  const [aiFoodResults, setAiFoodResults] = useState<
+    Array<{
+      nombre: string;
+      porcion: string;
+      kcal: number;
+      proteina_g: number;
+      hidratos_g: number;
+      grasas_g: number;
+      nota: string;
+    }>
+  >([]);
+
+  const handleAiFoodSearch = async (ev?: React.FormEvent) => {
+    if (ev) ev.preventDefault();
+    const trimmed = aiFoodQuery.trim();
+    if (!trimmed || aiFoodLoading) return;
+    setAiFoodLoading(true);
+    setAiFoodError(null);
+    try {
+      const resp = await fetch('/api/ai-food-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: trimmed,
+          targetKcal: profile.targetKcal,
+          targetProteinG: profile.targetProteinG,
+        }),
+      });
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        data?: {
+          items?: Array<{
+            nombre: string;
+            porcion: string;
+            kcal: number;
+            proteina_g: number;
+            hidratos_g: number;
+            grasas_g: number;
+            nota: string;
+          }>;
+        };
+        error?: string;
+      };
+      if (!resp.ok || !json.ok || !json.data?.items?.length) {
+        throw new Error(json.error || 'No se encontraron macros para ese alimento.');
+      }
+      setAiFoodResults(json.data.items);
+    } catch (err) {
+      setAiFoodError(
+        err instanceof Error ? err.message : 'Error buscando alimentos con IA.'
+      );
+    } finally {
+      setAiFoodLoading(false);
+    }
+  };
+
   const activeDay = useMemo(
-    () => WEEKLY_MENU.find((d) => d.id === selectedDayId) || WEEKLY_MENU[0],
-    [selectedDayId]
+    () => weeklyMenu.find((d) => d.id === selectedDayId) || weeklyMenu[0],
+    [weeklyMenu, selectedDayId]
   );
 
   const dayTotals = useMemo(
@@ -158,8 +265,9 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
         targetKcal: profile.targetKcal,
         targetProt: profile.targetProteinG,
         burnedKcal: selectedDayId === todayDayId ? todayBurnedKcal : 0,
+        weeklyMenu,
       }),
-    [selectedDayId, nutritionState, profile.targetKcal, profile.targetProteinG, todayDayId, todayBurnedKcal]
+    [selectedDayId, nutritionState, profile.targetKcal, profile.targetProteinG, todayDayId, todayBurnedKcal, weeklyMenu]
   );
 
   const impTotals = useMemo(() => computeImproviseTotals(impRows), [impRows]);
@@ -239,22 +347,16 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
   const extrasForDay = nutritionState.extraMeals[selectedDayId] || [];
 
   return (
-    <div className="space-y-5">
-      {/* Header + Sub-tabs */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-        <div>
-          <p className="text-xs font-medium text-slate-400">
-            Plan Déficit {profile.targetKcal.toLocaleString('es-ES')} kcal · Objetivo {profile.targetProteinG} g proteína/día
-          </p>
-          <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-white mt-0.5">
-            Nutrición & Nevera Real
-          </h1>
-        </div>
-
+    <div className="space-y-4">
+      {/* Ultra-compact top bar: Sub-tabs + tiny daily macros (Desayuno starts immediately below) */}
+      <section
+        aria-label="Plan del día"
+        className="rounded-xl bg-[#111927] border border-[#223047] px-3 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5"
+      >
         <div
           role="tablist"
           aria-label="Secciones de nutrición"
-          className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#111927] border border-[#223047] self-start sm:self-auto"
+          className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#090e17] border border-[#223047] self-start"
         >
           {(
             [
@@ -270,7 +372,7 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
               type="button"
               aria-selected={subTab === t.id}
               onClick={() => setSubTab(t.id)}
-              className={`min-h-[38px] px-3 sm:px-3.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              className={`min-h-[34px] px-2.5 sm:px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                 subTab === t.id
                   ? 'bg-emerald-400 text-slate-950 font-bold'
                   : 'text-slate-400 hover:text-white'
@@ -280,155 +382,140 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
             </button>
           ))}
         </div>
-      </div>
 
-      {/* 7-Day Selector Strip (visible on Menú & Improvisar & Escáner so Edu knows which day he's logging to) */}
-      <div
-        role="tablist"
-        aria-label="Días de la semana de nutrición"
-        className="grid grid-cols-7 gap-1.5 sm:gap-2"
-      >
-        {WEEKLY_MENU.map((day) => {
-          const isSelected = day.id === selectedDayId;
-          const isToday = day.id === todayDayId;
-          const completedSlots = day.meals.filter(
-            (m) => nutritionState.completedMeals[`${day.id}_${m.key}`]
-          ).length;
+        <button
+          type="button"
+          onClick={() => setShowTopPdfImport((v) => !v)}
+          aria-expanded={showTopPdfImport}
+          className="min-h-[34px] px-3 rounded-lg bg-emerald-400/15 border border-emerald-400/45 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap self-start lg:self-auto transition-colors cursor-pointer"
+        >
+          <FileUp className="w-3.5 h-3.5" aria-hidden="true" />
+          {showTopPdfImport ? 'Ocultar PDF' : 'Subir Menú PDF'}
+        </button>
 
-          return (
-            <button
-              key={day.id}
-              role="tab"
-              type="button"
-              aria-selected={isSelected}
-              onClick={() => setSelectedDayId(day.id)}
-              className={`min-h-[54px] rounded-xl border px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
-                isSelected
-                  ? 'bg-emerald-400/15 border-emerald-400 text-white'
-                  : 'bg-[#111927] border-[#223047] text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <span className="text-xs font-bold">{day.short}</span>
-              <span className="text-[10px] font-mono-num text-slate-400">
-                {completedSlots}/4
-              </span>
-              {isToday && (
-                <span className="text-[9px] font-bold text-emerald-400 leading-none">HOY</span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+        {/* Tiny Macros Strip */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[11px] font-mono-num">
+          <span className="font-sans font-bold text-slate-200 text-xs">
+            {activeDay.label}
+          </span>
+
+          {/* Micro Calories */}
+          <div className="flex items-center gap-1.5 min-w-[130px]">
+            <span className="text-slate-400">Kcal</span>
+            <span className="font-bold text-white">
+              {dayTotals.eatenKcal}/{dayTotals.kcalTarget}
+            </span>
+            <div className="w-12 h-1.5 rounded-full bg-[#1a2538] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all ${
+                  dayTotals.eatenKcal > dayTotals.kcalTarget ? 'bg-amber-400' : 'bg-emerald-400'
+                }`}
+                style={{ width: `${dayTotals.kcalPct}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Micro Protein */}
+          <div className="flex items-center gap-1.5 min-w-[120px]">
+            <span className="text-slate-400">Prot</span>
+            <span className="font-bold text-sky-400">
+              {dayTotals.eatenProt}/{dayTotals.protTarget}g
+            </span>
+            <div className="w-12 h-1.5 rounded-full bg-[#1a2538] overflow-hidden">
+              <div
+                className="h-full rounded-full bg-sky-400 transition-all"
+                style={{ width: `${dayTotals.protPct}%` }}
+              />
+            </div>
+          </div>
+
+          <span className="text-slate-400">{dayTotals.completedCount}/4</span>
+
+          {dayTotals.burnedKcal > 0 && (
+            <span className="inline-flex items-center gap-1 text-sky-300 font-semibold">
+              <Flame className="w-3 h-3 text-sky-400" aria-hidden="true" />
+              −{dayTotals.burnedKcal}
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              onResetDay(selectedDayId);
+              onToast(`${activeDay.label} reiniciado`);
+            }}
+            aria-label={`Reiniciar registro del ${activeDay.label}`}
+            title="Reiniciar día"
+            className="min-h-[30px] px-2 rounded-lg bg-[#090e17] border border-[#223047] text-[11px] font-sans font-semibold text-slate-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span className="hidden sm:inline">Reiniciar</span>
+          </button>
+        </div>
+      </section>
+
+      {showTopPdfImport && (
+        <NutritionPdfImportCard
+          hasCustomMenu={hasCustomMenu}
+          onResetWeeklyMenu={onResetCustomWeeklyMenu}
+          onDistributeWeeklyPdfText={onDistributeWeeklyPdfText}
+          onToast={onToast}
+        />
+      )}
 
       {/* SUB-TAB 1: MENÚ */}
       {subTab === 'menu' && (
-        <div className="space-y-5">
-          {/* Daily Macros Summary + Live Burned Kcal Bridge */}
-          <section className="rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-display text-2xl font-bold text-white">
-                  {activeDay.label} · {activeDay.workout}
-                </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Plan del día: {dayTotals.plannedKcal} kcal · {dayTotals.plannedProt} g proteína
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                {dayTotals.burnedKcal > 0 && (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-400/12 border border-sky-400/35 text-xs font-semibold text-sky-300 font-mono-num">
-                    <Flame className="w-3.5 h-3.5 text-sky-400" />
-                    Entreno hoy: −{dayTotals.burnedKcal} kcal
-                  </span>
-                )}
+        <div className="space-y-4">
+          {/* Compact Weekday Selector (Lun-Dom) so user can inspect any day of the weekly menu */}
+          <div
+            role="group"
+            aria-label="Seleccionar día del menú semanal"
+            className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+          >
+            {weeklyMenu.map((day) => {
+              const isSelected = day.id === selectedDayId;
+              const isToday = day.id === todayDayId;
+              return (
                 <button
+                  key={day.id}
                   type="button"
-                  onClick={() => {
-                    onResetDay(selectedDayId);
-                    onToast(`${activeDay.label} reiniciado`);
-                  }}
-                  aria-label={`Reiniciar registro del ${activeDay.label}`}
-                  className="min-h-[36px] px-3 rounded-lg bg-[#090e17] border border-[#223047] text-xs font-semibold text-slate-400 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+                  aria-pressed={isSelected}
+                  onClick={() => setSelectedDayId(day.id)}
+                  className={`min-h-[34px] px-3 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'bg-emerald-400 border-emerald-400 text-slate-950 font-bold'
+                      : isToday
+                      ? 'bg-emerald-500/10 border-emerald-400/45 text-emerald-300 hover:text-white'
+                      : 'bg-[#111927] border-[#223047] text-slate-400 hover:text-white'
+                  }`}
                 >
-                  <RotateCcw className="w-3.5 h-3.5" /> Reiniciar día
+                  {day.short}
+                  {isToday ? ' · Hoy' : ''}
                 </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Calories bar */}
-              <div className="rounded-xl bg-[#090e17] border border-[#223047] p-4 space-y-2">
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-400">Calorías consumidas</span>
-                  <span className="font-mono-num text-base font-bold text-white">
-                    {dayTotals.eatenKcal} / {dayTotals.kcalTarget} kcal
-                  </span>
-                </div>
-                <div className="h-2.5 w-full rounded-full bg-[#1a2538] overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all ${
-                      dayTotals.eatenKcal > dayTotals.kcalTarget ? 'bg-amber-400' : 'bg-emerald-400'
-                    }`}
-                    style={{ width: `${dayTotals.kcalPct}%` }}
-                  />
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono-num">
-                  <span>
-                    {dayTotals.remainingKcal >= 0
-                      ? `Restan ${dayTotals.remainingKcal} kcal`
-                      : `Exceso de +${Math.abs(dayTotals.remainingKcal)} kcal`}
-                  </span>
-                  {dayTotals.burnedKcal > 0 && (
-                    <span className="text-sky-400">Neto tras entreno: {dayTotals.netKcal} kcal</span>
-                  )}
-                </div>
-              </div>
-
-              {/* Protein bar */}
-              <div className="rounded-xl bg-[#090e17] border border-[#223047] p-4 space-y-2">
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-400">Proteína diaria</span>
-                  <span className="font-mono-num text-base font-bold text-sky-400">
-                    {dayTotals.eatenProt} / {dayTotals.protTarget} g
-                  </span>
-                </div>
-                <div className="h-2.5 w-full rounded-full bg-[#1a2538] overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-sky-400 transition-all"
-                    style={{ width: `${dayTotals.protPct}%` }}
-                  />
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono-num">
-                  <span>
-                    {dayTotals.remainingProt > 0
-                      ? `Faltan ${dayTotals.remainingProt} g para llegar a ${dayTotals.protTarget} g`
-                      : 'Objetivo proteico cumplido'}
-                  </span>
-                  <span>{dayTotals.completedCount}/4 tomas</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Day fridge alert */}
-            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 text-xs text-amber-200 leading-relaxed flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
-              <span>
-                {activeDay.alert.replace(/^[\p{Extended_Pictographic}\uFE0F\u200D]+\s*/u, '')}
-              </span>
-            </div>
-          </section>
+              );
+            })}
+          </div>
 
           {/* 4 Meal Cards */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {activeDay.meals.map((meal) => {
               const key = `${activeDay.id}_${meal.key}`;
               const variantIdx = nutritionState.mealVariants[key] || 0;
-              const opt = meal.options[variantIdx] || meal.options[0];
+              const baseOpt = meal.options[variantIdx] || meal.options[0];
+              const editKey = getMealEditKey(activeDay.id, meal.key, variantIdx);
+              const savedEdit = nutritionState.mealEdits?.[editKey];
+              const resolved = resolveEffectiveMealOption(baseOpt, savedEdit);
+              const opt = resolved.option;
               const isDone = Boolean(nutritionState.completedMeals[key]);
+              const defaultDay = WEEKLY_MENU.find((d) => d.id === activeDay.id);
+              const defaultSlot = defaultDay?.meals.find((m) => m.key === meal.key);
+              const defaultOpt = defaultSlot?.options[variantIdx] || defaultSlot?.options[0];
+              const isEdited = resolved.isEdited || isMealOptionModified(baseOpt, defaultOpt);
 
               return (
                 <article
                   key={meal.key}
+                  data-testid={`meal-card-${meal.key}`}
                   className={`rounded-2xl border p-5 flex flex-col justify-between gap-4 transition-colors ${
                     isDone
                       ? 'bg-emerald-500/[0.08] border-emerald-400/50'
@@ -437,8 +524,15 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
                 >
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                        {meal.title} · Opción {variantIdx + 1}/{meal.options.length}
+                      <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-400">
+                        <span>
+                          {meal.title} · Opción {variantIdx + 1}/{meal.options.length}
+                        </span>
+                        {isEdited && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-400/15 border border-amber-400/40 text-[10px] font-bold text-amber-300 normal-case tracking-normal">
+                            Editado
+                          </span>
+                        )}
                       </span>
                       <span className="font-mono-num text-xs font-bold text-emerald-400">
                         {opt.kcal} kcal · {opt.prot} g P
@@ -446,17 +540,37 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
                     </div>
                     <h3 className="text-base font-bold text-white leading-snug">{opt.name}</h3>
                     <p className="text-xs text-slate-300 leading-relaxed">{opt.items}</p>
-                    <p className="text-[11px] text-slate-400 italic leading-relaxed">{opt.prep}</p>
+
+                    {(resolved.removedItems.length > 0 || resolved.addedItems.length > 0) && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {resolved.removedItems.length > 0 && (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-800/80 border border-[#223047] text-[11px] text-slate-400 leading-snug">
+                            <span className="text-amber-300/90 font-semibold mr-1">Sin:</span>
+                            {resolved.removedItems.join(', ')}
+                          </span>
+                        )}
+                        {resolved.addedItems.length > 0 && (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-400/30 text-[11px] text-emerald-300/95 leading-snug">
+                            <span className="font-semibold mr-1">+ Añadido:</span>
+                            {resolved.addedItems.map((a) => a.text).join(', ')}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {resolved.showPrep && opt.prep && (
+                      <p className="text-[11px] text-slate-400 italic leading-relaxed">{opt.prep}</p>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
                     <button
                       type="button"
                       onClick={() => {
                         onToggleMeal(activeDay.id, meal.key);
                         onToast(isDone ? `${meal.title} desmarcado` : `${meal.title} completado (+${opt.kcal} kcal)`);
                       }}
-                      className={`flex-1 min-h-[42px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                      className={`flex-1 min-w-[130px] min-h-[42px] px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                         isDone
                           ? 'bg-emerald-400 text-slate-950'
                           : 'bg-[#172234] border border-[#223047] text-white hover:border-emerald-400/60'
@@ -467,12 +581,28 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={() =>
+                        setEditingMeal({
+                          dayId: activeDay.id,
+                          dayLabel: activeDay.label,
+                          mealKey: meal.key,
+                          mealTitle: meal.title,
+                          variantIdx,
+                        })
+                      }
+                      aria-label={`Editar ${meal.title}`}
+                      className="min-h-[42px] px-3 rounded-xl bg-[#090e17] border border-[#223047] hover:border-emerald-400/60 text-slate-200 hover:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" /> Editar
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         onCycleVariant(activeDay.id, meal.key);
                         onToast(`Opción cambiada en ${meal.title}`);
                       }}
                       aria-label={`Cambiar opción de ${meal.title}`}
-                      className="min-h-[42px] px-3.5 rounded-xl bg-[#090e17] border border-[#223047] text-slate-300 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      className="min-h-[42px] px-3 rounded-xl bg-[#090e17] border border-[#223047] text-slate-300 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" /> Cambiar
                     </button>
@@ -495,7 +625,7 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
                   {SUPPLEMENTS.length}
                 </span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-2 gap-2.5">
                 {SUPPLEMENTS.map((supp) => {
                   const taken = Boolean(nutritionState.supplements[`${activeDay.id}_${supp.id}`]);
                   return (
@@ -520,9 +650,12 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
               </div>
             </section>
 
-            {/* Extras & scanned plates */}
-            <section className="lg:col-span-5 rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-3">
-              <div className="flex items-center justify-between">
+            {/* Extras & scanned plates + Buscador IA */}
+            <section
+              aria-label="Extras y escaneos"
+              className="lg:col-span-5 rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-3.5"
+            >
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-xl font-bold text-white">
                   Extras y escaneos ({extrasForDay.length})
                 </h2>
@@ -534,9 +667,122 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
                   + Improvisar
                 </button>
               </div>
+
+              {/* AI-Powered Food Search for Off-Menu Items */}
+              <div className="rounded-xl bg-[#090e17] border border-sky-400/30 p-3 space-y-2.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-sky-300">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+                  <span>Buscador IA · Sumar algo fuera de menú</span>
+                </div>
+                <form onSubmit={(e) => void handleAiFoodSearch(e)} className="flex items-center gap-2">
+                  <label htmlFor="ai-food-search-input" className="sr-only">
+                    Buscar alimento o comida con IA
+                  </label>
+                  <div className="relative flex-1 min-w-0">
+                    <Search
+                      className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="ai-food-search-input"
+                      type="text"
+                      value={aiFoodQuery}
+                      onChange={(e) => setAiFoodQuery(e.target.value)}
+                      placeholder="Ej. 2 tostadas con jamón, café con leche..."
+                      maxLength={300}
+                      className="w-full min-h-[38px] rounded-lg bg-[#111927] border border-[#223047] pl-8 pr-2.5 text-xs text-white placeholder:text-slate-500 outline-none focus:border-sky-400"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={aiFoodLoading || !aiFoodQuery.trim()}
+                    className="min-h-[38px] px-3 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
+                  >
+                    {aiFoodLoading ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>IA...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Buscar</span>
+                      </>
+                    )}
+                  </button>
+                </form>
+
+                {aiFoodError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg bg-rose-500/10 border border-rose-500/40 px-2.5 py-2 text-[11px] text-rose-200 flex items-center justify-between gap-2"
+                  >
+                    <span>{aiFoodError}</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleAiFoodSearch()}
+                      className="text-[11px] font-bold text-rose-100 underline shrink-0 cursor-pointer"
+                    >
+                      Reintentar
+                    </button>
+                  </div>
+                )}
+
+                {aiFoodResults.length > 0 && (
+                  <div className="space-y-1.5 pt-0.5">
+                    {aiFoodResults.map((item, idx) => (
+                      <div
+                        key={`${item.nombre}-${idx}`}
+                        className="rounded-lg bg-[#111927] border border-[#223047] px-3 py-2 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-white truncate">
+                            {item.nombre}{' '}
+                            <span className="text-[10px] font-normal text-slate-400">
+                              · {item.porcion}
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-mono-num text-emerald-300">
+                            {item.kcal} kcal · {item.proteina_g} g P{' '}
+                            <span className="text-slate-400">
+                              · {item.hidratos_g} HC · {item.grasas_g} G
+                            </span>
+                          </div>
+                          {item.nota && (
+                            <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                              {item.nota}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const fullLabel = item.porcion
+                              ? `${item.nombre} (${item.porcion})`
+                              : item.nombre;
+                            onAddExtraMeal(activeDay.id, {
+                              name: fullLabel.slice(0, 120),
+                              kcal: item.kcal,
+                              prot: item.proteina_g,
+                              source: 'Escáner IA',
+                            });
+                            onToast(`+${item.kcal} kcal (${item.proteina_g} g P) sumado al diario`);
+                            setAiFoodQuery('');
+                            setAiFoodResults([]);
+                          }}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[11px] font-bold inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" /> Sumar
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               {extrasForDay.length === 0 ? (
-                <p className="text-xs text-slate-400 py-4">
-                  Sin extras añadidos el {activeDay.label}. Usa <strong className="text-slate-200">Improvisar</strong> o <strong className="text-slate-200">Escáner IA</strong> para sumar platos fuera de menú.
+                <p className="text-xs text-slate-400 py-1.5">
+                  Sin extras añadidos el {activeDay.label}. Busca cualquier comida arriba con IA o usa <strong className="text-slate-200">Escáner IA</strong> para sumarla al diario.
                 </p>
               ) : (
                 <div className="space-y-2">
@@ -1170,6 +1416,64 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
           </section>
         </div>
       )}
+
+      {/* Bottom-of-tab Weekly Menu PDF Importer (1-step automatic) */}
+      <NutritionPdfImportCard
+        hasCustomMenu={hasCustomMenu}
+        onResetWeeklyMenu={onResetCustomWeeklyMenu}
+        onDistributeWeeklyPdfText={onDistributeWeeklyPdfText}
+        onToast={onToast}
+      />
+
+      {/* Meal Editor Modal */}
+      {editingMeal && (() => {
+        const editDay = weeklyMenu.find((d) => d.id === editingMeal.dayId);
+        const editSlot = editDay?.meals.find((m) => m.key === editingMeal.mealKey);
+        const editBaseOpt = editSlot?.options[editingMeal.variantIdx] || editSlot?.options[0];
+        if (!editBaseOpt) return null;
+
+        const editKey = getMealEditKey(
+          editingMeal.dayId,
+          editingMeal.mealKey,
+          editingMeal.variantIdx
+        );
+        const savedEdit = nutritionState.mealEdits?.[editKey];
+        const baseDay = WEEKLY_MENU.find((d) => d.id === editingMeal.dayId);
+        const baseSlot = baseDay?.meals.find((m) => m.key === editingMeal.mealKey);
+        const defaultOpt = baseSlot?.options[editingMeal.variantIdx] || baseSlot?.options[0];
+        const canRestore = Boolean(savedEdit) || isMealOptionModified(editBaseOpt, defaultOpt);
+
+        return (
+          <MealEditorModal
+            dayLabel={editingMeal.dayLabel}
+            mealTitle={editingMeal.mealTitle}
+            optionIndex={editingMeal.variantIdx}
+            baseOption={editBaseOpt}
+            existingEdit={savedEdit}
+            canRestoreDefault={canRestore}
+            onSave={(updated) => {
+              onUpdateMealOption(
+                editingMeal.dayId,
+                editingMeal.mealKey,
+                editingMeal.variantIdx,
+                updated
+              );
+              setEditingMeal(null);
+              onToast(`${editingMeal.mealTitle} actualizado (${updated.kcal} kcal · ${updated.prot} g P)`);
+            }}
+            onRestoreDefault={() => {
+              onRestoreMealOption(
+                editingMeal.dayId,
+                editingMeal.mealKey,
+                editingMeal.variantIdx
+              );
+              setEditingMeal(null);
+              onToast(`${editingMeal.mealTitle} restaurado al menú original`);
+            }}
+            onClose={() => setEditingMeal(null)}
+          />
+        );
+      })()}
     </div>
   );
 };

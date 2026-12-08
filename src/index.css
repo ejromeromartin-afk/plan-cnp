@@ -44,3 +44,75 @@
 .pt-safe {
   padding-top: env(safe-area-inset-top, 0px);
 }
+
+.px-safe {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+.pb-nav-safe {
+  padding-bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
+}
+
+.top-safe-toast {
+  top: calc(env(safe-area-inset-top, 0px) + 4.25rem);
+}
+
+.font-serif-official {
+  font-family: "Times New Roman", Georgia, "Liberation Serif", Times, serif;
+}
+
+.official-cuestionario-box {
+  box-shadow: 4px 4px 0 #141414;
+}
+
+.printable-simulacro-root {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm 14mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  #root {
+    display: none !important;
+  }
+
+  .printable-simulacro-root {
+    display: block !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    width: 100% !important;
+  }
+
+  .printable-a4-cover-break {
+    min-height: 266mm;
+    padding: 4mm 2mm;
+    page-break-after: always !important;
+    break-after: page !important;
+  }
+
+  .printable-question-item {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .printable-answer-key-page {
+    page-break-before: always !important;
+    break-before: page !important;
+  }
+}
+
+

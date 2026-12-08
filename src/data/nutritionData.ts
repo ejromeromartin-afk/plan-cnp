@@ -896,16 +896,6 @@ export const SUPPLEMENTS: SupplementItem[] = [
     "time": "Cena"
   },
   {
-    "id": "vitd3",
-    "label": "Vitamina D3",
-    "time": "Con comida"
-  },
-  {
-    "id": "espirulina",
-    "label": "Espirulina + B12",
-    "time": "Mañana / Comida"
-  },
-  {
     "id": "magnesio",
     "label": "Magnesio",
     "time": "Noche"

@@ -17,11 +17,13 @@ import {
 import type {
   ActiveStrengthSession,
   BodyStatus,
+  DayKey,
   SetLogRow,
   StrengthDayId,
   StrengthExerciseRecord,
   StrengthStep,
   StrengthWorkoutPlan,
+  WeeklyTrainingDayPlan,
   WorkoutLog,
 } from '../types/training';
 import { playBeep, unlockAudio, vibratePulse } from '../utils/audioAndWakeLock';
@@ -37,29 +39,43 @@ import {
   speakCoachES,
   stopCoachSpeech,
 } from '../utils/voiceCoach';
+import { DAY_FULL_LABELS } from '../utils/weeklyTrainingPlan';
+import warmupImg from '../assets/images/workout_warmup_mobility_1796242748813.jpg';
+import cooldownImg from '../assets/images/workout_cooldown_stretch_1796242749497.jpg';
+import {
+  classifyStrengthStepPhase,
+  groupStrengthStepsByPhase,
+} from '../utils/runGuidedSteps';
 import { ExerciseSvg } from './ExerciseSvg';
 import { StrengthPlanEditorModal } from './StrengthPlanEditorModal';
+import { WeeklyStrengthTableCard } from './WeeklyTrainingNonGuidedCard';
+import { WorkoutStartCountdownModal } from './WorkoutStartCountdownModal';
 
 interface StrengthWorkspaceProps {
-  selectedDay: StrengthDayId;
-  onSelectDay: (day: StrengthDayId) => void;
+  selectedDay: DayKey;
+  onSelectDay: (day: DayKey) => void;
   strengthPlans: Record<StrengthDayId, StrengthWorkoutPlan>;
-  activeSessions: Record<StrengthDayId, ActiveStrengthSession>;
+  dynamicPlan?: StrengthWorkoutPlan;
+  weeklyDayPlan?: WeeklyTrainingDayPlan;
+  onRequestEditWeeklyDay?: () => void;
+  activeSessions: Record<DayKey, ActiveStrengthSession>;
   strengthProgress: Record<string, StrengthExerciseRecord>;
   currentWeightKg: number;
   soundEnabled: boolean;
   onToggleSound: () => void;
   onUpdateSession: (
-    day: StrengthDayId,
+    day: DayKey,
     updater: (prev: ActiveStrengthSession) => ActiveStrengthSession
   ) => void;
-  onResetSession: (day: StrengthDayId) => void;
+  onResetSession: (day: DayKey) => void;
   onSavePlan: (day: StrengthDayId, plan: StrengthWorkoutPlan) => Promise<void>;
   onResetPlan: (day: StrengthDayId) => Promise<void>;
   onCompleteSession: (
     logPayload: Omit<WorkoutLog, 'id' | 'userId' | 'createdAt' | 'updatedAt'>,
     exerciseUpdates: Array<{ exerciseId: string; lastWeightKg: number; lastReps: number }>
   ) => Promise<void>;
+  externalStartNonce?: number;
+  onConsumeExternalStart?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -75,6 +91,9 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
   selectedDay,
   onSelectDay,
   strengthPlans,
+  dynamicPlan,
+  weeklyDayPlan,
+  onRequestEditWeeklyDay,
   activeSessions,
   strengthProgress,
   currentWeightKg,
@@ -85,6 +104,8 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
   onSavePlan,
   onResetPlan,
   onCompleteSession,
+  externalStartNonce = 0,
+  onConsumeExternalStart,
   onToast,
 }) => {
   const [mode, setMode] = useState<'overview' | 'guided' | 'summary'>('overview');
@@ -111,9 +132,23 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
   const [repPacerTarget, setRepPacerTarget] = useState(10);
   const [repCadenceSec, setRepCadenceSec] = useState<2 | 3 | 4>(3);
 
-  const workout = strengthPlans[selectedDay];
-  const session = activeSessions[selectedDay];
-  const step: StrengthStep = workout.steps[Math.min(session.stepIdx, workout.steps.length - 1)];
+  const fallbackPlan =
+    selectedDay === 'martes' || selectedDay === 'jueves'
+      ? strengthPlans[selectedDay]
+      : strengthPlans.martes;
+  const workout = dynamicPlan ?? fallbackPlan;
+  const session = activeSessions[selectedDay] ?? activeSessions.martes;
+  const step: StrengthStep = workout.steps[Math.min(session.stepIdx, Math.max(0, workout.steps.length - 1))];
+
+  const handleOpenEditor = () => {
+    if (onRequestEditWeeklyDay) {
+      onRequestEditWeeklyDay();
+      return;
+    }
+    if (selectedDay === 'martes' || selectedDay === 'jueves') {
+      setEditingDay(selectedDay);
+    }
+  };
 
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
@@ -273,15 +308,84 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
     }));
   };
 
-  const handleStartDay = (dayId: StrengthDayId) => {
+  const [pendingCountdown, setPendingCountdown] = useState<
+    | { kind: 'session'; dayId: DayKey; title: string; subtitle: string; startStepIdx?: number }
+    | { kind: 'timed'; title: string; subtitle: string; duration: number }
+    | null
+  >(null);
+
+  const launchStrengthDay = (dayId: DayKey, startStepIdx?: number) => {
     unlockAudio(soundEnabled);
     onSelectDay(dayId);
     onUpdateSession(dayId, (curr) => ({
       ...curr,
       startedAt: curr.startedAt || Date.now(),
+      stepIdx: typeof startStepIdx === 'number' ? startStepIdx : curr.stepIdx,
     }));
     setMode('guided');
   };
+
+  const handleStartDay = (dayId: DayKey, startStepIdx?: number) => {
+    unlockAudio(soundEnabled);
+    const plan =
+      dayId === selectedDay
+        ? workout
+        : dayId === 'martes' || dayId === 'jueves'
+        ? strengthPlans[dayId]
+        : workout;
+    setPendingCountdown({
+      kind: 'session',
+      dayId,
+      title: plan.name,
+      subtitle: `${plan.badge} · ${plan.duration}`,
+      startStepIdx,
+    });
+  };
+
+  useEffect(() => {
+    if (externalStartNonce > 0) {
+      handleStartDay(selectedDay);
+      onConsumeExternalStart?.();
+    }
+  }, [externalStartNonce, selectedDay, onConsumeExternalStart]);
+
+  const handleCountdownComplete = () => {
+    const req = pendingCountdown;
+    setPendingCountdown(null);
+    if (!req) return;
+    if (req.kind === 'session') {
+      launchStrengthDay(req.dayId, req.startStepIdx);
+    } else if (req.kind === 'timed') {
+      if (workRemaining <= 0) {
+        setWorkTotal(req.duration);
+        setWorkRemaining(req.duration);
+      }
+      setWorkRunning(true);
+      const sideTxt =
+        step.type === 'timed_sides'
+          ? activeSide === 'izq'
+            ? 'Lado izquierdo, '
+            : 'Lado derecho, '
+          : '';
+      speakCoachES(
+        `${sideTxt}${workRemaining > 0 ? workRemaining : req.duration} segundos. ¡Vamos!`,
+        voiceRef.current
+      );
+    }
+  };
+
+  const countdownModalNode = (
+    <WorkoutStartCountdownModal
+      open={Boolean(pendingCountdown)}
+      workoutTitle={pendingCountdown?.title || ''}
+      subtitle={pendingCountdown?.subtitle}
+      soundEnabled={soundEnabled}
+      voiceEnabled={voiceEnabled}
+      accent="sky"
+      onComplete={handleCountdownComplete}
+      onCancel={() => setPendingCountdown(null)}
+    />
+  );
 
   const handleGoToStep = (idx: number) => {
     setWorkRunning(false);
@@ -497,113 +601,187 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
   };
 
   // ==================== OVERVIEW MODE ====================
-  if (mode === 'overview') {
-    const cards: StrengthDayId[] = ['martes', 'jueves'];
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-          <div>
-            <p className="text-xs font-medium text-slate-400">
-              Activa Club Nou Mestalla · Policía Nacional
-            </p>
-            <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-white mt-1">
-              Fuerza & Dominadas
-            </h1>
-          </div>
-          <p className="text-sm text-slate-400 max-w-md">
-            Ambas sesiones integran protocolo lumbar McGill, activación de infraespinoso derecho y descarga final obligatoria.
-          </p>
-        </div>
+  const strengthPhaseGroups = useMemo(
+    () => groupStrengthStepsByPhase(workout.steps),
+    [workout.steps]
+  );
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {cards.map((dayId) => {
-            const plan = strengthPlans[dayId];
-            const sess = activeSessions[dayId];
-            const doneCount = Object.values(sess.completedSteps).filter(Boolean).length;
-            const pct = Math.min(100, Math.round((doneCount / Math.max(1, plan.steps.length)) * 100));
-            const isStarted = doneCount > 0 || sess.stepIdx > 0;
-            const isSelected = selectedDay === dayId;
+  if (mode === 'overview') {
+    const doneCount = Object.values(session.completedSteps).filter(Boolean).length;
+    const pct = Math.min(100, Math.round((doneCount / Math.max(1, workout.steps.length)) * 100));
+    const isStarted = doneCount > 0 || session.stepIdx > 0;
+    const isMartes = selectedDay === 'martes';
+
+    return (
+      <div className="space-y-5">
+        {countdownModalNode}
+
+        {/* Active Strength Session Header Card */}
+        <section className="rounded-2xl bg-[#111927] border border-sky-400/35 p-5 sm:p-6 space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className={`font-bold ${isMartes ? 'text-sky-400' : 'text-emerald-400'}`}>
+                  {workout.badge} · {workout.duration}
+                </span>
+                <span className="text-slate-500">·</span>
+                <span className="text-slate-300">{workout.location}</span>
+              </div>
+              <h2 className="font-display text-2xl sm:text-3xl font-bold text-white leading-tight">
+                {workout.name}
+              </h2>
+              <p className="text-sm text-slate-300 leading-relaxed max-w-2xl">
+                {workout.subtitle}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleStartDay(selectedDay)}
+                className={`min-h-[48px] px-5 rounded-xl font-bold text-sm text-slate-950 inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                  isMartes ? 'bg-sky-400 hover:bg-sky-300' : 'bg-emerald-400 hover:bg-emerald-300'
+                }`}
+              >
+                <Play className="w-4 h-4 fill-current" />
+                {isStarted
+                  ? `Continuar entrenamiento (${doneCount}/${workout.steps.length})`
+                  : 'Iniciar entrenamiento'}
+              </button>
+              <button
+                type="button"
+                data-testid="edit-weekly-day-btn"
+                onClick={handleOpenEditor}
+                aria-label={`Editar rutina de ${DAY_FULL_LABELS[selectedDay]}`}
+                className="min-h-[48px] px-3.5 rounded-xl bg-[#172234] border border-[#223047] text-slate-200 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5 text-sky-400" />
+                Editar
+              </button>
+              {isStarted && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onResetSession(selectedDay);
+                    onToast(`Sesión de ${DAY_FULL_LABELS[selectedDay]} reiniciada`);
+                  }}
+                  className="min-h-[48px] px-3.5 rounded-xl bg-[#172234] border border-[#223047] text-slate-300 hover:text-white text-xs font-medium cursor-pointer"
+                >
+                  Reiniciar
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-slate-400">{workout.highlights.join(' · ')}</span>
+              <span className="font-mono-num font-bold text-white">
+                {doneCount}/{workout.steps.length} pasos ({pct}%)
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-[#1a2538] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  isMartes ? 'bg-sky-400' : 'bg-emerald-400'
+                }`}
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+          </div>
+        </section>
+
+        {/* Full Visual Blueprint: Calentamiento, Estiramiento, Entrene y Enfriamiento */}
+        <div className="space-y-4">
+          {strengthPhaseGroups.map((group) => {
+            const phaseBannerImg =
+              group.key === 'calentamiento' || group.key === 'estiramiento'
+                ? warmupImg
+                : group.key === 'enfriamiento'
+                ? cooldownImg
+                : null;
+            const toneBadge =
+              group.tone === 'amber'
+                ? 'text-amber-300 border-amber-400/35 bg-amber-500/10'
+                : group.tone === 'emerald'
+                ? 'text-emerald-300 border-emerald-400/35 bg-emerald-500/10'
+                : 'text-sky-300 border-sky-400/35 bg-sky-500/10';
 
             return (
               <section
-                key={dayId}
-                className={`rounded-2xl bg-[#111927] border p-5 sm:p-6 flex flex-col justify-between gap-5 transition-colors ${
-                  isSelected ? 'border-sky-400/50' : 'border-[#223047]'
-                }`}
+                key={group.key}
+                className="rounded-2xl bg-[#111927] border border-[#223047] overflow-hidden"
               >
-                <div className="space-y-3">
-                  <div className="flex items-start justify-between gap-4">
-                    <div>
-                      <p
-                        className={`text-xs font-semibold ${
-                          dayId === 'martes' ? 'text-sky-400' : 'text-emerald-400'
-                        }`}
-                      >
-                        {plan.badge} · {plan.duration}
-                      </p>
-                      <h2 className="font-display text-2xl font-bold text-white mt-0.5">
-                        {plan.name}
-                      </h2>
-                    </div>
-                    <div className="text-right font-mono-num">
-                      <div className="text-lg font-bold text-white">{pct}%</div>
-                      <div className="text-xs text-slate-400">
-                        {doneCount}/{plan.steps.length} pasos
-                      </div>
-                    </div>
-                  </div>
-
-                  <p className="text-sm text-slate-300 leading-relaxed">{plan.subtitle}</p>
-
-                  <div className="h-1.5 w-full rounded-full bg-[#1a2538] overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-all duration-300 ${
-                        dayId === 'martes' ? 'bg-sky-400' : 'bg-emerald-400'
-                      }`}
-                      style={{ width: `${pct}%` }}
+                <div className="relative flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-[#223047] bg-[#0d1523]">
+                  {phaseBannerImg && (
+                    <img
+                      src={phaseBannerImg}
+                      alt=""
+                      aria-hidden="true"
+                      className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none"
                     />
+                  )}
+                  <div className="relative flex items-center gap-2.5">
+                    <span
+                      className={`text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-lg border ${toneBadge}`}
+                    >
+                      {group.label}
+                    </span>
                   </div>
-
-                  <p className="text-xs text-slate-400 pt-1">
-                    {plan.highlights.join(' · ')}
-                  </p>
+                  <span className="relative font-mono-num text-xs font-semibold text-slate-300">
+                    {group.items.length} {group.items.length === 1 ? 'ejercicio' : 'ejercicios'}
+                  </span>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => handleStartDay(dayId)}
-                    className={`flex-1 min-h-[46px] rounded-xl font-semibold text-sm text-slate-950 transition-colors cursor-pointer ${
-                      dayId === 'martes'
-                        ? 'bg-sky-400 hover:bg-sky-300'
-                        : 'bg-emerald-400 hover:bg-emerald-300'
-                    }`}
-                  >
-                    {isStarted
-                      ? `Continuar sesión (${doneCount}/${plan.steps.length})`
-                      : `Empezar ${dayId === 'martes' ? 'Martes' : 'Jueves'}`}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditingDay(dayId)}
-                    aria-label={`Editar rutina de ${dayId === 'martes' ? 'Martes' : 'Jueves'}`}
-                    className="min-h-[46px] px-3.5 rounded-xl bg-[#172234] border border-[#223047] text-slate-200 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Pencil className="w-3.5 h-3.5 text-sky-400" />
-                    Editar
-                  </button>
-                  {isStarted && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onResetSession(dayId);
-                        onToast(`Sesión de ${dayId === 'martes' ? 'Martes' : 'Jueves'} reiniciada`);
-                      }}
-                      className="min-h-[46px] px-3.5 rounded-xl bg-[#172234] border border-[#223047] text-slate-300 hover:text-white text-xs font-medium cursor-pointer"
-                    >
-                      Reiniciar
-                    </button>
-                  )}
+                <div className="p-3 sm:p-4 grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {group.items.map(({ step: st, index }) => {
+                    const isDone = Boolean(session.completedSteps[st.id]);
+                    const primaryMetric = st.metrics[0];
+                    const secondaryMetric = st.metrics[1];
+
+                    return (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => handleStartDay(selectedDay, index)}
+                        className={`text-left rounded-xl border p-3 flex items-center gap-3.5 transition-colors cursor-pointer group ${
+                          isDone
+                            ? 'bg-emerald-500/10 border-emerald-500/40'
+                            : 'bg-[#090e17] border-[#223047] hover:border-sky-400/60'
+                        }`}
+                      >
+                        <div className="w-20 h-16 rounded-lg bg-[#111927] border border-[#223047] p-1 flex items-center justify-center shrink-0 overflow-hidden">
+                          <ExerciseSvg name={st.svg} compact />
+                        </div>
+
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono-num text-[11px] font-bold text-slate-400">
+                              {isDone ? '✓' : `${index + 1}.`}
+                            </span>
+                            <h3 className="text-sm font-bold text-white truncate group-hover:text-sky-300 transition-colors">
+                              {st.title.replace(/^\d+(?:\.º|\.)\s*/, '')}
+                            </h3>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            {primaryMetric && (
+                              <span className="font-mono-num font-bold px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-400/25">
+                                {primaryMetric[0]} · {primaryMetric[1]}
+                              </span>
+                            )}
+                            {secondaryMetric && (
+                              <span className="font-mono-num text-slate-400">
+                                {secondaryMetric[0]} {secondaryMetric[1]}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-sky-300 shrink-0" />
+                      </button>
+                    );
+                  })}
                 </div>
               </section>
             );
@@ -617,10 +795,18 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
               Regla médica activa · Hombro derecho (Infraespinoso) & Lumbar McGill
             </p>
             <p className="text-slate-400">
-              Activación obligatoria antes de colgarse de la barra. Si cambias ejercicios de semana en semana pulsa <strong className="text-slate-200">Editar</strong>; si un rack está ocupado en Nou Mestalla, pulsa <strong className="text-slate-200">Mapa</strong> dentro de la sesión para saltar sin perder series ni pesos.
+              Activación obligatoria antes de colgarse de la barra. Pulsa <strong className="text-slate-200">Iniciar entrenamiento</strong> o toca cualquier ejercicio para entrar en la guía paso a paso con imágenes, repeticiones y descansos.
             </p>
           </div>
         </section>
+
+        {weeklyDayPlan && weeklyDayPlan.ejercicios.length > 0 && (
+          <WeeklyStrengthTableCard
+            dayKey={selectedDay}
+            dayPlan={weeklyDayPlan}
+            onEditDay={handleOpenEditor}
+          />
+        )}
 
         {editingDay && (
           <StrengthPlanEditorModal
@@ -820,6 +1006,7 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
 
   return (
     <div className={`max-w-3xl mx-auto space-y-5 transition-[padding] ${restActive ? 'pb-44 lg:pb-32' : 'pb-24 lg:pb-12'}`}>
+      {countdownModalNode}
       {/* Compact Session Controls */}
       <div className="flex items-center justify-between gap-3">
         <button
@@ -833,7 +1020,7 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setEditingDay(selectedDay)}
+            onClick={handleOpenEditor}
             aria-label="Editar ejercicios de esta sesión"
             className="min-h-[44px] px-3 rounded-xl bg-[#111927] border border-[#223047] text-slate-300 hover:text-white inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer"
           >
@@ -878,6 +1065,47 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
         </div>
       </div>
 
+      {/* Phase Stepper Bar */}
+      <nav
+        aria-label="Fases de la sesión de fuerza"
+        className="grid grid-cols-2 sm:grid-cols-4 gap-1.5"
+      >
+        {strengthPhaseGroups.map((group) => {
+          const activePhaseKey = classifyStrengthStepPhase(step);
+          const isCurrent = activePhaseKey === group.key;
+          const allDone = group.items.every((it) => session.completedSteps[it.step.id]);
+          const shortTitle =
+            group.key === 'calentamiento'
+              ? 'Calentamiento'
+              : group.key === 'estiramiento'
+              ? 'Estiramiento'
+              : group.key === 'enfriamiento'
+              ? 'Enfriamiento'
+              : 'Entrene';
+          return (
+            <button
+              key={group.key}
+              type="button"
+              onClick={() => handleGoToStep(group.items[0].index)}
+              className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer truncate ${
+                isCurrent
+                  ? group.tone === 'amber'
+                    ? 'bg-amber-400/15 border-amber-400 text-amber-300'
+                    : group.tone === 'emerald'
+                    ? 'bg-emerald-400/15 border-emerald-400 text-emerald-300'
+                    : 'bg-sky-400/15 border-sky-400 text-sky-300'
+                  : allDone
+                  ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                  : 'bg-[#111927] border-[#223047] text-slate-400 hover:text-white'
+              }`}
+            >
+              {allDone ? '✓ ' : ''}
+              {shortTitle}
+            </button>
+          );
+        })}
+      </nav>
+
       {/* Progress Strip */}
       <div className="h-1.5 w-full rounded-full bg-[#1a2538] overflow-hidden">
         <div
@@ -910,8 +1138,29 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
             <p className="text-sm text-slate-400 mt-1.5 leading-relaxed">{step.subtitle}</p>
           </div>
 
-          <div className="rounded-2xl bg-[#111927] border border-[#223047] p-4 flex items-center justify-center">
-            <ExerciseSvg name={step.svg} />
+          <div className="rounded-2xl bg-[#111927] border border-[#223047] overflow-hidden">
+            {(() => {
+              const phaseKey = classifyStrengthStepPhase(step);
+              const banner =
+                phaseKey === 'calentamiento' || phaseKey === 'estiramiento'
+                  ? warmupImg
+                  : phaseKey === 'enfriamiento'
+                  ? cooldownImg
+                  : null;
+              return banner ? (
+                <div className="relative h-24 w-full border-b border-[#223047] overflow-hidden">
+                  <img
+                    src={banner}
+                    alt={step.phase}
+                    className="w-full h-full object-cover opacity-80"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#111927] via-transparent to-transparent" />
+                </div>
+              ) : null;
+            })()}
+            <div className="p-4 flex items-center justify-center">
+              <ExerciseSvg name={step.svg} />
+            </div>
           </div>
 
           <div className="grid grid-cols-3 gap-2.5">
@@ -1087,26 +1336,27 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
                   onClick={() => {
                     unlockAudio(soundEnabled);
                     const dur = step.duration || 30;
-                    if (workRemaining <= 0) {
-                      setWorkTotal(dur);
-                      setWorkRemaining(dur);
-                    }
-                    const nextRun = !workRunning;
-                    setWorkRunning(nextRun);
-                    playBeep(soundEnabled, 660, 0.08);
-                    if (nextRun) {
+                    if (workRunning) {
+                      setWorkRunning(false);
+                      playBeep(soundEnabled, 520, 0.08);
+                      stopCoachSpeech();
+                    } else {
+                      if (workRemaining <= 0) {
+                        setWorkTotal(dur);
+                        setWorkRemaining(dur);
+                      }
                       const sideTxt =
                         step.type === 'timed_sides'
                           ? activeSide === 'izq'
-                            ? 'Lado izquierdo, '
-                            : 'Lado derecho, '
-                          : '';
-                      speakCoachES(
-                        `${sideTxt}${workRemaining > 0 ? workRemaining : dur} segundos. ¡Vamos!`,
-                        voiceRef.current
-                      );
-                    } else {
-                      stopCoachSpeech();
+                            ? 'Lado izquierdo'
+                            : 'Lado derecho'
+                          : step.timerLabel || 'Temporizador';
+                      setPendingCountdown({
+                        kind: 'timed',
+                        title: step.title,
+                        subtitle: `${sideTxt} · ${workRemaining > 0 ? workRemaining : dur} s`,
+                        duration: dur,
+                      });
                     }
                   }}
                   className="min-h-[44px] px-5 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-semibold text-sm inline-flex items-center gap-2 cursor-pointer"

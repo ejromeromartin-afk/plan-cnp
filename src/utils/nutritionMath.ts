@@ -4,6 +4,11 @@ import {
   IMPROVISE_CATALOG,
   WEEKLY_MENU,
 } from '../data/nutritionData';
+import {
+  getMealEditKey,
+  resolveEffectiveMealOption,
+  sanitizeMealEditsMap,
+} from './mealEditor';
 import type {
   ImproviseRow,
   NutritionDayId,
@@ -51,14 +56,16 @@ export interface DayNutritionTotals {
 
 export function computeDayNutritionTotals(
   dayId: NutritionDayId,
-  state: Pick<NutritionStateData, 'completedMeals' | 'mealVariants' | 'extraMeals'>,
+  state: Pick<NutritionStateData, 'completedMeals' | 'mealVariants' | 'mealEdits' | 'extraMeals'>,
   options?: {
     targetKcal?: number;
     targetProt?: number;
     burnedKcal?: number;
+    weeklyMenu?: typeof WEEKLY_MENU;
   }
 ): DayNutritionTotals {
-  const day = WEEKLY_MENU.find((d) => d.id === dayId) || WEEKLY_MENU[0];
+  const menuSource = options?.weeklyMenu && options.weeklyMenu.length > 0 ? options.weeklyMenu : WEEKLY_MENU;
+  const day = menuSource.find((d) => d.id === dayId) || menuSource[0];
   const kcalTarget = options?.targetKcal ?? DAILY_KCAL_GOAL;
   const protTarget = options?.targetProt ?? DAILY_PROT_GOAL;
   const burnedKcal = Math.max(0, Math.round(options?.burnedKcal ?? 0));
@@ -72,7 +79,9 @@ export function computeDayNutritionTotals(
   for (const meal of day.meals) {
     const key = `${day.id}_${meal.key}`;
     const variantIdx = Math.max(0, Math.min(meal.options.length - 1, state.mealVariants[key] || 0));
-    const opt = meal.options[variantIdx] || meal.options[0];
+    const baseOpt = meal.options[variantIdx] || meal.options[0];
+    const editKey = getMealEditKey(day.id, meal.key, variantIdx);
+    const { option: opt } = resolveEffectiveMealOption(baseOpt, state.mealEdits?.[editKey]);
     plannedKcal += opt.kcal;
     plannedProt += opt.prot;
     if (state.completedMeals[key]) {
@@ -160,6 +169,8 @@ export function sanitizeNutritionStateForFirestore(
       if (n > 0) mealVariants[k.slice(0, 40)] = n;
     });
 
+  const mealEdits = sanitizeMealEditsMap(state.mealEdits);
+
   const extraMeals: Record<string, NutritionStateData['extraMeals'][string]> = {};
   Object.entries(state.extraMeals || {})
     .slice(0, 10)
@@ -200,6 +211,7 @@ export function sanitizeNutritionStateForFirestore(
     userId,
     completedMeals: trimBoolMap(state.completedMeals, 40),
     mealVariants,
+    mealEdits,
     extraMeals,
     supplements: trimBoolMap(state.supplements, 60),
     inventoryChecked: trimBoolMap(state.inventoryChecked, 120),

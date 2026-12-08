@@ -1,0 +1,810 @@
+{
+  "entities": {
+    "AthleteProfile": {
+      "title": "AthleteProfile",
+      "description": "Shared athlete profile and CNP goals synced in real time between Entrenamiento and Nutrición apps.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "target1000mSec": {
+          "type": "number"
+        },
+        "targetPullups": {
+          "type": "number"
+        },
+        "currentPullupsMax": {
+          "type": "number"
+        },
+        "currentWeightKg": {
+          "type": "number"
+        },
+        "targetWeightKg": {
+          "type": "number"
+        },
+        "targetKcal": {
+          "type": "number"
+        },
+        "targetProteinG": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "target1000mSec",
+        "targetPullups",
+        "currentPullupsMax",
+        "currentWeightKg",
+        "targetWeightKg",
+        "targetKcal",
+        "targetProteinG",
+        "updatedAt"
+      ]
+    },
+    "WorkoutLog": {
+      "title": "WorkoutLog",
+      "description": "Completed strength, running, or recovery training session shared in real time with the Nutrition app.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "dayKey": {
+          "type": "string",
+          "enum": ["lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo"]
+        },
+        "modality": {
+          "type": "string",
+          "enum": ["strength", "run", "recovery"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "durationMin": {
+          "type": "number"
+        },
+        "estimatedKcalBurn": {
+          "type": "number"
+        },
+        "distanceKm": {
+          "type": "number"
+        },
+        "avgPaceSecPerKm": {
+          "type": "number"
+        },
+        "cadenceSpm": {
+          "type": "number"
+        },
+        "avgHr": {
+          "type": "number"
+        },
+        "splits": {
+          "type": "array",
+          "description": "Bounded list (max 30) of formatted split strings."
+        },
+        "pullupsTotal": {
+          "type": "number"
+        },
+        "totalSets": {
+          "type": "number"
+        },
+        "effortRpe": {
+          "type": "number"
+        },
+        "shoulderStatus": {
+          "type": "string",
+          "enum": ["ok", "caution", "pain"]
+        },
+        "lumbarStatus": {
+          "type": "string",
+          "enum": ["ok", "caution", "pain"]
+        },
+        "sensations": {
+          "type": "array",
+          "description": "Bounded list (max 10) of sensation tags."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "source": {
+          "type": "string",
+          "enum": ["guided", "gps", "apple_watch_import", "manual", "seed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "date",
+        "dayKey",
+        "modality",
+        "title",
+        "location",
+        "durationMin",
+        "estimatedKcalBurn",
+        "distanceKm",
+        "avgPaceSecPerKm",
+        "cadenceSpm",
+        "avgHr",
+        "splits",
+        "pullupsTotal",
+        "totalSets",
+        "effortRpe",
+        "shoulderStatus",
+        "lumbarStatus",
+        "sensations",
+        "notes",
+        "source",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StrengthExerciseRecord": {
+      "title": "StrengthExerciseRecord",
+      "description": "Latest and best logged weights/reps per strength exercise.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "exerciseId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lastWeightKg": {
+          "type": "number"
+        },
+        "lastReps": {
+          "type": "number"
+        },
+        "bestWeightKg": {
+          "type": "number"
+        },
+        "bestReps": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "exerciseId",
+        "lastWeightKg",
+        "lastReps",
+        "bestWeightKg",
+        "bestReps",
+        "updatedAt"
+      ]
+    },
+    "BodyWeightEntry": {
+      "title": "BodyWeightEntry",
+      "description": "Morning fasting body weight entry shared between Training and Nutrition apps.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "weightKg": {
+          "type": "number"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "date",
+        "weightKg",
+        "note",
+        "createdAt"
+      ]
+    },
+    "CustomStrengthPlan": {
+      "title": "CustomStrengthPlan",
+      "description": "User-customized weekly strength routine (Martes or Jueves) persisted in Firestore with native step maps.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dayId": {
+          "type": "string",
+          "enum": ["martes", "jueves"]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "shortName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "duration": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "highlights": {
+          "type": "array",
+          "description": "Bounded list (max 6) of short routine highlight strings."
+        },
+        "steps": {
+          "type": "array",
+          "description": "Bounded list (1 to 25) of native StrengthStep maps (metrics stored as {value, label} maps)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "dayId",
+        "name",
+        "shortName",
+        "subtitle",
+        "location",
+        "duration",
+        "highlights",
+        "steps",
+        "updatedAt"
+      ]
+    },
+    "CustomRunPlan": {
+      "title": "CustomRunPlan",
+      "description": "User-customized weekly running session (Lunes, Miércoles or Viernes) including interval targets.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dayId": {
+          "type": "string",
+          "enum": ["lunes", "miercoles", "viernes"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "targetDistanceKm": {
+          "type": "number"
+        },
+        "targetPaceLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "structure": {
+          "type": "array",
+          "description": "Bounded list (1 to 10) of session structure blocks."
+        },
+        "cues": {
+          "type": "array",
+          "description": "Bounded list (max 10) of execution cues."
+        },
+        "isInterval": {
+          "type": "boolean"
+        },
+        "intervalReps": {
+          "type": "number"
+        },
+        "intervalDistanceM": {
+          "type": "number"
+        },
+        "intervalTargetSecMin": {
+          "type": "number"
+        },
+        "intervalTargetSecMax": {
+          "type": "number"
+        },
+        "intervalRestSec": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "dayId",
+        "title",
+        "subtitle",
+        "location",
+        "targetDistanceKm",
+        "targetPaceLabel",
+        "structure",
+        "cues",
+        "isInterval",
+        "intervalReps",
+        "intervalDistanceM",
+        "intervalTargetSecMin",
+        "intervalTargetSecMax",
+        "intervalRestSec",
+        "updatedAt"
+      ]
+    },
+    "NutritionState": {
+      "title": "NutritionState",
+      "description": "Synced weekly deficit menu state (completed meals, meal option variants, extra/scanned meals, supplements, fridge inventory, scan history).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "completedMeals": {
+          "type": "object",
+          "description": "Map of day_meal keys to boolean completion flags (max 40 keys)."
+        },
+        "mealVariants": {
+          "type": "object",
+          "description": "Map of day_meal keys to chosen option index 0..2 (max 40 keys)."
+        },
+        "extraMeals": {
+          "type": "object",
+          "description": "Map of dayId (lun..dom) to bounded list of extra/scanned meal objects."
+        },
+        "supplements": {
+          "type": "object",
+          "description": "Map of day_suppId keys to boolean taken flags (max 60 keys)."
+        },
+        "inventoryChecked": {
+          "type": "object",
+          "description": "Map of fridge item name to boolean checked flags (max 120 keys)."
+        },
+        "customInventory": {
+          "type": "array",
+          "description": "Bounded list (max 80) of user-added fridge inventory items."
+        },
+        "scanHistory": {
+          "type": "array",
+          "description": "Bounded list (max 30) of recent AI plate scan summaries."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "completedMeals",
+        "mealVariants",
+        "extraMeals",
+        "supplements",
+        "inventoryChecked",
+        "customInventory",
+        "scanHistory",
+        "updatedAt"
+      ]
+    },
+    "StudyState": {
+      "title": "StudyState",
+      "description": "Synced Edupol 2026 study preferences and progress maps (cutoff score, wrong/favorite/deleted question maps, per-question accuracy stats).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cutoff": {
+          "type": "number"
+        },
+        "wrongMap": {
+          "type": "object",
+          "description": "Map of questionId to boolean active-failure flags (max 1000 keys)."
+        },
+        "favMap": {
+          "type": "object",
+          "description": "Map of questionId to boolean favorite flags (max 1000 keys)."
+        },
+        "qStats": {
+          "type": "object",
+          "description": "Map of questionId to {seen, ok} counters (max 1500 keys)."
+        },
+        "deletedQMap": {
+          "type": "object",
+          "description": "Map of hidden base questionId to boolean (max 500 keys)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "cutoff",
+        "wrongMap",
+        "favMap",
+        "qStats",
+        "deletedQMap",
+        "updatedAt"
+      ]
+    },
+    "StudyQuestion": {
+      "title": "StudyQuestion",
+      "description": "Custom or imported Policía Nacional (BOE 2026) test question stored as an individual document.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tema": {
+          "type": "number"
+        },
+        "bloque": {
+          "type": "string",
+          "enum": ["A", "B", "C"]
+        },
+        "enunciado": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 1000
+        },
+        "opciones": {
+          "type": "array",
+          "description": "Fixed 3-item list of answer option strings (each max 400 chars)."
+        },
+        "correcta": {
+          "type": "number"
+        },
+        "ref": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "exp": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "fuente": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "ts": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "tema",
+        "bloque",
+        "enunciado",
+        "opciones",
+        "correcta",
+        "ref",
+        "exp",
+        "fuente",
+        "ts",
+        "updatedAt"
+      ]
+    },
+    "StudyHistoryRecord": {
+      "title": "StudyHistoryRecord",
+      "description": "Completed Edupol test/simulacro summary record with official DGP score and Clic Crítico analysis.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["simulacro", "estudio"]
+        },
+        "total": {
+          "type": "number"
+        },
+        "correct": {
+          "type": "number"
+        },
+        "wrong": {
+          "type": "number"
+        },
+        "blank": {
+          "type": "number"
+        },
+        "score": {
+          "type": "number"
+        },
+        "scoreNoDudas": {
+          "type": "number"
+        },
+        "dudaCount": {
+          "type": "number"
+        },
+        "dudaRight": {
+          "type": "number"
+        },
+        "dudaWrong": {
+          "type": "number"
+        },
+        "timeSpent": {
+          "type": "number"
+        },
+        "blockStats": {
+          "type": "object",
+          "description": "Accuracy counters grouped by block A, B, C."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "date",
+        "label",
+        "mode",
+        "total",
+        "correct",
+        "wrong",
+        "blank",
+        "score",
+        "scoreNoDudas",
+        "dudaCount",
+        "dudaRight",
+        "dudaWrong",
+        "timeSpent",
+        "blockStats",
+        "createdAt"
+      ]
+    },
+    "WeeklySchedule": {
+      "title": "WeeklySchedule",
+      "description": "User's automatic, editable, and Gemini-assisted 7-day Plan CNP daily schedule with 90-day adherence history (docId = 'current').",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "days": {
+          "type": "object",
+          "description": "Map of dayKey (lunes..domingo) to bounded list (max 24) of schedule block maps {id, start, end, title, category, note, done, status}."
+        },
+        "aiSummary": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "dailyHistory": {
+          "type": "object",
+          "description": "Bounded map (max 90 YYYY-MM-DD entries) of daily schedule completion history {date, total, done, missed, blocks}."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "days",
+        "aiSummary",
+        "dailyHistory",
+        "updatedAt"
+      ]
+    },
+    "CoachSnapshot": {
+      "title": "CoachSnapshot",
+      "description": "Zero-PII read-only athletic & study progress snapshot shared with the athlete's personal trainer via an unguessable shareCode.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shareCode": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "athleteName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "target1000mSec": { "type": "number" },
+        "projected1000mSec": { "type": "number" },
+        "currentPullupsMax": { "type": "number" },
+        "targetPullups": { "type": "number" },
+        "currentWeightKg": { "type": "number" },
+        "targetWeightKg": { "type": "number" },
+        "todayKcal": { "type": "number" },
+        "targetKcal": { "type": "number" },
+        "todayProt": { "type": "number" },
+        "targetProt": { "type": "number" },
+        "scheduleDailyPct": { "type": "number" },
+        "scheduleWeeklyPct": { "type": "number" },
+        "scheduleMonthlyPct": { "type": "number" },
+        "studyAvgScore": { "type": "number" },
+        "studyCutoff": { "type": "number" },
+        "studyTestsCount": { "type": "number" },
+        "studyBankCount": { "type": "number" },
+        "recentWorkouts": {
+          "type": "array",
+          "description": "Bounded list (max 12) of recent workout summary maps."
+        },
+        "recentWeights": {
+          "type": "array",
+          "description": "Bounded list (max 14) of recent fasting weight maps."
+        },
+        "recentTests": {
+          "type": "array",
+          "description": "Bounded list (max 10) of recent Edupol test result maps."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "shareCode",
+        "athleteName",
+        "target1000mSec",
+        "projected1000mSec",
+        "currentPullupsMax",
+        "targetPullups",
+        "currentWeightKg",
+        "targetWeightKg",
+        "todayKcal",
+        "targetKcal",
+        "todayProt",
+        "targetProt",
+        "scheduleDailyPct",
+        "scheduleWeeklyPct",
+        "scheduleMonthlyPct",
+        "studyAvgScore",
+        "studyCutoff",
+        "studyTestsCount",
+        "studyBankCount",
+        "recentWorkouts",
+        "recentWeights",
+        "recentTests",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/AthleteProfile" },
+      "description": "Athlete profile and goals document (docId = 'athlete') shared across all modules."
+    },
+    "/users/{userId}/workoutLogs/{logId}": {
+      "schema": { "$ref": "#/entities/WorkoutLog" },
+      "description": "User's completed training sessions (strength, running, recovery)."
+    },
+    "/users/{userId}/strengthProgress/{exerciseId}": {
+      "schema": { "$ref": "#/entities/StrengthExerciseRecord" },
+      "description": "User's persisted strength weights and reps per exercise."
+    },
+    "/users/{userId}/bodyWeights/{entryId}": {
+      "schema": { "$ref": "#/entities/BodyWeightEntry" },
+      "description": "User's fasting body weight history synced across Entrenamiento and Nutrición."
+    },
+    "/users/{userId}/strengthPlans/{dayId}": {
+      "schema": { "$ref": "#/entities/CustomStrengthPlan" },
+      "description": "User-editable strength routines for Martes and Jueves."
+    },
+    "/users/{userId}/runPlans/{dayId}": {
+      "schema": { "$ref": "#/entities/CustomRunPlan" },
+      "description": "User-editable running routines for Lunes, Miércoles and Viernes."
+    },
+    "/users/{userId}/nutritionState/{docId}": {
+      "schema": { "$ref": "#/entities/NutritionState" },
+      "description": "User's synced weekly deficit nutrition plan state (docId = 'current')."
+    },
+    "/users/{userId}/studyState/{docId}": {
+      "schema": { "$ref": "#/entities/StudyState" },
+      "description": "User's synced Edupol 2026 progress, favorites, failed questions, and cutoff score (docId = 'current')."
+    },
+    "/users/{userId}/studyQuestions/{questionId}": {
+      "schema": { "$ref": "#/entities/StudyQuestion" },
+      "description": "User's imported or custom Edupol 2026 test questions."
+    },
+    "/users/{userId}/studyHistory/{recordId}": {
+      "schema": { "$ref": "#/entities/StudyHistoryRecord" },
+      "description": "User's completed Edupol 2026 test/simulacro results history."
+    },
+    "/users/{userId}/weeklySchedule/{docId}": {
+      "schema": { "$ref": "#/entities/WeeklySchedule" },
+      "description": "User's automatic and editable weekly daily schedule with 90-day adherence history and optional Gemini AI summary (docId = 'current')."
+    },
+    "/coachSnapshots/{shareCode}": {
+      "schema": { "$ref": "#/entities/CoachSnapshot" },
+      "description": "Read-only zero-PII progress snapshot for the athlete's personal trainer accessed via unguessable shareCode."
+    }
+  }
+}

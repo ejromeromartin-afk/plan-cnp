@@ -72,4 +72,35 @@ test('sanitizeNutritionStateForFirestore enforces schema bounds cleanly', () => 
   assert.equal(clean.mealVariants.lun_desayuno, 2);
   assert.equal(clean.extraMeals.lun[0].name.length, 120);
   assert.equal(clean.extraMeals.lun[0].kcal, 5000);
+  assert.deepEqual(clean.mealEdits, {});
 });
+
+test('computeDayNutritionTotals uses exact edited macros from mealEdits immediately', () => {
+  const totals = computeDayNutritionTotals(
+    'lun',
+    {
+      completedMeals: { lun_desayuno: true },
+      mealVariants: {},
+      mealEdits: {
+        lun_desayuno_0: {
+          name: 'Café con leche + Pan integral casero + Queso de Burgos',
+          kcal: 290,
+          prot: 17,
+          items: 'Café con leche y poca panela + 1 rebanada pan integral casero (50 g) + 2 cubitos queso de Burgos.',
+          prep: '',
+          removedItems: ['½ aguacate', '1 huevo duro', '1 kiwi'],
+          addedItems: [],
+        },
+      },
+      extraMeals: {},
+    },
+    { targetKcal: 2150, targetProt: 150 }
+  );
+
+  assert.equal(totals.eatenKcal, 290);
+  assert.equal(totals.eatenProt, 17);
+  assert.equal(totals.completedCount, 1);
+  assert.equal(totals.kcalPct, Math.round((290 / 2150) * 100));
+  assert.equal(totals.protPct, Math.round((17 / 150) * 100));
+});
+

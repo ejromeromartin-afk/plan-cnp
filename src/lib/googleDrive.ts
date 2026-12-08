@@ -1,14 +1,20 @@
-import { matchFilenameToTema, type DrivePdfFile } from '../utils/driveTopicMatcher';
+import {
+  isQuestionBankOrTestPdf,
+  matchFilenameToTema,
+  type DrivePdfFile,
+} from '../utils/driveTopicMatcher';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3/files';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
+export const ALL_DRIVE_PDFS_ID = '__ALL_DRIVE_PDFS__';
 
 export interface DriveFolderOption {
   id: string;
   name: string;
   targetId: string;
   inMyDriveRoot: boolean;
+  source?: 'my_drive' | 'shared';
 }
 
 interface RawDriveItem {
@@ -27,7 +33,11 @@ interface RawDriveItem {
 interface DriveListResponse {
   files?: RawDriveItem[];
   nextPageToken?: string;
-  error?: { message?: string; code?: number };
+  error?: {
+    message?: string;
+    code?: number;
+    errors?: Array<{ reason?: string; message?: string }>;
+  };
 }
 
 function normalizeName(value: string): string {
@@ -48,8 +58,30 @@ async function driveFetchJson(url: string, accessToken: string): Promise<DriveLi
   });
   const data = (await res.json().catch(() => ({}))) as DriveListResponse;
   if (!res.ok) {
-    if (res.status === 401 || res.status === 403) {
+    const reason = data.error?.errors?.[0]?.reason || '';
+    if (
+      res.status === 401 ||
+      reason === 'insufficientPermissions' ||
+      reason === 'authError' ||
+      reason === 'invalidCredentials'
+    ) {
       throw new Error('AUTH_EXPIRED');
+    }
+    if (reason === 'accessNotConfigured') {
+      const urlMatch = (data.error?.message || '').match(/https:\/\/console\.[^\s)]+/i);
+      const enableUrl =
+        urlMatch?.[0] ||
+        'https://console.cloud.google.com/apis/library/drive.googleapis.com';
+      throw new Error(`DRIVE_API_DISABLED|${enableUrl}`);
+    }
+    if (res.status === 404 || reason === 'notFound') {
+      throw new Error('FOLDER_NOT_FOUND');
+    }
+    if (res.status === 403) {
+      throw new Error(
+        data.error?.message ||
+          'Google Drive denegó el acceso (403). Pulsa «Reconectar» y acepta el permiso de lectura de Google Drive.'
+      );
     }
     throw new Error(data.error?.message || `Error Google Drive (${res.status})`);
   }
@@ -102,42 +134,100 @@ function resolveFolderTargetId(item: RawDriveItem): string | null {
 }
 
 function isPdfItem(item: RawDriveItem): { isPdf: boolean; effectiveId: string } {
-  if (item.mimeType === 'application/pdf' || item.name.toLowerCase().endsWith('.pdf')) {
+  const normalizedName = item.name.trim().toLowerCase();
+  if (item.mimeType === 'application/pdf' || normalizedName.endsWith('.pdf')) {
     return { isPdf: true, effectiveId: item.id };
   }
   if (
     item.mimeType === SHORTCUT_MIME &&
     item.shortcutDetails?.targetId &&
-    (item.shortcutDetails.targetMimeType === 'application/pdf' || item.name.toLowerCase().endsWith('.pdf'))
+    (item.shortcutDetails.targetMimeType === 'application/pdf' || normalizedName.endsWith('.pdf'))
   ) {
     return { isPdf: true, effectiveId: item.shortcutDetails.targetId };
   }
   return { isPdf: false, effectiveId: item.id };
 }
 
+function sortDrivePdfs(list: DrivePdfFile[]): DrivePdfFile[] {
+  return list.sort((a, b) => {
+    if (a.matchedTema !== null && b.matchedTema !== null) return a.matchedTema - b.matchedTema;
+    if (a.matchedTema !== null) return -1;
+    if (b.matchedTema !== null) return 1;
+    return a.name.localeCompare(b.name, 'es');
+  });
+}
+
 /**
- * Lists folders (and folder shortcuts) directly inside "Mi unidad" ('root' in parents)
- * so the user can pick or confirm their exact folder if needed.
+ * Lists folders (and folder shortcuts) inside "Mi unidad" root AND "Compartido conmigo"
+ * so the user can pick their exact study folder regardless of where it lives.
  */
 export async function listMyDriveRootFolders(accessToken: string): Promise<DriveFolderOption[]> {
-  const q = `'root' in parents and trashed = false and (mimeType = '${FOLDER_MIME}' or mimeType = '${SHORTCUT_MIME}')`;
-  const items = await listItemsByQuery(q, accessToken, 3);
+  const myDriveQuery = `'root' in parents and trashed = false and (mimeType = '${FOLDER_MIME}' or mimeType = '${SHORTCUT_MIME}')`;
+  const sharedQuery = `sharedWithMe = true and trashed = false and (mimeType = '${FOLDER_MIME}' or mimeType = '${SHORTCUT_MIME}')`;
+
+  const [myDriveRes, sharedRes] = await Promise.allSettled([
+    listItemsByQuery(myDriveQuery, accessToken, 3),
+    listItemsByQuery(sharedQuery, accessToken, 2),
+  ]);
+
+  if (myDriveRes.status === 'rejected' && sharedRes.status === 'rejected') {
+    throw myDriveRes.reason;
+  }
+
   const out: DriveFolderOption[] = [];
   const seen = new Set<string>();
 
+  const pushItems = (items: RawDriveItem[], source: 'my_drive' | 'shared') => {
+    for (const item of items) {
+      const targetId = resolveFolderTargetId(item);
+      if (!targetId || seen.has(targetId)) continue;
+      seen.add(targetId);
+      out.push({
+        id: item.id,
+        name: item.name,
+        targetId,
+        inMyDriveRoot: source === 'my_drive',
+        source,
+      });
+    }
+  };
+
+  if (myDriveRes.status === 'fulfilled') pushItems(myDriveRes.value, 'my_drive');
+  if (sharedRes.status === 'fulfilled') pushItems(sharedRes.value, 'shared');
+
+  return out.sort((a, b) => {
+    if (a.inMyDriveRoot !== b.inMyDriveRoot) return a.inMyDriveRoot ? -1 : 1;
+    return a.name.localeCompare(b.name, 'es');
+  });
+}
+
+/**
+ * Searches all PDFs across the user's Google Drive (My Drive, Shared with me, Shared Drives).
+ * Used both as an explicit user option and as an automatic fallback when the default folder
+ * name doesn't match or contains no PDFs.
+ */
+export async function searchAllDrivePdfs(accessToken: string): Promise<DrivePdfFile[]> {
+  const q = `trashed = false and (mimeType = 'application/pdf' or name contains '.pdf')`;
+  const items = await listItemsByQuery(q, accessToken, 3);
+  const seen = new Set<string>();
+  const collected: DrivePdfFile[] = [];
+
   for (const item of items) {
-    const targetId = resolveFolderTargetId(item);
-    if (!targetId || seen.has(targetId)) continue;
-    seen.add(targetId);
-    out.push({
-      id: item.id,
+    const check = isPdfItem(item);
+    if (!check.isPdf || seen.has(check.effectiveId)) continue;
+    seen.add(check.effectiveId);
+    collected.push({
+      id: check.effectiveId,
       name: item.name,
-      targetId,
-      inMyDriveRoot: true,
+      mimeType: 'application/pdf',
+      size: item.size,
+      modifiedTime: item.modifiedTime,
+      webViewLink: item.webViewLink,
+      matchedTema: matchFilenameToTema(item.name),
     });
   }
 
-  return out.sort((a, b) => a.name.localeCompare(b.name, 'es'));
+  return sortDrivePdfs(collected);
 }
 
 function pickBestMatchingFolder(
@@ -169,6 +259,18 @@ function pickBestMatchingFolder(
   // 5. Contains "temario"
   const temarioOnly = candidates.find((c) => normalizeName(c.name).includes('temario'));
   if (temarioOnly) return temarioOnly;
+
+  // 6. Contains "cnp", "policia", "oposicion", or "escala basica"
+  const cnpFolder = candidates.find((c) => {
+    const n = normalizeName(c.name);
+    return (
+      n.includes('cnp') ||
+      n.includes('policia') ||
+      n.includes('oposicion') ||
+      n.includes('escala basica')
+    );
+  });
+  if (cnpFolder) return cnpFolder;
 
   return null;
 }
@@ -211,6 +313,9 @@ async function scanFolderRecursive(
         for (const item of items) {
           const pdfCheck = isPdfItem(item);
           if (pdfCheck.isPdf) {
+            if (isQuestionBankOrTestPdf(item.name, folder.label)) {
+              continue;
+            }
             if (!seenPdfIds.has(pdfCheck.effectiveId)) {
               seenPdfIds.add(pdfCheck.effectiveId);
               // Match topic from filename first; fall back to parent folder name (e.g. "Tema 14 / apuntes.pdf")
@@ -224,6 +329,7 @@ async function scanFolderRecursive(
                 modifiedTime: item.modifiedTime,
                 webViewLink: item.webViewLink,
                 matchedTema,
+                source: 'drive',
               });
             }
             continue;
@@ -241,20 +347,14 @@ async function scanFolderRecursive(
     currentLevel = nextLevel;
   }
 
-  collected.sort((a, b) => {
-    if (a.matchedTema !== null && b.matchedTema !== null) return a.matchedTema - b.matchedTema;
-    if (a.matchedTema !== null) return -1;
-    if (b.matchedTema !== null) return 1;
-    return a.name.localeCompare(b.name, 'es');
-  });
-
-  return { pdfs: collected, scannedFoldersCount };
+  return { pdfs: sortDrivePdfs(collected), scannedFoldersCount };
 }
 
 /**
- * Finds "G:\Mi unidad\TEMARIO EDUPOL" (or a user-selected folderId) in Google Drive,
+ * Finds "TEMARIO EDUPOL" (or a user-selected folderId, or all PDFs across Drive),
  * resolves shortcuts, scans nested subfolders recursively up to 4 levels deep,
- * and returns all PDFs plus root folders from "Mi unidad" for manual selection if needed.
+ * and falls back automatically to searching all accessible PDFs in Drive if the
+ * expected folder isn't found or has no PDFs.
  */
 export async function fetchTemarioEdupolPdfs(
   accessToken: string,
@@ -266,30 +366,34 @@ export async function fetchTemarioEdupolPdfs(
   pdfs: DrivePdfFile[];
   scannedFoldersCount: number;
   rootFolders: DriveFolderOption[];
+  usedGlobalFallback?: boolean;
 }> {
   const rootFolders = await listMyDriveRootFolders(accessToken);
 
-  let targetFolder: DriveFolderOption | null = null;
-
-  if (preferredFolderId) {
-    const matchInRoot = rootFolders.find(
-      (f) => f.targetId === preferredFolderId || f.id === preferredFolderId
-    );
-    targetFolder = matchInRoot || {
-      id: preferredFolderId,
-      targetId: preferredFolderId,
-      name: folderName,
-      inMyDriveRoot: false,
+  // Direct global PDF mode requested by user
+  if (preferredFolderId === ALL_DRIVE_PDFS_ID) {
+    const globalPdfs = await searchAllDrivePdfs(accessToken);
+    return {
+      folderId: ALL_DRIVE_PDFS_ID,
+      folderName: 'Todo Google Drive',
+      pdfs: globalPdfs,
+      scannedFoldersCount: 0,
+      rootFolders,
+      usedGlobalFallback: true,
     };
-  } else {
-    // Step 1: Check "Mi unidad" root folders directly (G:\Mi unidad\TEMARIO EDUPOL)
-    targetFolder = pickBestMatchingFolder(rootFolders, folderName);
+  }
 
-    // Step 2: If not at root level, search globally across My Drive & Shared folders/shortcuts
-    if (!targetFolder) {
+  const findAutoTargetFolder = async (): Promise<DriveFolderOption | null> => {
+    // Step 1: Check "Mi unidad" + "Compartido conmigo" folders directly
+    let candidate = pickBestMatchingFolder(rootFolders, folderName);
+
+    // Step 2: Search globally across My Drive & Shared folders/shortcuts
+    if (!candidate) {
       const globalQuery =
         `trashed = false and (mimeType = '${FOLDER_MIME}' or mimeType = '${SHORTCUT_MIME}') ` +
-        `and (name contains 'EDUPOL' or name contains 'Edupol' or name contains 'edupol' or name contains 'TEMARIO' or name contains 'Temario')`;
+        `and (name contains 'EDUPOL' or name contains 'Edupol' or name contains 'edupol' ` +
+        `or name contains 'TEMARIO' or name contains 'Temario' or name contains 'temario' ` +
+        `or name contains 'CNP' or name contains 'Policia' or name contains 'Policía' or name contains 'Oposicion' or name contains 'Oposición')`;
       const globalItems = await listItemsByQuery(globalQuery, accessToken, 2);
       const globalCandidates: DriveFolderOption[] = [];
       for (const item of globalItems) {
@@ -302,55 +406,117 @@ export async function fetchTemarioEdupolPdfs(
           inMyDriveRoot: false,
         });
       }
-      targetFolder = pickBestMatchingFolder(globalCandidates, folderName);
+      candidate = pickBestMatchingFolder(globalCandidates, folderName);
+    }
+    return candidate;
+  };
+
+  let targetFolder: DriveFolderOption | null = null;
+  let usedExplicitFolder = false;
+
+  if (preferredFolderId) {
+    const matchInRoot = rootFolders.find(
+      (f) => f.targetId === preferredFolderId || f.id === preferredFolderId
+    );
+    targetFolder = matchInRoot || {
+      id: preferredFolderId,
+      targetId: preferredFolderId,
+      name: folderName,
+      inMyDriveRoot: false,
+    };
+    usedExplicitFolder = true;
+  } else {
+    targetFolder = await findAutoTargetFolder();
+  }
+
+  if (targetFolder) {
+    try {
+      const { pdfs, scannedFoldersCount } = await scanFolderRecursive(
+        targetFolder.targetId,
+        targetFolder.name,
+        accessToken
+      );
+      if (pdfs.length > 0 || usedExplicitFolder) {
+        return {
+          folderId: targetFolder.targetId,
+          folderName: targetFolder.name,
+          pdfs,
+          scannedFoldersCount,
+          rootFolders,
+        };
+      }
+    } catch (err) {
+      // If a stale saved folder ID no longer exists in this Google account, recover automatically
+      if (usedExplicitFolder && err instanceof Error && err.message === 'FOLDER_NOT_FOUND') {
+        const recovered = await findAutoTargetFolder();
+        if (recovered) {
+          const { pdfs, scannedFoldersCount } = await scanFolderRecursive(
+            recovered.targetId,
+            recovered.name,
+            accessToken
+          );
+          if (pdfs.length > 0) {
+            return {
+              folderId: recovered.targetId,
+              folderName: recovered.name,
+              pdfs,
+              scannedFoldersCount,
+              rootFolders,
+            };
+          }
+        }
+      } else {
+        throw err;
+      }
     }
   }
 
-  if (!targetFolder) {
-    return {
-      folderId: null,
-      folderName,
-      pdfs: [],
-      scannedFoldersCount: 0,
-      rootFolders,
-    };
-  }
-
-  const { pdfs, scannedFoldersCount } = await scanFolderRecursive(
-    targetFolder.targetId,
-    targetFolder.name,
-    accessToken
-  );
-
+  // Never pull unrelated PDFs from across the whole Google Drive into Temario ("Ver tema")
   return {
-    folderId: targetFolder.targetId,
-    folderName: targetFolder.name,
-    pdfs,
-    scannedFoldersCount,
+    folderId: targetFolder?.targetId || null,
+    folderName: targetFolder?.name || folderName,
+    pdfs: [],
+    scannedFoldersCount: 0,
     rootFolders,
   };
 }
 
 /**
- * Downloads a PDF from Google Drive using the in-memory Bearer token and returns a local Blob URL
- * suitable for rendering directly inside an embedded <iframe> PDF reader.
+ * Downloads a PDF from Google Drive using the in-memory Bearer token and returns raw bytes
+ * suitable for rendering directly via PDF.js canvas (works inside sandboxed iframes & iOS).
  */
-export async function fetchDrivePdfBlobUrl(fileId: string, accessToken: string): Promise<string> {
+export async function fetchDrivePdfBytes(
+  fileId: string,
+  accessToken: string
+): Promise<Uint8Array> {
   if (!/^[a-zA-Z0-9_-]{5,128}$/.test(fileId)) {
     throw new Error('Identificador de archivo inválido.');
   }
-  const res = await fetch(`${DRIVE_API}/${encodeURIComponent(fileId)}?alt=media`, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
+  const res = await fetch(
+    `${DRIVE_API}/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
   if (res.status === 401 || res.status === 403) {
     throw new Error('AUTH_EXPIRED');
   }
   if (!res.ok) {
     throw new Error(`No se pudo descargar el PDF (${res.status}).`);
   }
-  const blob = await res.blob();
-  const pdfBlob = new Blob([blob], { type: 'application/pdf' });
+  const buf = await res.arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+/**
+ * Downloads a PDF from Google Drive using the in-memory Bearer token and returns a local Blob URL.
+ */
+export async function fetchDrivePdfBlobUrl(fileId: string, accessToken: string): Promise<string> {
+  const bytes = await fetchDrivePdfBytes(fileId, accessToken);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const pdfBlob = new Blob([copy], { type: 'application/pdf' });
   return URL.createObjectURL(pdfBlob);
 }

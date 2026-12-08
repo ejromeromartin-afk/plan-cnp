@@ -413,6 +413,10 @@
           "type": "object",
           "description": "Map of day_meal keys to chosen option index 0..2 (max 40 keys)."
         },
+        "mealEdits": {
+          "type": "object",
+          "description": "Map of day_meal_variant keys to user-edited meal overrides {name, customName, kcal, prot, items, prep, customPrep, removedItems, addedItems} (max 84 keys)."
+        },
         "extraMeals": {
           "type": "object",
           "description": "Map of dayId (lun..dom) to bounded list of extra/scanned meal objects."
@@ -479,6 +483,22 @@
           "type": "object",
           "description": "Map of hidden base questionId to boolean (max 500 keys)."
         },
+        "readTopics": {
+          "type": "object",
+          "description": "Map of topic number ('1'..'45') to boolean read/unread state (max 45 keys)."
+        },
+        "topicTouches": {
+          "type": "object",
+          "description": "Map of topic number ('1'..'45') to Forgetting Curve spaced-repetition records {lastTs, touches, avgAcc, lastSource} (max 45 keys)."
+        },
+        "driveTemarioIndex": {
+          "type": "object",
+          "description": "Persisted Google Drive linked Temario folder metadata and indexed 1..45 topic PDF entries ({folderId, folderName, lastSyncedAt, topics}) or null."
+        },
+        "printableSimCounter": {
+          "type": "number",
+          "description": "Last used correlative printable simulacro number (0..100000); next generated exam is Edupol sim-(printableSimCounter + 1)."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -496,7 +516,7 @@
     },
     "StudyQuestion": {
       "title": "StudyQuestion",
-      "description": "Custom or imported Policía Nacional (BOE 2026) test question stored as an individual document.",
+      "description": "Schema v2 Policía Nacional (BOE 2026) test question stored as an individual document.",
       "type": "object",
       "properties": {
         "userId": {
@@ -504,12 +524,13 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "tema": {
-          "type": "number"
-        },
         "bloque": {
           "type": "string",
-          "enum": ["A", "B", "C"]
+          "enum": ["TEORIA", "INGLES", "PSICOTECNICOS"]
+        },
+        "tema": {
+          "type": "number",
+          "description": "Topic number 1..45 when bloque == TEORIA; null for INGLES and PSICOTECNICOS."
         },
         "enunciado": {
           "type": "string",
@@ -518,23 +539,33 @@
         },
         "opciones": {
           "type": "array",
-          "description": "Fixed 3-item list of answer option strings (each max 400 chars)."
+          "description": "Fixed 3-item list of option maps {texto (1..400 chars), esCorrecta (bool)} with strictly one esCorrecta == true."
         },
-        "correcta": {
-          "type": "number"
+        "permitirBarajado": {
+          "type": "boolean"
         },
-        "ref": {
+        "retroalimentacion": {
           "type": "string",
-          "maxLength": 160
+          "maxLength": 1500
         },
-        "exp": {
+        "actualizadaBOE": {
+          "type": "boolean"
+        },
+        "notaActualizacion": {
           "type": "string",
-          "maxLength": 1200
+          "maxLength": 500
         },
-        "fuente": {
+        "auditVersion": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 80
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9._\\-]+$",
+          "description": "Optional version stamp (e.g. 2026-v2) indicating the question passed the full bank re-audit."
+        },
+        "origen": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
         },
         "ts": {
           "type": "number"
@@ -546,14 +577,14 @@
       },
       "required": [
         "userId",
-        "tema",
         "bloque",
+        "tema",
         "enunciado",
         "opciones",
-        "correcta",
-        "ref",
-        "exp",
-        "fuente",
+        "permitirBarajado",
+        "retroalimentacion",
+        "actualizadaBOE",
+        "origen",
         "ts",
         "updatedAt"
       ]
@@ -755,6 +786,70 @@
         "recentTests",
         "updatedAt"
       ]
+    },
+    "WeeklyTrainingPlan": {
+      "title": "WeeklyTrainingPlan",
+      "description": "Dynamic 7-day weekly training plan synced from the weekly schedule PDF (pages 1-4+) and user edits.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "days": {
+          "type": "object",
+          "description": "Map of exactly 7 day keys (lunes..domingo) containing tituloCorto, tipo, horario, ubicacion, subtituloRitmo, descripcion, and ejercicios."
+        },
+        "sourceLabel": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional source PDF label or edit marker (max 200 chars)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "days", "sourceLabel", "updatedAt"]
+    },
+    "ExternalExamDraft": {
+      "title": "ExternalExamDraft",
+      "description": "Audited exam PDF draft generated asynchronously by Google Apps Script and queued for user review in Staging.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Source Google Drive file ID."
+        },
+        "nombreArchivo": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Original PDF file name."
+        },
+        "estado": {
+          "type": "string",
+          "enum": ["LISTO_PARA_REVISION", "IMPORTADO", "DESCARTADO"],
+          "description": "Review workflow status of the draft."
+        },
+        "fechaAnalisis": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp or Firestore timestamp of when the worker analyzed the PDF."
+        },
+        "resumen": {
+          "type": "object",
+          "description": "Audit count summary ({ total, verdes, amarillas, rojas })."
+        },
+        "preguntasJson": {
+          "type": "string",
+          "maxLength": 900000,
+          "description": "JSON string containing the array of audited questions compatible with the Staging review modal."
+        }
+      },
+      "required": ["fileId", "nombreArchivo", "estado", "fechaAnalisis", "resumen", "preguntasJson"]
     }
   },
   "firestore": {
@@ -782,6 +877,10 @@
       "schema": { "$ref": "#/entities/CustomRunPlan" },
       "description": "User-editable running routines for Lunes, Miércoles and Viernes."
     },
+    "/users/{userId}/weeklyTrainingPlan/{docId}": {
+      "schema": { "$ref": "#/entities/WeeklyTrainingPlan" },
+      "description": "Dynamic 7-day weekly training plan synced from weekly schedule PDF and manual edits (docId = 'current')."
+    },
     "/users/{userId}/nutritionState/{docId}": {
       "schema": { "$ref": "#/entities/NutritionState" },
       "description": "User's synced weekly deficit nutrition plan state (docId = 'current')."
@@ -793,6 +892,10 @@
     "/users/{userId}/studyQuestions/{questionId}": {
       "schema": { "$ref": "#/entities/StudyQuestion" },
       "description": "User's imported or custom Edupol 2026 test questions."
+    },
+    "/users/{userId}/borradores_examenes/{draftId}": {
+      "schema": { "$ref": "#/entities/ExternalExamDraft" },
+      "description": "External Google Apps Script audited PDF drafts awaiting review and import into the user's question bank."
     },
     "/users/{userId}/studyHistory/{recordId}": {
       "schema": { "$ref": "#/entities/StudyHistoryRecord" },

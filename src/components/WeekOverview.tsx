@@ -3,8 +3,6 @@ import {
   ArrowRight,
   BookOpen,
   Check,
-  Dumbbell,
-  Footprints,
   Utensils,
   Waves,
 } from 'lucide-react';
@@ -18,6 +16,7 @@ import type {
   StrengthDayId,
   StrengthWorkoutPlan,
   WeeklyDaySchedule,
+  WeeklyTrainingPlan,
   WorkoutLog,
 } from '../types/training';
 import type {
@@ -26,6 +25,7 @@ import type {
   ScheduleCategory,
   WeeklyScheduleData,
 } from '../types/schedule';
+import { summarizeDayCompletion } from '../utils/scheduleGrouping';
 import { getDefaultTopicNumberForDay } from '../utils/scheduleUtils';
 import {
   estimateWorkoutKcal,
@@ -36,31 +36,16 @@ import {
 } from '../utils/trainingMath';
 import { DailyScheduleSection } from './DailyScheduleSection';
 
-const DAILY_TOPICS_KEY = 'plan_cnp_daily_topics_v1';
-
-function loadSavedDailyTopics(): Partial<Record<DayKey, number>> {
-  try {
-    const raw = window.localStorage.getItem(DAILY_TOPICS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const out: Partial<Record<DayKey, number>> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      const n = Number(v);
-      if (Number.isInteger(n) && n >= 1 && n <= 45) {
-        out[k as DayKey] = n;
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
 interface WeekOverviewProps {
+  selectedDayKey: DayKey;
+  onSelectDayKey: (dayKey: DayKey) => void;
+  customTopics: Partial<Record<DayKey, number>>;
+  onSelectDailyTopic: (dayKey: DayKey, topicNum: number) => void;
   profile: AthleteProfile;
   logs: WorkoutLog[];
   strengthPlans: Record<StrengthDayId, StrengthWorkoutPlan>;
   runPlans: Record<RunDayId, RunWorkoutPlan>;
+  weeklyTrainingPlan?: WeeklyTrainingPlan;
   syncStatus: 'local' | 'syncing' | 'synced' | 'error';
   todayNutrition: {
     eatenKcal: number;
@@ -79,6 +64,7 @@ interface WeekOverviewProps {
   };
   onOpenStrength: (day: StrengthDayId) => void;
   onOpenRun: (day: RunDayId) => void;
+  onOpenTrainingDay?: (day: DayKey) => void;
   onOpenNutrition: () => void;
   onOpenStudy: () => void;
   weeklySchedule: WeeklyScheduleData;
@@ -93,23 +79,35 @@ interface WeekOverviewProps {
     input: { start: string; end: string; title: string; category: ScheduleCategory; note: string }
   ) => void;
   onDeleteScheduleBlock: (dayKey: DayKey, blockId: string) => void;
-  onReorderScheduleBlocks: (dayKey: DayKey, fromIndex: number, toIndex: number) => void;
+  onReorderScheduleBlocks: (
+    dayKey: DayKey,
+    fromIndex: number,
+    toIndex: number,
+    blockCount?: number
+  ) => void;
   onResetScheduleDay: (dayKey: DayKey) => void;
+  onApplyAiDaySchedule: (dayKey: DayKey, blocks: ScheduleBlock[], summary: string) => void;
   onApplyAiWeeklySchedule: (days: Record<DayKey, ScheduleBlock[]>, summary: string) => void;
   onLogRecovery: (payload: Omit<WorkoutLog, 'id' | 'userId' | 'createdAt' | 'updatedAt'>) => Promise<void>;
   onToast: (msg: string) => void;
 }
 
 export const WeekOverview: React.FC<WeekOverviewProps> = ({
+  selectedDayKey,
+  onSelectDayKey,
+  customTopics,
+  onSelectDailyTopic,
   profile,
   logs,
   strengthPlans,
   runPlans,
+  weeklyTrainingPlan,
   syncStatus,
   todayNutrition,
   studySummary,
   onOpenStrength,
   onOpenRun,
+  onOpenTrainingDay,
   onOpenNutrition,
   onOpenStudy,
   weeklySchedule,
@@ -119,17 +117,14 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   onDeleteScheduleBlock,
   onReorderScheduleBlocks,
   onResetScheduleDay,
+  onApplyAiDaySchedule,
   onApplyAiWeeklySchedule,
   onLogRecovery,
   onToast,
 }) => {
   const todayIso = getTodayISO();
   const todayKey: DayKey = getDayKeyFromDate(todayIso);
-  const [selectedDayKey, setSelectedDayKey] = useState<DayKey>(todayKey);
   const [savingRecovery, setSavingRecovery] = useState(false);
-  const [customTopics, setCustomTopics] = useState<Partial<Record<DayKey, number>>>(() =>
-    loadSavedDailyTopics()
-  );
 
   const selectedTopicNum =
     customTopics[selectedDayKey] ?? getDefaultTopicNumberForDay(selectedDayKey, todayIso);
@@ -137,20 +132,39 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   const selectedTopicBlock = BLOQUE_INFO[selectedTopic.bloque];
 
   const handleSelectDailyTopic = (topicNum: number) => {
-    setCustomTopics((prev) => {
-      const next = { ...prev, [selectedDayKey]: topicNum };
-      try {
-        window.localStorage.setItem(DAILY_TOPICS_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return next;
-    });
-    onToast(`Tema ${topicNum} asignado a ${selectedDay.label}`);
+    onSelectDailyTopic(selectedDayKey, topicNum);
   };
 
   const liveSchedule = useMemo<WeeklyDaySchedule[]>(() => {
     return WEEKLY_SCHEDULE.map((d) => {
+      const dyn = weeklyTrainingPlan?.[d.dayKey];
+      if (dyn) {
+        const modality: WeeklyDaySchedule['modality'] =
+          dyn.tipo === 'Carrera'
+            ? 'run'
+            : dyn.tipo === 'Fuerza'
+            ? 'strength'
+            : dyn.tipo === 'Recuperacion'
+            ? 'recovery'
+            : 'rest';
+        const firstDesc =
+          dyn.descripcion
+            .split(/\n+/)
+            .map((l) => l.trim())
+            .filter(Boolean)[0] || '';
+        const targetLine =
+          [dyn.horario, dyn.subtituloRitmo].filter(Boolean).join(' · ') ||
+          (dyn.ejercicios.length > 0 ? `${dyn.ejercicios.length} ejercicios` : dyn.tituloCorto);
+        return {
+          ...d,
+          modality,
+          title: dyn.tituloCorto,
+          subtitle: firstDesc || dyn.subtituloRitmo || d.subtitle,
+          location: dyn.ubicacion || d.location,
+          targetLine,
+        };
+      }
+
       if (d.actionTarget === 'strength_martes') {
         const p = strengthPlans.martes;
         return {
@@ -185,7 +199,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
       }
       return d;
     });
-  }, [strengthPlans, runPlans]);
+  }, [strengthPlans, runPlans, weeklyTrainingPlan]);
 
   const selectedDay: WeeklyDaySchedule =
     liveSchedule.find((d) => d.dayKey === selectedDayKey) || liveSchedule[0];
@@ -215,6 +229,10 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   }, [logs]);
 
   const handleLaunchDay = (day: WeeklyDaySchedule) => {
+    if (onOpenTrainingDay) {
+      onOpenTrainingDay(day.dayKey);
+      return;
+    }
     if (day.actionTarget === 'strength_martes') {
       onOpenStrength('martes');
     } else if (day.actionTarget === 'strength_jueves') {
@@ -229,14 +247,15 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   };
 
   const handleQuickLogRecovery = async () => {
+    const recoveryDay = weeklyTrainingPlan?.[selectedDayKey];
     setSavingRecovery(true);
     try {
       await onLogRecovery({
         date: todayIso,
-        dayKey: 'sabado',
+        dayKey: selectedDayKey,
         modality: 'recovery',
-        title: 'Piscina, Sauna y Contrastes',
-        location: 'Activa Club Nou Mestalla',
+        title: recoveryDay?.tituloCorto || selectedDay.title || 'Recuperación activa',
+        location: recoveryDay?.ubicacion || selectedDay.location || 'Piscina / Sauna',
         durationMin: 45,
         estimatedKcalBurn: estimateWorkoutKcal({
           modality: 'recovery',
@@ -254,7 +273,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
         shoulderStatus: 'ok',
         lumbarStatus: 'ok',
         sensations: ['Recuperación activa', 'Hombro OK', 'Lumbar OK'],
-        notes: 'Piscina, sauna y contrastes de agua fría en Nou Mestalla.',
+        notes: recoveryDay?.descripcion || selectedDay.subtitle || 'Sesión de recuperación activa.',
         source: 'manual',
       });
       onToast('Recuperación registrada y sincronizada');
@@ -263,54 +282,129 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
     }
   };
 
-  return (
-    <div className="space-y-6">
-      {/* 7-Day Interactive Strip */}
-      <div
-        role="tablist"
-        aria-label="Plan semanal de entrenamiento"
-        className="grid grid-cols-7 gap-1.5 sm:gap-2"
-      >
-        {WEEKLY_SCHEDULE.map((d) => {
-          const isSelected = d.dayKey === selectedDayKey;
-          const isToday = d.dayKey === todayKey;
-          const hasLog = logs.some((l) => l.dayKey === d.dayKey && l.date === todayIso);
+  const DAY_LETTER_ES: Record<DayKey, string> = {
+    lunes: 'L',
+    martes: 'M',
+    miercoles: 'X',
+    jueves: 'J',
+    viernes: 'V',
+    sabado: 'S',
+    domingo: 'D',
+  };
 
-          return (
-            <button
-              key={d.dayKey}
-              role="tab"
-              type="button"
-              aria-selected={isSelected}
-              onClick={() => setSelectedDayKey(d.dayKey)}
-              className={`min-h-[58px] rounded-xl border px-1 py-2 flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
-                isSelected
-                  ? d.modality === 'run'
-                    ? 'bg-emerald-400/15 border-emerald-400 text-white'
-                    : d.modality === 'strength'
-                    ? 'bg-sky-400/15 border-sky-400 text-white'
-                    : 'bg-[#1a273d] border-slate-500 text-white'
-                  : 'bg-[#111927] border-[#223047] text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <span className="text-xs font-bold">{d.short}</span>
-              <span className="text-[10px] text-slate-400">
-                {d.modality === 'run'
-                  ? 'Correr'
-                  : d.modality === 'strength'
-                  ? 'Fuerza'
-                  : d.modality === 'recovery'
-                  ? 'Piscina'
-                  : 'Libre'}
+  const selectedDayCompletion = useMemo(
+    () => summarizeDayCompletion(weeklySchedule.days[selectedDayKey] || []),
+    [weeklySchedule.days, selectedDayKey]
+  );
+
+  return (
+    <div className="space-y-4 sm:space-y-5 pb-8 lg:pb-0">
+      {/* Sticky Compact Top Day Selector (L M X J V S D) + Completion Summary */}
+      <div
+        data-testid="hoy-weekday-switcher"
+        className="sticky top-14 z-20 -mx-4 px-4 sm:-mx-6 sm:px-6 lg:mx-0 lg:px-3.5 py-2 bg-[#090e17]/95 backdrop-blur-md border-b border-[#223047] lg:border lg:rounded-2xl space-y-1.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="font-display text-sm sm:text-base font-bold text-white truncate">
+              {selectedDay.label}
+            </span>
+            {selectedDayKey === todayKey ? (
+              <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+                Hoy
               </span>
-              {isToday && !hasLog && (
-                <span className="text-[9px] font-semibold text-sky-400 leading-none">HOY</span>
-              )}
-              {hasLog && <Check className="w-3 h-3 text-emerald-400" />}
-            </button>
-          );
-        })}
+            ) : (
+              <button
+                type="button"
+                onClick={() => onSelectDayKey(todayKey)}
+                className="text-[11px] font-semibold text-sky-400 hover:text-sky-300 transition-colors cursor-pointer shrink-0"
+              >
+                Volver a hoy
+              </button>
+            )}
+          </div>
+
+          <div
+            data-testid="hoy-completion-summary"
+            className="flex items-center gap-1.5 shrink-0"
+          >
+            <span className="font-mono-num text-xs font-bold text-emerald-300">
+              {selectedDayCompletion.done}/{selectedDayCompletion.total}
+            </span>
+            <span className="text-[11px] font-medium text-slate-400">
+              completados
+            </span>
+            {selectedDayCompletion.total > 0 && (
+              <span className="font-mono-num text-[11px] font-semibold text-slate-500">
+                ({selectedDayCompletion.pct}%)
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Selector compacto de día de la semana (L M X J V S D)"
+          className="grid grid-cols-7 gap-1 sm:gap-1.5"
+        >
+          {WEEKLY_SCHEDULE.map((d) => {
+            const isSelected = d.dayKey === selectedDayKey;
+            const isToday = d.dayKey === todayKey;
+            const hasLog = logs.some((l) => l.dayKey === d.dayKey && l.date === todayIso);
+            const letter = DAY_LETTER_ES[d.dayKey];
+
+            return (
+              <button
+                key={d.dayKey}
+                role="tab"
+                type="button"
+                aria-selected={isSelected}
+                aria-label={`${d.label}${isToday ? ' (Hoy)' : ''}`}
+                onClick={() => onSelectDayKey(d.dayKey)}
+                className={`relative min-h-[40px] sm:min-h-[42px] rounded-xl border px-1 py-1 flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
+                  isSelected
+                    ? 'bg-sky-400 text-slate-950 border-sky-300 font-extrabold'
+                    : isToday
+                    ? 'bg-emerald-500/12 border-emerald-400/50 text-emerald-200 hover:border-emerald-300'
+                    : 'bg-[#111927] border-[#223047] text-slate-300 hover:border-slate-500 hover:text-white'
+                }`}
+              >
+                <span className="text-[13px] font-extrabold leading-none">{letter}</span>
+                <span
+                  className={`text-[9px] leading-none font-semibold ${
+                    isSelected ? 'text-slate-900' : isToday ? 'text-emerald-300' : 'text-slate-500'
+                  }`}
+                >
+                  {isToday ? 'HOY' : d.short}
+                </span>
+                {hasLog && (
+                  <Check
+                    className={`w-2.5 h-2.5 absolute top-1 right-1 ${
+                      isSelected ? 'text-slate-950' : 'text-emerald-400'
+                    }`}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
+
+      {/* Automatic Editable Daily Schedule + Inline Daily Gemini IA */}
+      <DailyScheduleSection
+        selectedDayKey={selectedDayKey}
+        selectedDayLabel={selectedDay.label}
+        schedule={weeklySchedule}
+        onSetBlockStatus={onSetScheduleBlockStatus}
+        onAddBlock={onAddScheduleBlock}
+        onUpdateBlock={onUpdateScheduleBlock}
+        onDeleteBlock={onDeleteScheduleBlock}
+        onReorderBlocks={onReorderScheduleBlocks}
+        onResetDay={onResetScheduleDay}
+        onApplyAiDay={onApplyAiDaySchedule}
+        onApplyAiWeek={onApplyAiWeeklySchedule}
+        onToast={onToast}
+      />
 
       {/* Compact Split Hero: Left Half = Entreno del día | Right Half = Tema que toca hoy + Compact Stats */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
@@ -319,7 +413,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
           <div className="p-4 sm:p-5 flex flex-col justify-between gap-3.5">
             <div className="space-y-1.5">
               <p className="text-[11px] font-semibold text-emerald-400 uppercase tracking-wide">
-                Entreno · {selectedDay.label}
+                Entrenamiento · {selectedDay.label}
                 {selectedDay.dayKey === todayKey ? ' (Hoy)' : ''}
               </p>
               <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white leading-snug">
@@ -452,7 +546,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
               </div>
             </div>
             <div className="rounded-xl bg-[#090e17] border border-[#223047] p-2.5">
-              <div className="text-[11px] text-slate-400">Entreno hoy</div>
+              <div className="text-[11px] text-slate-400">Entrenamiento hoy</div>
               <div className="font-mono-num text-lg font-bold text-white mt-0.5">
                 {todayBurn > 0 ? `+${todayBurn}` : '0'} kcal
               </div>
@@ -461,21 +555,6 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
           </div>
         </section>
       </div>
-
-      {/* Automatic Editable Daily Schedule + Gemini Weekly Planner */}
-      <DailyScheduleSection
-        selectedDayKey={selectedDayKey}
-        selectedDayLabel={selectedDay.label}
-        schedule={weeklySchedule}
-        onSetBlockStatus={onSetScheduleBlockStatus}
-        onAddBlock={onAddScheduleBlock}
-        onUpdateBlock={onUpdateScheduleBlock}
-        onDeleteBlock={onDeleteScheduleBlock}
-        onReorderBlocks={onReorderScheduleBlocks}
-        onResetDay={onResetScheduleDay}
-        onApplyAiWeek={onApplyAiWeeklySchedule}
-        onToast={onToast}
-      />
 
       {/* Unified Plan CNP Live Hub: Nutrición Hoy + Estudio Edupol 2026 */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -488,7 +567,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
               </div>
               <p className="text-xs text-slate-400">
                 {todayNutrition.completedCount}/{todayNutrition.totalSlots} comidas registradas
-                {todayBurn > 0 ? ` · Entreno hoy −${todayBurn} kcal` : ''}
+                {todayBurn > 0 ? ` · Entrenamiento hoy −${todayBurn} kcal` : ''}
               </p>
             </div>
             <button
@@ -551,79 +630,6 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
                 <span className="text-xs font-normal text-slate-400">({studySummary.testsCount} tests)</span>
               </div>
             </div>
-          </div>
-        </section>
-      </div>
-
-      {/* Quick Direct Access Row (Fuerza A/B + Carrera L/X/V) */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        <section className="rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-3">
-          <div className="flex items-center gap-2 text-sky-400">
-            <Dumbbell className="w-4 h-4" aria-hidden="true" />
-            <h2 className="text-sm font-bold text-white">Fuerza · Activa Club Nou Mestalla</h2>
-          </div>
-          <div className="divide-y divide-[#223047]">
-            <button
-              type="button"
-              onClick={() => onOpenStrength('martes')}
-              className="w-full min-h-[56px] py-3 flex items-center justify-between gap-3 text-left hover:text-sky-300 transition-colors cursor-pointer"
-            >
-              <div>
-                <div className="text-sm font-semibold text-white">
-                  Martes · {strengthPlans.martes.name}
-                </div>
-                <div className="text-xs text-slate-400">
-                  {strengthPlans.martes.highlights.join(' · ')}
-                </div>
-              </div>
-              <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenStrength('jueves')}
-              className="w-full min-h-[56px] py-3 flex items-center justify-between gap-3 text-left hover:text-sky-300 transition-colors cursor-pointer"
-            >
-              <div>
-                <div className="text-sm font-semibold text-white">
-                  Jueves · {strengthPlans.jueves.name}
-                </div>
-                <div className="text-xs text-slate-400">
-                  {strengthPlans.jueves.highlights.join(' · ')}
-                </div>
-              </div>
-              <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
-            </button>
-          </div>
-        </section>
-
-        <section className="rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-3">
-          <div className="flex items-center gap-2 text-emerald-400">
-            <Footprints className="w-4 h-4" aria-hidden="true" />
-            <h2 className="text-sm font-bold text-white">Carrera · Antiguo Cauce del Río Turia</h2>
-          </div>
-          <div className="divide-y divide-[#223047]">
-            {(['lunes', 'miercoles', 'viernes'] as RunDayId[]).map((id) => {
-              const p = runPlans[id];
-              const dayPrefix = id === 'lunes' ? 'Lunes' : id === 'miercoles' ? 'Miércoles' : 'Viernes';
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => onOpenRun(id)}
-                  className="w-full min-h-[52px] py-2.5 flex items-center justify-between gap-3 text-left hover:text-emerald-300 transition-colors cursor-pointer"
-                >
-                  <div>
-                    <div className="text-sm font-semibold text-white">
-                      {dayPrefix} · {p.title}
-                    </div>
-                    <div className="text-xs text-slate-400">
-                      {p.targetDistanceKm} km · {p.targetPaceLabel}
-                    </div>
-                  </div>
-                  <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
-                </button>
-              );
-            })}
           </div>
         </section>
       </div>

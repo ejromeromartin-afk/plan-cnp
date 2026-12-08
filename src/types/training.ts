@@ -104,7 +104,7 @@ export interface StrengthStep {
 }
 
 export interface StrengthWorkoutPlan {
-  id: StrengthDayId;
+  id: DayKey;
   badge: string;
   name: string;
   shortName: string;
@@ -117,7 +117,7 @@ export interface StrengthWorkoutPlan {
 }
 
 export interface RunWorkoutPlan {
-  id: RunDayId;
+  id: DayKey;
   dayLabel: string;
   title: string;
   subtitle: string;
@@ -132,6 +132,35 @@ export interface RunWorkoutPlan {
   intervalTargetSecMax?: number;
   intervalRestSec?: number;
   cues: string[];
+}
+
+export type WeeklyTrainingType = 'Carrera' | 'Fuerza' | 'Recuperacion' | 'Descanso';
+
+export interface WeeklyTrainingExercise {
+  bloque: string;
+  ejercicio: string;
+  seriesReps: string;
+  descanso: string;
+  claveTecnica: string;
+}
+
+export interface WeeklyTrainingDayPlan {
+  tituloCorto: string;
+  tipo: WeeklyTrainingType;
+  horario: string;
+  ubicacion: string;
+  subtituloRitmo: string;
+  descripcion: string;
+  ejercicios: WeeklyTrainingExercise[];
+}
+
+export type WeeklyTrainingPlan = Record<DayKey, WeeklyTrainingDayPlan>;
+
+export interface WeeklyTrainingPlanDoc {
+  userId: string;
+  days: WeeklyTrainingPlan;
+  sourceLabel: string;
+  updatedAt?: unknown;
 }
 
 export interface WeeklyDaySchedule {

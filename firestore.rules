@@ -226,6 +226,7 @@ service cloud.firestore {
         && data.completedMeals.size() <= 40
         && data.mealVariants is map
         && data.mealVariants.size() <= 40
+        && (!('mealEdits' in data) || (data.mealEdits is map && data.mealEdits.size() <= 84))
         && data.extraMeals is map
         && data.extraMeals.size() <= 10
         && data.supplements is map
@@ -255,6 +256,22 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Validation Blueprint: DriveTemarioIndex (nested inside StudyState)
+    function isValidDriveTemarioIndex(idx) {
+      return idx == null
+        || (idx is map
+          && idx.keys().hasAll(['folderId', 'folderName', 'lastSyncedAt', 'topics'])
+          && idx.keys().hasOnly(['folderId', 'folderName', 'lastSyncedAt', 'topics'])
+          && idx.folderId is string
+          && idx.folderId.size() >= 1 && idx.folderId.size() <= 160
+          && idx.folderName is string
+          && idx.folderName.size() >= 1 && idx.folderName.size() <= 160
+          && idx.lastSyncedAt is string
+          && idx.lastSyncedAt.size() <= 40
+          && idx.topics is map
+          && idx.topics.size() <= 45);
+    }
+
     // Validation Blueprint: StudyState
     function isValidStudyState(data, userId) {
       return data.userId is string
@@ -271,33 +288,58 @@ service cloud.firestore {
         && data.qStats.size() <= 1500
         && data.deletedQMap is map
         && data.deletedQMap.size() <= 500
+        && (!('readTopics' in data)
+          || (data.readTopics is map && data.readTopics.size() <= 45))
+        && (!('topicTouches' in data)
+          || (data.topicTouches is map && data.topicTouches.size() <= 45))
+        && (!('driveTemarioIndex' in data)
+          || isValidDriveTemarioIndex(data.driveTemarioIndex))
+        && (!('printableSimCounter' in data)
+          || (data.printableSimCounter is int
+            && data.printableSimCounter >= 0
+            && data.printableSimCounter <= 100000))
         && data.updatedAt is timestamp;
     }
 
-    // Validation Blueprint: StudyQuestion
+    // Validation Blueprint: StudyQuestion Option (Schema v2)
+    function isValidStudyOption(opt) {
+      return opt is map
+        && opt.keys().hasAll(['texto', 'esCorrecta'])
+        && opt.keys().hasOnly(['texto', 'esCorrecta'])
+        && opt.texto is string
+        && opt.texto.size() >= 1 && opt.texto.size() <= 400
+        && opt.esCorrecta is bool;
+    }
+
+    // Validation Blueprint: StudyQuestion (Schema v2)
     function isValidStudyQuestion(data, userId) {
       return data.userId is string
         && data.userId == userId
         && data.userId == request.auth.uid
         && isValidId(data.userId)
-        && data.tema is number
-        && data.tema >= 1 && data.tema <= 45
-        && data.bloque in ['A', 'B', 'C']
+        && data.bloque in ['TEORIA', 'INGLES', 'PSICOTECNICOS']
+        && ((data.bloque == 'TEORIA' && data.tema is int && data.tema >= 1 && data.tema <= 45)
+          || (data.bloque != 'TEORIA' && data.tema == null))
         && data.enunciado is string
         && data.enunciado.size() >= 5 && data.enunciado.size() <= 1000
         && data.opciones is list
         && data.opciones.size() == 3
-        && data.opciones[0] is string && data.opciones[0].size() >= 1 && data.opciones[0].size() <= 400
-        && data.opciones[1] is string && data.opciones[1].size() >= 1 && data.opciones[1].size() <= 400
-        && data.opciones[2] is string && data.opciones[2].size() >= 1 && data.opciones[2].size() <= 400
-        && data.correcta is number
-        && data.correcta >= 0 && data.correcta <= 2
-        && data.ref is string
-        && data.ref.size() <= 160
-        && data.exp is string
-        && data.exp.size() <= 1200
-        && data.fuente is string
-        && data.fuente.size() >= 1 && data.fuente.size() <= 80
+        && isValidStudyOption(data.opciones[0])
+        && isValidStudyOption(data.opciones[1])
+        && isValidStudyOption(data.opciones[2])
+        && ((data.opciones[0].esCorrecta ? 1 : 0)
+          + (data.opciones[1].esCorrecta ? 1 : 0)
+          + (data.opciones[2].esCorrecta ? 1 : 0)) == 1
+        && data.permitirBarajado is bool
+        && data.retroalimentacion is string
+        && data.retroalimentacion.size() <= 1500
+        && data.actualizadaBOE is bool
+        && (!('notaActualizacion' in data)
+          || (data.notaActualizacion is string && data.notaActualizacion.size() <= 500))
+        && (!('auditVersion' in data)
+          || (data.auditVersion is string && data.auditVersion.size() >= 1 && data.auditVersion.size() <= 32 && data.auditVersion.matches('^[a-zA-Z0-9._\\-]+$')))
+        && data.origen is string
+        && data.origen.size() >= 1 && data.origen.size() <= 160
         && data.ts is number
         && data.ts >= 0
         && data.updatedAt is timestamp;
@@ -351,6 +393,27 @@ service cloud.firestore {
         && data.aiSummary.size() <= 1500
         && data.dailyHistory is map
         && data.dailyHistory.size() <= 90
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: WeeklyTrainingPlan
+    function isValidWeeklyTrainingPlan(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.days is map
+        && data.days.size() == 7
+        && data.days.keys().hasOnly(['lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado', 'domingo'])
+        && data.days.lunes is map
+        && data.days.martes is map
+        && data.days.miercoles is map
+        && data.days.jueves is map
+        && data.days.viernes is map
+        && data.days.sabado is map
+        && data.days.domingo is map
+        && data.sourceLabel is string
+        && data.sourceLabel.size() <= 200
         && data.updatedAt is timestamp;
     }
 
@@ -420,6 +483,19 @@ service cloud.firestore {
             && data.recentTests[0].label is string
             && data.recentTests[0].score is number))
         && data.updatedAt is timestamp;
+    }
+
+    function isValidExamDraft(data) {
+      return data.fileId is string && data.fileId.size() >= 1 && data.fileId.size() <= 200
+        && data.nombreArchivo is string && data.nombreArchivo.size() >= 1 && data.nombreArchivo.size() <= 300
+        && data.estado in ['LISTO_PARA_REVISION', 'IMPORTADO', 'DESCARTADO']
+        && ((data.fechaAnalisis is string && data.fechaAnalisis.size() <= 64) || data.fechaAnalisis is timestamp)
+        && data.resumen is map
+        && data.resumen.total is number && data.resumen.total >= 0 && data.resumen.total <= 2000
+        && data.resumen.verdes is number && data.resumen.verdes >= 0 && data.resumen.verdes <= 2000
+        && data.resumen.amarillas is number && data.resumen.amarillas >= 0 && data.resumen.amarillas <= 2000
+        && data.resumen.rojas is number && data.resumen.rojas >= 0 && data.resumen.rojas <= 2000
+        && data.preguntasJson is string && data.preguntasJson.size() <= 900000;
     }
 
     // 1. Athlete Profile (shared across all modules)
@@ -555,7 +631,7 @@ service cloud.firestore {
         && isValidId(userId)
         && docId == 'current'
         && incoming().keys().hasAll(['userId', 'completedMeals', 'mealVariants', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt'])
-        && incoming().keys().hasOnly(['userId', 'completedMeals', 'mealVariants', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'completedMeals', 'mealVariants', 'mealEdits', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt'])
         && incoming().updatedAt == request.time
         && isValidNutritionState(incoming(), userId);
       allow update: if isVerifiedOwner(userId)
@@ -564,7 +640,7 @@ service cloud.firestore {
         && isValidNutritionState(incoming(), userId)
         && incoming().userId == existing().userId
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['completedMeals', 'mealVariants', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['completedMeals', 'mealVariants', 'mealEdits', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt']);
       allow delete: if false;
     }
 
@@ -576,7 +652,7 @@ service cloud.firestore {
         && isValidId(userId)
         && docId == 'current'
         && incoming().keys().hasAll(['userId', 'cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'updatedAt'])
-        && incoming().keys().hasOnly(['userId', 'cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'readTopics', 'topicTouches', 'driveTemarioIndex', 'printableSimCounter', 'updatedAt'])
         && incoming().updatedAt == request.time
         && isValidStudyState(incoming(), userId);
       allow update: if isVerifiedOwner(userId)
@@ -585,19 +661,19 @@ service cloud.firestore {
         && isValidStudyState(incoming(), userId)
         && incoming().userId == existing().userId
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'readTopics', 'topicTouches', 'driveTemarioIndex', 'printableSimCounter', 'updatedAt']);
       allow delete: if false;
     }
 
-    // 9. Edupol 2026 Custom / Imported Study Questions
+    // 9. Edupol 2026 Custom / Imported Study Questions (Schema v2)
     match /users/{userId}/studyQuestions/{questionId} {
       allow get: if isOwner(userId) && isValidId(userId) && isValidId(questionId);
       allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
       allow create: if isVerifiedOwner(userId)
         && isValidId(userId)
         && isValidId(questionId)
-        && incoming().keys().hasAll(['userId', 'tema', 'bloque', 'enunciado', 'opciones', 'correcta', 'ref', 'exp', 'fuente', 'ts', 'updatedAt'])
-        && incoming().keys().hasOnly(['userId', 'tema', 'bloque', 'enunciado', 'opciones', 'correcta', 'ref', 'exp', 'fuente', 'ts', 'updatedAt'])
+        && incoming().keys().hasAll(['userId', 'bloque', 'tema', 'enunciado', 'opciones', 'permitirBarajado', 'retroalimentacion', 'actualizadaBOE', 'origen', 'ts', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'bloque', 'tema', 'enunciado', 'opciones', 'permitirBarajado', 'retroalimentacion', 'actualizadaBOE', 'notaActualizacion', 'auditVersion', 'origen', 'ts', 'updatedAt'])
         && incoming().updatedAt == request.time
         && isValidStudyQuestion(incoming(), userId);
       allow update: if isVerifiedOwner(userId)
@@ -606,8 +682,28 @@ service cloud.firestore {
         && isValidStudyQuestion(incoming(), userId)
         && incoming().userId == existing().userId
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['tema', 'bloque', 'enunciado', 'opciones', 'correcta', 'ref', 'exp', 'fuente', 'ts', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['bloque', 'tema', 'enunciado', 'opciones', 'permitirBarajado', 'retroalimentacion', 'actualizadaBOE', 'notaActualizacion', 'auditVersion', 'origen', 'ts', 'updatedAt']);
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(questionId);
+    }
+
+    // 9b. External Google Apps Script Audited Exam Drafts Inbox
+    match /users/{userId}/borradores_examenes/{draftId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(draftId);
+      allow list: if isOwner(userId) && resource.data.estado in ['LISTO_PARA_REVISION', 'IMPORTADO', 'DESCARTADO'];
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(draftId)
+        && incoming().keys().hasAll(['fileId', 'nombreArchivo', 'estado', 'fechaAnalisis', 'resumen', 'preguntasJson'])
+        && incoming().keys().hasOnly(['fileId', 'nombreArchivo', 'estado', 'fechaAnalisis', 'resumen', 'preguntasJson'])
+        && isValidExamDraft(incoming());
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(draftId)
+        && existing().estado == 'LISTO_PARA_REVISION'
+        && isValidExamDraft(incoming())
+        && incoming().estado in ['IMPORTADO', 'DESCARTADO']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['estado']);
+      allow delete: if false;
     }
 
     // 10. Edupol 2026 Completed Test / Simulacro History
@@ -643,6 +739,27 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['days', 'aiSummary', 'dailyHistory', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 11b. Dynamic 7-Day Weekly Training Plan synced from Schedule PDF + manual edits (docId = 'current')
+    match /users/{userId}/weeklyTrainingPlan/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && docId == 'current';
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'current'
+        && incoming().keys().hasAll(['userId', 'days', 'sourceLabel', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'days', 'sourceLabel', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidWeeklyTrainingPlan(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'current'
+        && isValidWeeklyTrainingPlan(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['days', 'sourceLabel', 'updatedAt']);
       allow delete: if false;
     }
 

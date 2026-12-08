@@ -1,10 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Camera,
   Check,
+  ChevronRight,
+  Flame,
   Flag,
+  Gauge,
   Loader2,
   MapPin,
+  Maximize2,
+  Minimize2,
   Pause,
   Pencil,
   Play,
@@ -15,11 +21,14 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import runTrackImg from '../assets/images/workout_running_track_1796242749170.jpg';
 import type {
   BodyStatus,
+  DayKey,
   ParsedAppleRun,
   RunDayId,
   RunWorkoutPlan,
+  WeeklyTrainingDayPlan,
   WorkoutLog,
 } from '../types/training';
 import {
@@ -31,6 +40,10 @@ import {
   type WakeLockController,
 } from '../utils/audioAndWakeLock';
 import { formatShortRest } from '../utils/planUtils';
+import {
+  buildRunGuidedSteps,
+  groupRunStepsByPhase,
+} from '../utils/runGuidedSteps';
 import {
   calculatePaceSecPerKm,
   estimateWorkoutKcal,
@@ -50,12 +63,30 @@ import {
   stopCoachSpeech,
   type PaceTrend,
 } from '../utils/voiceCoach';
+import {
+  classifyGpsAccuracy,
+  computeSpeedKmh,
+  computeTargetProgressPct,
+  evaluateSplitStatus,
+  formatSplitSeconds,
+  type GpsSplitEntry,
+} from '../utils/countdown';
+import { ExerciseSvg } from './ExerciseSvg';
+import {
+  PostWorkoutCheckInModal,
+  type PostWorkoutCheckInResult,
+} from './PostWorkoutCheckInModal';
+import { RunGuidedPlayer } from './RunGuidedPlayer';
 import { RunPlanEditorModal } from './RunPlanEditorModal';
+import { WorkoutStartCountdownModal } from './WorkoutStartCountdownModal';
 
 interface RunningWorkspaceProps {
-  selectedRunDay: RunDayId;
-  onSelectRunDay: (day: RunDayId) => void;
+  selectedRunDay: DayKey;
+  onSelectRunDay: (day: DayKey) => void;
   runPlans: Record<RunDayId, RunWorkoutPlan>;
+  dynamicPlan?: RunWorkoutPlan;
+  weeklyDayPlan?: WeeklyTrainingDayPlan;
+  onRequestEditWeeklyDay?: () => void;
   currentWeightKg: number;
   soundEnabled: boolean;
   onSaveRunPlan: (day: RunDayId, plan: RunWorkoutPlan) => Promise<void>;
@@ -63,6 +94,8 @@ interface RunningWorkspaceProps {
   onSaveRun: (
     payload: Omit<WorkoutLog, 'id' | 'userId' | 'createdAt' | 'updatedAt'>
   ) => Promise<void>;
+  externalStartNonce?: number;
+  onConsumeExternalStart?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -70,23 +103,38 @@ type RunToolMode = 'intervals' | 'gps' | 'apple_ai' | 'manual';
 
 export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
   selectedRunDay,
-  onSelectRunDay,
+  onSelectRunDay: _onSelectRunDay,
   runPlans,
+  dynamicPlan,
+  weeklyDayPlan,
+  onRequestEditWeeklyDay,
   currentWeightKg,
   soundEnabled,
   onSaveRunPlan,
   onResetRunPlan,
   onSaveRun,
+  externalStartNonce = 0,
+  onConsumeExternalStart,
   onToast,
 }) => {
-  const plan = runPlans[selectedRunDay];
+  const fallbackRunPlan =
+    selectedRunDay === 'lunes' || selectedRunDay === 'miercoles' || selectedRunDay === 'viernes'
+      ? runPlans[selectedRunDay]
+      : runPlans.lunes;
+  const plan = dynamicPlan ?? fallbackRunPlan;
+  const guidedSteps = useMemo(() => buildRunGuidedSteps(plan), [plan]);
+  const guidedPhaseGroups = useMemo(() => groupRunStepsByPhase(guidedSteps), [guidedSteps]);
+
+  const [guidedMode, setGuidedMode] = useState(false);
+  const [guidedInitialStep, setGuidedInitialStep] = useState(0);
   const [editingRun, setEditingRun] = useState(false);
   const [toolMode, setToolMode] = useState<RunToolMode>(
     plan.isInterval ? 'intervals' : 'apple_ai'
   );
 
-  // Switch default tool smartly when switching to an interval session
+  // Switch default tool smartly when switching day and exit guided mode if day changes
   useEffect(() => {
+    setGuidedMode(false);
     if (plan.isInterval) {
       setToolMode('intervals');
     }
@@ -156,12 +204,44 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     return undefined;
   }, [intervalPhase, intervalRepIdx, totalReps, onToast]);
 
-  const handleStartIntervalRep = () => {
+  const [pendingCountdown, setPendingCountdown] = useState<
+    | { kind: 'guided'; title: string; subtitle: string; stepIdx?: number }
+    | { kind: 'interval'; title: string; subtitle: string }
+    | { kind: 'gps'; title: string; subtitle: string }
+    | null
+  >(null);
+
+  const handleStartGuidedRun = (stepIdx = 0) => {
     unlockAudio(soundEnabled);
-    playBeep(soundEnabled, 880, 0.12);
+    setPendingCountdown({
+      kind: 'guided',
+      title: plan.title,
+      subtitle: `${plan.dayLabel} · ${plan.location}`,
+      stepIdx,
+    });
+  };
+
+  useEffect(() => {
+    if (externalStartNonce > 0) {
+      handleStartGuidedRun(0);
+      onConsumeExternalStart?.();
+    }
+  }, [externalStartNonce, plan.title, plan.dayLabel, plan.location, onConsumeExternalStart]);
+
+  const launchIntervalRep = () => {
+    unlockAudio(soundEnabled);
     setIntervalElapsedSec(0);
     setIntervalPhase('running');
     announceVoice(`Serie ${intervalRepIdx + 1} de ${totalReps}. ¡Salida!`, 'steady');
+  };
+
+  const handleStartIntervalRep = () => {
+    unlockAudio(soundEnabled);
+    setPendingCountdown({
+      kind: 'interval',
+      title: `Serie ${intervalRepIdx + 1} de ${totalReps} · ${intervalDistM} m`,
+      subtitle: `${plan.location} · Objetivo ${formatShortRest(targetMinSec)}–${formatShortRest(targetMaxSec)}`,
+    });
   };
 
   const handleCompleteIntervalRep = () => {
@@ -200,26 +280,53 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     setIntervalSplitsSec([]);
   };
 
-  const handleSaveIntervalSession = async () => {
-    if (intervalSplitsSec.length === 0) return;
-    setSavingIntervals(true);
+  const [pendingCheckIn, setPendingCheckIn] = useState<{
+    draft: Omit<WorkoutLog, 'id' | 'userId' | 'createdAt' | 'updatedAt'>;
+    subtitle: string;
+    toastMsg: string;
+    onAfterSave: () => void;
+  } | null>(null);
+  const [confirmingCheckIn, setConfirmingCheckIn] = useState(false);
+
+  const handleConfirmRunCheckIn = async (res: PostWorkoutCheckInResult) => {
+    if (!pendingCheckIn) return;
+    setConfirmingCheckIn(true);
     try {
-      const totalRepSec = intervalSplitsSec.reduce((a, b) => a + b, 0);
-      const repDistKm = (intervalSplitsSec.length * intervalDistM) / 1000;
-      const totalDistKm = Number((repDistKm + 2.6).toFixed(2)); // + calentamiento/vuelta calma
-      const totalDurationMin = Math.max(
-        20,
-        Math.round((totalRepSec + 15 * 60 + intervalSplitsSec.length * targetRest) / 60)
-      );
-      const avgPaceSecPerKm = Math.round(totalRepSec / Math.max(0.1, repDistKm));
-      const formattedSplits = intervalSplitsSec.map(
-        (sec, i) => `S${i + 1}: ${Math.floor(sec / 60)}'${String(sec % 60).padStart(2, '0')}"`
-      );
+      const mergedNotes = [pendingCheckIn.draft.notes, res.notes].filter(Boolean).join(' · ');
       await onSaveRun({
+        ...pendingCheckIn.draft,
+        shoulderStatus: res.shoulderStatus,
+        lumbarStatus: res.lumbarStatus,
+        effortRpe: res.effortRpe,
+        notes: mergedNotes,
+      });
+      pendingCheckIn.onAfterSave();
+      onToast(pendingCheckIn.toastMsg);
+      setPendingCheckIn(null);
+    } finally {
+      setConfirmingCheckIn(false);
+    }
+  };
+
+  const handleSaveIntervalSession = () => {
+    if (intervalSplitsSec.length === 0) return;
+    const totalRepSec = intervalSplitsSec.reduce((a, b) => a + b, 0);
+    const repDistKm = (intervalSplitsSec.length * intervalDistM) / 1000;
+    const totalDistKm = Number((repDistKm + 2.6).toFixed(2)); // + calentamiento/vuelta calma
+    const totalDurationMin = Math.max(
+      20,
+      Math.round((totalRepSec + 15 * 60 + intervalSplitsSec.length * targetRest) / 60)
+    );
+    const avgPaceSecPerKm = Math.round(totalRepSec / Math.max(0.1, repDistKm));
+    const formattedSplits = intervalSplitsSec.map(
+      (sec, i) => `S${i + 1}: ${Math.floor(sec / 60)}'${String(sec % 60).padStart(2, '0')}"`
+    );
+    setPendingCheckIn({
+      draft: {
         date: getTodayISO(),
         dayKey: selectedRunDay,
         modality: 'run',
-        title: `Series ${intervalSplitsSec.length} × ${intervalDistM} m · Turia`,
+        title: `Series ${intervalSplitsSec.length} × ${intervalDistM} m · ${plan.location || 'Pistas Turia / Burjassot'}`,
         location: plan.location,
         durationMin: totalDurationMin,
         estimatedKcalBurn: estimateWorkoutKcal({
@@ -241,12 +348,14 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
         sensations: [`Series ${intervalDistM} m`],
         notes: `Parciales ${intervalDistM} m: ${formattedSplits.join(' · ')} (rec. ${formatShortRest(targetRest)}).`,
         source: 'guided',
-      });
-      handleResetIntervals();
-      onToast(`Series ${intervalSplitsSec.length}×${intervalDistM} m guardadas y sincronizadas`);
-    } finally {
-      setSavingIntervals(false);
-    }
+      },
+      subtitle: `${totalDistKm.toFixed(2)} km · ${intervalSplitsSec.length} series de ${intervalDistM} m`,
+      toastMsg: `Series ${intervalSplitsSec.length}×${intervalDistM} m guardadas y reporte para Raúl listo`,
+      onAfterSave: () => {
+        handleResetIntervals();
+        setSavingIntervals(false);
+      },
+    });
   };
 
   // -------------------- 2. GPS ARMBAND LIVE MODE --------------------
@@ -256,6 +365,9 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
   const [gpsAccuracyM, setGpsAccuracyM] = useState<number | null>(null);
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [gpsSplits, setGpsSplits] = useState<string[]>([]);
+  const [gpsSplitEntries, setGpsSplitEntries] = useState<GpsSplitEntry[]>([]);
+  const [gpsRollingPaceSec, setGpsRollingPaceSec] = useState<number>(0);
+  const [armbandFullscreen, setArmbandFullscreen] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
 
   const watchIdRef = useRef<number | null>(null);
@@ -275,6 +387,16 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     const id = window.setInterval(() => {
       setGpsElapsedSec((s) => {
         const nextSec = s + 1;
+        // Update live rolling pace every 10s once moving
+        if (nextSec > 0 && nextSec % 10 === 0 && gpsDistRef.current >= 0.05) {
+          const deltaKm = gpsDistRef.current - rollingAnchorRef.current.km;
+          const deltaSec = nextSec - rollingAnchorRef.current.sec;
+          if (deltaKm >= 0.03 && deltaSec >= 10) {
+            setGpsRollingPaceSec(calculatePaceSecPerKm(deltaKm, deltaSec));
+          } else {
+            setGpsRollingPaceSec(calculatePaceSecPerKm(gpsDistRef.current, nextSec));
+          }
+        }
         // Every 60s mid-run, check rolling pace vs average pace if runner has covered >= 250m
         if (nextSec > 0 && nextSec % 60 === 0 && gpsDistRef.current >= 0.25) {
           const deltaKm = gpsDistRef.current - rollingAnchorRef.current.km;
@@ -283,6 +405,7 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
           if (deltaKm >= 0.08 && deltaSec >= 30) {
             const currentPaceSec = calculatePaceSecPerKm(deltaKm, deltaSec);
             const avgPaceSec = calculatePaceSecPerKm(gpsDistRef.current, nextSec);
+            setGpsRollingPaceSec(currentPaceSec);
             const res = buildRollingPaceCheckAnnouncement({ currentPaceSec, avgPaceSec });
             announceVoice(res.text, res.trend, false);
           }
@@ -321,7 +444,7 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     }
   };
 
-  const handleStartGps = () => {
+  const launchGpsTracking = () => {
     unlockAudio(soundEnabled);
     setGpsError(null);
     if (!navigator.geolocation) {
@@ -368,8 +491,18 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                 prevKmSplitSecRef.current = splitSec;
                 rollingAnchorRef.current = { km: next, sec: nowSec };
 
-                const splitTxt = `${Math.floor(splitSec / 60)}'${String(splitSec % 60).padStart(2, '0')}"`;
+                const splitTxt = formatSplitSeconds(splitSec);
                 setGpsSplits((s) => [...s, splitTxt]);
+                setGpsSplitEntries((entries) => [
+                  ...entries,
+                  {
+                    kmNumber: nextWholeKm,
+                    splitSec,
+                    label: splitTxt,
+                    cumulativeKm: Number(next.toFixed(2)),
+                    status: evaluateSplitStatus(splitSec, prevSplit ?? avgPaceSec),
+                  },
+                ]);
                 playBeep(soundRef.current, 1000, 0.16);
 
                 const msg = buildPaceTrendAnnouncement({
@@ -393,6 +526,33 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     );
   };
 
+  const handleStartGps = () => {
+    unlockAudio(soundEnabled);
+    if (gpsElapsedSec === 0) {
+      setPendingCountdown({
+        kind: 'gps',
+        title: plan.title,
+        subtitle: `${plan.location} · Objetivo ${plan.targetDistanceKm} km (${plan.targetPaceLabel})`,
+      });
+      return;
+    }
+    launchGpsTracking();
+  };
+
+  const handleCountdownComplete = () => {
+    const req = pendingCountdown;
+    setPendingCountdown(null);
+    if (!req) return;
+    if (req.kind === 'guided') {
+      setGuidedInitialStep(req.stepIdx ?? 0);
+      setGuidedMode(true);
+    } else if (req.kind === 'interval') {
+      launchIntervalRep();
+    } else if (req.kind === 'gps') {
+      launchGpsTracking();
+    }
+  };
+
   const handlePauseGps = () => {
     setGpsActive(false);
     announceVoice('Carrera en pausa.', 'steady');
@@ -401,6 +561,20 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
       watchIdRef.current = null;
     }
     lastCoordsRef.current = null;
+  };
+
+  const handleResetGps = () => {
+    handlePauseGps();
+    setGpsElapsedSec(0);
+    setGpsDistanceKm(0);
+    setGpsSplits([]);
+    setGpsSplitEntries([]);
+    setGpsRollingPaceSec(0);
+    setGpsError(null);
+    lastKmMarkRef.current = { km: 0, sec: 0 };
+    prevKmSplitSecRef.current = null;
+    rollingAnchorRef.current = { km: 0, sec: 0 };
+    onToast('Sesión GPS reiniciada');
   };
 
   const handleManualGpsLap = () => {
@@ -414,8 +588,18 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
 
     lastKmMarkRef.current = { km: kmNum, sec: gpsElapsedSec };
     prevKmSplitSecRef.current = lapSec;
-    const splitTxt = `${Math.floor(lapSec / 60)}'${String(lapSec % 60).padStart(2, '0')}"`;
+    const splitTxt = formatSplitSeconds(lapSec);
     setGpsSplits((prev) => [...prev, splitTxt]);
+    setGpsSplitEntries((prev) => [
+      ...prev,
+      {
+        kmNumber: kmNum,
+        splitSec: lapSec,
+        label: splitTxt,
+        cumulativeKm: Number(gpsDistanceKm.toFixed(2)),
+        status: evaluateSplitStatus(lapSec, prevSplit ?? avgPaceSec),
+      },
+    ]);
     playBeep(soundEnabled, 880, 0.09);
 
     const msg = buildPaceTrendAnnouncement({
@@ -457,41 +641,48 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     const durMin = Math.max(1, Math.round(gpsElapsedSec / 60));
     const pace = dist > 0.05 ? calculatePaceSecPerKm(dist, gpsElapsedSec) : 0;
 
-    await onSaveRun({
-      date: getTodayISO(),
-      dayKey: selectedRunDay,
-      modality: 'run',
-      title: `${plan.title} · GPS Turia`,
-      location: plan.location,
-      durationMin: durMin,
-      estimatedKcalBurn: estimateWorkoutKcal({
+    setArmbandFullscreen(false);
+    setPendingCheckIn({
+      draft: {
+        date: getTodayISO(),
+        dayKey: selectedRunDay,
         modality: 'run',
-        weightKg: currentWeightKg,
+        title: `${plan.title} · GPS`,
+        location: plan.location,
         durationMin: durMin,
+        estimatedKcalBurn: estimateWorkoutKcal({
+          modality: 'run',
+          weightKg: currentWeightKg,
+          durationMin: durMin,
+          distanceKm: dist,
+        }),
         distanceKm: dist,
-      }),
-      distanceKm: dist,
-      avgPaceSecPerKm: pace,
-      cadenceSpm: 0,
-      avgHr: 0,
-      splits: gpsSplits,
-      pullupsTotal: 0,
-      totalSets: 0,
-      effortRpe: 7,
-      shoulderStatus: 'ok',
-      lumbarStatus: 'ok',
-      sensations: ['Brazalete GPS'],
-      notes: 'Medido en vivo desde el iPhone en brazalete.',
-      source: 'gps',
+        avgPaceSecPerKm: pace,
+        cadenceSpm: 0,
+        avgHr: 0,
+        splits: gpsSplits,
+        pullupsTotal: 0,
+        totalSets: 0,
+        effortRpe: 7,
+        shoulderStatus: 'ok',
+        lumbarStatus: 'ok',
+        sensations: ['Brazalete GPS'],
+        notes: 'Medido en vivo desde el iPhone en brazalete.',
+        source: 'gps',
+      },
+      subtitle: `${dist.toFixed(2)} km · ${durMin} min · GPS en vivo`,
+      toastMsg: 'Carrera GPS guardada y reporte para Raúl listo',
+      onAfterSave: () => {
+        setGpsElapsedSec(0);
+        setGpsDistanceKm(0);
+        setGpsSplits([]);
+        setGpsSplitEntries([]);
+        setGpsRollingPaceSec(0);
+        lastKmMarkRef.current = { km: 0, sec: 0 };
+        prevKmSplitSecRef.current = null;
+        rollingAnchorRef.current = { km: 0, sec: 0 };
+      },
     });
-
-    setGpsElapsedSec(0);
-    setGpsDistanceKm(0);
-    setGpsSplits([]);
-    lastKmMarkRef.current = { km: 0, sec: 0 };
-    prevKmSplitSecRef.current = null;
-    rollingAnchorRef.current = { km: 0, sec: 0 };
-    onToast('Carrera GPS guardada y sincronizada');
   };
 
   // -------------------- 3. APPLE WATCH SCREENSHOT AI PARSER --------------------
@@ -551,18 +742,17 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     }
   };
 
-  const handleSaveParsedRun = async () => {
+  const handleSaveParsedRun = () => {
     if (!parsedRun) return;
-    setSavingParsed(true);
-    try {
-      const durMin = Math.max(1, Math.round((parsedRun.durationSec || 0) / 60));
-      const pace =
-        parsedRun.avgPaceSecPerKm > 0
-          ? parsedRun.avgPaceSecPerKm
-          : calculatePaceSecPerKm(parsedRun.distanceKm, parsedRun.durationSec);
-      const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(parsedRun.date) ? parsedRun.date : getTodayISO();
+    const durMin = Math.max(1, Math.round((parsedRun.durationSec || 0) / 60));
+    const pace =
+      parsedRun.avgPaceSecPerKm > 0
+        ? parsedRun.avgPaceSecPerKm
+        : calculatePaceSecPerKm(parsedRun.distanceKm, parsedRun.durationSec);
+    const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(parsedRun.date) ? parsedRun.date : getTodayISO();
 
-      await onSaveRun({
+    setPendingCheckIn({
+      draft: {
         date: dateStr,
         dayKey: getDayKeyFromDate(dateStr),
         modality: 'run',
@@ -589,16 +779,17 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
         sensations: ['Apple Watch'],
         notes: [parsedRun.summaryNote, shotNote].filter(Boolean).join(' · '),
         source: 'apple_watch_import',
-      });
-
-      setShotPreview(null);
-      setShotBase64(null);
-      setShotNote('');
-      setParsedRun(null);
-      onToast('Carrera de Apple Watch guardada y sincronizada');
-    } finally {
-      setSavingParsed(false);
-    }
+      },
+      subtitle: `${parsedRun.distanceKm.toFixed(2)} km · ${formatPace(pace)} · Apple Watch`,
+      toastMsg: 'Carrera de Apple Watch guardada y reporte para Raúl listo',
+      onAfterSave: () => {
+        setShotPreview(null);
+        setShotBase64(null);
+        setShotNote('');
+        setParsedRun(null);
+        setSavingParsed(false);
+      },
+    });
   };
 
   // -------------------- 4. MANUAL RUN FORM --------------------
@@ -621,7 +812,7 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     return calculatePaceSecPerKm(dist, secs);
   })();
 
-  const handleSubmitManualRun = async (ev: React.FormEvent) => {
+  const handleSubmitManualRun = (ev: React.FormEvent) => {
     ev.preventDefault();
     setMError(null);
 
@@ -636,20 +827,19 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
       return;
     }
 
-    setSavingManual(true);
-    try {
-      const durMin = Math.max(1, Math.round(secs / 60));
-      const pace = calculatePaceSecPerKm(dist, secs);
-      const splitsArr = mSplits
-        .split(/[,–-]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+    const durMin = Math.max(1, Math.round(secs / 60));
+    const pace = calculatePaceSecPerKm(dist, secs);
+    const splitsArr = mSplits
+      .split(/[,–-]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
 
-      await onSaveRun({
+    setPendingCheckIn({
+      draft: {
         date: mDate,
         dayKey: getDayKeyFromDate(mDate),
         modality: 'run',
-        title: `${plan.title} · Turia`,
+        title: plan.title,
         location: plan.location,
         durationMin: durMin,
         estimatedKcalBurn: estimateWorkoutKcal({
@@ -671,109 +861,205 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
         sensations: ['Registro Apple Watch'],
         notes: mNotes.trim(),
         source: 'manual',
-      });
-
-      setMDistance('');
-      setMDuration('');
-      setMCadence('');
-      setMHr('');
-      setMSplits('');
-      setMNotes('');
-      onToast(`Carrera de ${dist.toFixed(2)} km guardada (${formatPace(pace)})`);
-    } finally {
-      setSavingManual(false);
-    }
+      },
+      subtitle: `${dist.toFixed(2)} km · ${formatPace(pace)} · ${durMin} min`,
+      toastMsg: `Carrera de ${dist.toFixed(2)} km guardada (${formatPace(pace)})`,
+      onAfterSave: () => {
+        setMDistance('');
+        setMDuration('');
+        setMCadence('');
+        setMHr('');
+        setMSplits('');
+        setMNotes('');
+        setSavingManual(false);
+      },
+    });
   };
 
   const gpsLivePace = gpsDistanceKm > 0.05 ? calculatePaceSecPerKm(gpsDistanceKm, gpsElapsedSec) : 0;
+  const gpsInstantPace = gpsRollingPaceSec > 0 ? gpsRollingPaceSec : gpsLivePace;
+  const gpsSpeedKmh = computeSpeedKmh(gpsDistanceKm, gpsElapsedSec);
+  const gpsTargetPct = computeTargetProgressPct(gpsDistanceKm, plan.targetDistanceKm);
+  const gpsRemainingKm = Math.max(0, Number((plan.targetDistanceKm - gpsDistanceKm).toFixed(2)));
+  const gpsEstimatedKcal =
+    gpsElapsedSec === 0 && gpsDistanceKm === 0
+      ? 0
+      : estimateWorkoutKcal({
+          modality: 'run',
+          weightKg: currentWeightKg,
+          durationMin: Math.max(0, gpsElapsedSec / 60),
+          distanceKm: gpsDistanceKm,
+        });
+  const gpsSignal = classifyGpsAccuracy(gpsAccuracyM, gpsActive);
+
+  if (guidedMode) {
+    return (
+      <>
+        <RunGuidedPlayer
+          plan={plan}
+          initialStepIdx={guidedInitialStep}
+          soundEnabled={soundEnabled}
+          voiceEnabled={voiceEnabled}
+          onToggleVoice={() => {
+            const next = !voiceEnabled;
+            setVoiceEnabled(next);
+            if (!next) stopCoachSpeech();
+            else announceVoice('Coach de voz activado.', 'steady');
+          }}
+          onExit={() => setGuidedMode(false)}
+          onOpenLiveRunTool={(targetTool) => {
+            setGuidedMode(false);
+            setToolMode(targetTool);
+          }}
+          onToast={onToast}
+        />
+        <WorkoutStartCountdownModal
+          open={Boolean(pendingCountdown)}
+          workoutTitle={pendingCountdown?.title || ''}
+          subtitle={pendingCountdown?.subtitle}
+          soundEnabled={soundEnabled}
+          voiceEnabled={voiceEnabled}
+          accent="emerald"
+          onComplete={handleCountdownComplete}
+          onCancel={() => setPendingCountdown(null)}
+        />
+      </>
+    );
+  }
 
   return (
-    <div className="space-y-6">
-      {/* Header + 3-Day Running Plan Selector */}
-      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-        <div>
-          <p className="text-xs font-medium text-slate-400">
-            Antiguo Cauce del Río Turia · Objetivo 1.000 m &lt; 3:20
-          </p>
-          <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-white mt-1">
-            Carrera & Series Turia
-          </h1>
-        </div>
-
-        <div className="inline-grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#111927] border border-[#223047]">
-          {(['lunes', 'miercoles', 'viernes'] as RunDayId[]).map((dayId) => {
-            const active = selectedRunDay === dayId;
-            const p = runPlans[dayId];
-            const shortLabel =
-              dayId === 'lunes'
-                ? `Lun · ${p.targetDistanceKm} km`
-                : dayId === 'miercoles'
-                ? p.isInterval
-                  ? `Mié · ${p.intervalReps || 6}×${p.intervalDistanceM || 400}m`
-                  : `Mié · ${p.targetDistanceKm} km`
-                : `Vie · ${p.targetDistanceKm} km`;
-            return (
-              <button
-                key={dayId}
-                type="button"
-                onClick={() => onSelectRunDay(dayId)}
-                className={`min-h-[42px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-emerald-400 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                {shortLabel}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
+    <div className="space-y-5">
       {/* Two-Column Main Split on Desktop */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Column: Selected Session Plan */}
-        <section className="lg:col-span-5 rounded-2xl bg-[#111927] border border-[#223047] p-5 sm:p-6 space-y-5">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <p className="text-xs font-semibold text-emerald-400">
-                {plan.dayLabel} · {plan.targetPaceLabel}
-              </p>
-              <h2 className="font-display text-2xl font-bold text-white mt-1">{plan.title}</h2>
-              <p className="text-sm text-slate-300 mt-1.5 leading-relaxed">{plan.subtitle}</p>
+        {/* Left Column: Selected Session Plan + 4-Phase Guided Blueprint */}
+        <section className="lg:col-span-5 rounded-2xl bg-[#111927] border border-[#223047] overflow-hidden">
+          <div className="relative h-36 w-full overflow-hidden border-b border-[#223047]">
+            <img
+              src={runTrackImg}
+              alt={`${plan.title} en ${plan.location}`}
+              className="w-full h-full object-cover"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#111927] via-[#111927]/55 to-transparent" />
+            <div className="absolute top-3 right-3">
+              <button
+                type="button"
+                data-testid="edit-weekly-day-btn"
+                onClick={() => {
+                  if (onRequestEditWeeklyDay) {
+                    onRequestEditWeeklyDay();
+                  } else {
+                    setEditingRun(true);
+                  }
+                }}
+                aria-label={`Editar sesión de ${plan.dayLabel}`}
+                className="min-h-[36px] px-3 rounded-xl bg-[#090e17]/85 backdrop-blur border border-[#223047] text-slate-200 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5 text-emerald-400" />
+                Editar
+              </button>
             </div>
+            <div className="absolute bottom-3 left-4 right-4">
+              <p className="text-xs font-bold text-emerald-300">
+                {plan.dayLabel}
+                {weeklyDayPlan?.horario ? ` · ${weeklyDayPlan.horario}` : ''} · {plan.targetPaceLabel}
+              </p>
+              <h2 className="font-display text-2xl font-bold text-white leading-tight mt-0.5">
+                {plan.title}
+              </h2>
+            </div>
+          </div>
+
+          <div className="p-5 space-y-5">
+            <div className="space-y-2">
+              <p className="text-xs font-medium text-sky-300 inline-flex items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5 shrink-0" />
+                <span>{plan.location}</span>
+              </p>
+              {weeklyDayPlan?.descripcion ? (
+                <div
+                  data-testid={`weekly-run-detail-${selectedRunDay}`}
+                  className="rounded-xl bg-[#090e17]/80 border border-[#223047] p-3.5 space-y-1.5 text-xs sm:text-sm text-slate-200 leading-relaxed"
+                >
+                  {weeklyDayPlan.descripcion
+                    .split(/\n+/)
+                    .map((l) => l.trim())
+                    .filter(Boolean)
+                    .map((line, i) => (
+                      <p key={i}>{line}</p>
+                    ))}
+                </div>
+              ) : (
+                <p className="text-sm text-slate-300 leading-relaxed">{plan.subtitle}</p>
+              )}
+            </div>
+
             <button
               type="button"
-              onClick={() => setEditingRun(true)}
-              aria-label={`Editar sesión de ${plan.dayLabel}`}
-              className="min-h-[38px] px-3 rounded-xl bg-[#172234] border border-[#223047] text-slate-200 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              onClick={() => handleStartGuidedRun(0)}
+              className="w-full min-h-[50px] rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
-              <Pencil className="w-3.5 h-3.5 text-emerald-400" />
-              Editar
+              <Play className="w-4 h-4 fill-current" />
+              Iniciar entrenamiento guiado ({guidedSteps.length} pasos)
             </button>
-          </div>
 
-          <div className="space-y-2.5 border-t border-[#223047] pt-4">
-            <h3 className="text-xs font-semibold text-slate-400">Estructura de la sesión</h3>
-            <ol className="space-y-2">
-              {plan.structure.map((line, i) => (
-                <li key={i} className="flex items-start gap-2.5 text-sm text-slate-200 leading-relaxed">
-                  <span className="font-mono-num text-xs font-bold text-emerald-400 mt-0.5">
-                    0{i + 1}.
-                  </span>
-                  <span>{line}</span>
-                </li>
-              ))}
-            </ol>
-          </div>
+            {/* 4-Phase Visual Preview: Calentamiento, Estiramiento, Entrene, Enfriamiento */}
+            <div className="space-y-3 border-t border-[#223047] pt-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                  Calentamiento · Estiramiento · Entrene · Enfriamiento
+                </h3>
+              </div>
 
-          <div className="space-y-2 border-t border-[#223047] pt-4">
-            <h3 className="text-xs font-semibold text-slate-400">Claves de ejecución</h3>
-            <ul className="space-y-1.5 text-xs text-slate-300 leading-relaxed">
-              {plan.cues.map((c, i) => (
-                <li key={i}>• {c}</li>
-              ))}
-            </ul>
+              <div className="space-y-3">
+                {guidedPhaseGroups.map((group) => (
+                  <div key={group.key} className="space-y-1.5">
+                    <p
+                      className={`text-[11px] font-bold uppercase tracking-wider ${
+                        group.tone === 'amber'
+                          ? 'text-amber-300'
+                          : group.tone === 'emerald'
+                          ? 'text-emerald-300'
+                          : 'text-sky-300'
+                      }`}
+                    >
+                      {group.label}
+                    </p>
+                    <div className="space-y-1.5">
+                      {group.items.map(({ step: st, index }) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => handleStartGuidedRun(index)}
+                          className="w-full text-left rounded-xl bg-[#090e17] border border-[#223047] hover:border-emerald-400/60 p-2.5 flex items-center gap-3 transition-colors cursor-pointer group"
+                        >
+                          <div className="w-16 h-12 rounded-lg bg-[#111927] border border-[#223047] p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
+                            <ExerciseSvg name={st.svg} compact />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-bold text-white truncate group-hover:text-emerald-300 transition-colors">
+                              {st.title}
+                            </div>
+                            <div className="text-[11px] font-mono-num text-emerald-300 mt-0.5">
+                              {st.metrics[0]?.[0]} · {st.metrics[0]?.[1]}
+                            </div>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-emerald-300 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2 border-t border-[#223047] pt-4">
+              <h3 className="text-xs font-semibold text-slate-400">Claves de ejecución</h3>
+              <ul className="space-y-1.5 text-xs text-slate-300 leading-relaxed">
+                {plan.cues.map((c, i) => (
+                  <li key={i}>• {c}</li>
+                ))}
+              </ul>
+            </div>
           </div>
         </section>
 
@@ -1146,59 +1432,161 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
             </div>
           )}
 
-          {/* TOOL 3: LIVE GPS ARMBAND MODE */}
+          {/* TOOL 3: UPGRADED LIVE GPS ARMBAND COCKPIT */}
           {toolMode === 'gps' && (
-            <div className="space-y-5">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h3 className="font-display text-xl font-bold text-white">
-                    Modo Brazalete · GPS en Vivo
-                  </h3>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Diseñado para llevar el iPhone en el brazalete con pantalla activa. En iOS, bloquear la pantalla pausa el GPS del navegador.
-                  </p>
+            <div className="space-y-4">
+              {/* Top Bar: Signal Quality + WakeLock + Fullscreen Armband */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5">
+                  <div
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-semibold ${
+                      gpsSignal.quality === 'excellent' || gpsSignal.quality === 'good'
+                        ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-300'
+                        : gpsSignal.quality === 'fair'
+                        ? 'bg-sky-500/10 border-sky-400/40 text-sky-300'
+                        : gpsSignal.quality === 'weak'
+                        ? 'bg-amber-500/10 border-amber-400/40 text-amber-300'
+                        : 'bg-[#090e17] border-[#223047] text-slate-300'
+                    }`}
+                  >
+                    <span className="inline-flex items-end gap-0.5 h-3.5" aria-hidden="true">
+                      {[1, 2, 3, 4].map((bar) => (
+                        <span
+                          key={bar}
+                          className={`w-1 rounded-sm transition-colors ${
+                            bar <= gpsSignal.bars ? 'bg-current' : 'bg-slate-700'
+                          }`}
+                          style={{ height: `${bar * 25}%` }}
+                        />
+                      ))}
+                    </span>
+                    <span>{gpsSignal.label}</span>
+                    <span className="font-mono-num text-[11px] opacity-80">{gpsSignal.detail}</span>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleToggleWakeLock}
-                  className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                    wakeLockActive
-                      ? 'bg-amber-500/15 border-amber-400 text-amber-300'
-                      : 'bg-[#090e17] border-[#223047] text-slate-300'
-                  }`}
-                >
-                  <Sun className="w-3.5 h-3.5" />
-                  {wakeLockActive ? 'Pantalla fija' : 'Mantener encendida'}
-                </button>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleWakeLock}
+                    className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                      wakeLockActive
+                        ? 'bg-amber-500/15 border-amber-400 text-amber-300'
+                        : 'bg-[#090e17] border-[#223047] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Sun className="w-3.5 h-3.5" />
+                    {wakeLockActive ? 'Pantalla fija' : 'Pantalla activa'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setArmbandFullscreen(true)}
+                    className="min-h-[38px] px-3 rounded-xl bg-[#090e17] border border-[#223047] hover:border-emerald-400/60 text-xs font-semibold text-slate-200 hover:text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5 text-emerald-400" />
+                    Modo Brazalete
+                  </button>
+                </div>
               </div>
 
-              <div className="rounded-2xl bg-[#090e17] border border-[#223047] p-5 grid grid-cols-3 gap-3 text-center">
-                <div>
-                  <div className="font-mono-num text-2xl sm:text-3xl font-bold text-white">
-                    {formatClock(gpsElapsedSec)}
+              {/* Hero Telemetry Cockpit */}
+              <div className="rounded-2xl bg-[#080d16] border border-[#223047] p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-400">
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          gpsActive ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'
+                        }`}
+                      />
+                      <span>
+                        {gpsActive ? 'Registrando GPS en vivo' : gpsElapsedSec > 0 ? 'Carrera en pausa' : `Objetivo · ${plan.targetPaceLabel}`}
+                      </span>
+                    </div>
+                    <div className="flex items-baseline gap-2 mt-1">
+                      <span className="font-mono-num text-5xl sm:text-6xl font-bold tracking-tight text-emerald-400 leading-none">
+                        {gpsDistanceKm.toFixed(2)}
+                      </span>
+                      <span className="text-lg font-semibold text-slate-400">
+                        / {plan.targetDistanceKm} km
+                      </span>
+                    </div>
                   </div>
-                  <div className="text-xs text-slate-400 mt-1">Tiempo</div>
+                  <div className="sm:text-right">
+                    <div className="text-[11px] uppercase tracking-wider font-semibold text-slate-400">
+                      Tiempo total
+                    </div>
+                    <div className="font-mono-num text-3xl sm:text-4xl font-bold text-white leading-tight">
+                      {formatClock(gpsElapsedSec)}
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <div className="font-mono-num text-2xl sm:text-3xl font-bold text-emerald-400">
-                    {gpsDistanceKm.toFixed(2)}
+
+                {/* Progress bar toward target distance */}
+                <div className="space-y-1.5">
+                  <div className="h-2.5 w-full rounded-full bg-[#152033] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-sky-400 transition-all duration-500"
+                      style={{ width: `${gpsTargetPct}%` }}
+                    />
                   </div>
-                  <div className="text-xs text-slate-400 mt-1">km</div>
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono-num">
+                    <span>{gpsTargetPct}% completado</span>
+                    <span>
+                      {gpsRemainingKm > 0
+                        ? `Faltan ${gpsRemainingKm.toFixed(2)} km`
+                        : 'Objetivo de distancia alcanzado'}
+                    </span>
+                  </div>
                 </div>
-                <div>
-                  <div className="font-mono-num text-2xl sm:text-3xl font-bold text-sky-400">
-                    {gpsLivePace > 0 ? formatPace(gpsLivePace).replace('/km', '') : '—'}
+
+                {/* 4-Metric Secondary Grid */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                  <div className="rounded-xl bg-[#111927] border border-[#223047] p-3">
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                      <Activity className="w-3.5 h-3.5 text-sky-400" />
+                      <span>Ritmo actual</span>
+                    </div>
+                    <div className="font-mono-num text-xl font-bold text-sky-300 mt-1">
+                      {gpsInstantPace > 0 ? formatPace(gpsInstantPace).replace('/km', '') : '—'}
+                    </div>
+                    <div className="text-[10px] text-slate-500">min/km</div>
                   </div>
-                  <div className="text-xs text-slate-400 mt-1">Ritmo /km</div>
+
+                  <div className="rounded-xl bg-[#111927] border border-[#223047] p-3">
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                      <Timer className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Ritmo medio</span>
+                    </div>
+                    <div className="font-mono-num text-xl font-bold text-white mt-1">
+                      {gpsLivePace > 0 ? formatPace(gpsLivePace).replace('/km', '') : '—'}
+                    </div>
+                    <div className="text-[10px] text-slate-500">min/km</div>
+                  </div>
+
+                  <div className="rounded-xl bg-[#111927] border border-[#223047] p-3">
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                      <Gauge className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Velocidad</span>
+                    </div>
+                    <div className="font-mono-num text-xl font-bold text-white mt-1">
+                      {gpsSpeedKmh > 0 ? gpsSpeedKmh.toFixed(1) : '0.0'}
+                    </div>
+                    <div className="text-[10px] text-slate-500">km/h</div>
+                  </div>
+
+                  <div className="rounded-xl bg-[#111927] border border-[#223047] p-3">
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                      <Flame className="w-3.5 h-3.5 text-rose-400" />
+                      <span>Gasto est.</span>
+                    </div>
+                    <div className="font-mono-num text-xl font-bold text-white mt-1">
+                      {gpsEstimatedKcal}
+                    </div>
+                    <div className="text-[10px] text-slate-500">kcal</div>
+                  </div>
                 </div>
               </div>
-
-              {gpsAccuracyM !== null && (
-                <p className="text-xs text-slate-400 flex items-center gap-1.5">
-                  <MapPin className="w-3.5 h-3.5 text-emerald-400" />
-                  Precisión GPS actual: ±{gpsAccuracyM} m
-                </p>
-              )}
 
               {gpsError && (
                 <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 p-3 text-xs text-amber-200">
@@ -1206,12 +1594,13 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                 </div>
               )}
 
+              {/* Action Controls */}
               <div className="flex flex-wrap gap-2.5">
                 {!gpsActive ? (
                   <button
                     type="button"
                     onClick={handleStartGps}
-                    className="flex-1 min-h-[48px] rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                    className="flex-1 min-h-[50px] rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
                   >
                     <Play className="w-4 h-4" />
                     {gpsElapsedSec > 0 ? 'Reanudar GPS' : 'Iniciar carrera GPS'}
@@ -1221,36 +1610,90 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={handlePauseGps}
-                      className="flex-1 min-h-[48px] rounded-xl bg-amber-400 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                      className="flex-1 min-h-[50px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
                     >
                       <Pause className="w-4 h-4" /> Pausar
                     </button>
                     <button
                       type="button"
                       onClick={handleManualGpsLap}
-                      className="min-h-[48px] px-4 rounded-xl bg-[#172234] border border-[#223047] text-white font-semibold text-sm cursor-pointer"
+                      className="min-h-[50px] px-4 rounded-xl bg-[#172234] border border-[#223047] hover:border-sky-400/60 text-white font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer"
                     >
-                      + Parcial
+                      <Flag className="w-4 h-4 text-sky-400" /> + Parcial
                     </button>
                   </>
                 )}
 
                 {gpsElapsedSec > 0 && !gpsActive && (
-                  <button
-                    type="button"
-                    onClick={handleFinishGpsRun}
-                    className="min-h-[48px] px-5 rounded-xl bg-sky-400 text-slate-950 font-bold text-sm cursor-pointer"
-                  >
-                    Finalizar y guardar
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleFinishGpsRun}
+                      className="min-h-[50px] px-5 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-sm inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Check className="w-4 h-4" /> Finalizar y guardar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResetGps}
+                      aria-label="Reiniciar carrera GPS"
+                      className="min-h-[50px] px-4 rounded-xl bg-[#172234] border border-[#223047] text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                    </button>
+                  </>
                 )}
               </div>
 
-              {gpsSplits.length > 0 && (
-                <p className="text-xs font-mono-num text-slate-300">
-                  Parciales registrados: {gpsSplits.join(' · ')}
-                </p>
+              {/* Structured Split Cards */}
+              {gpsSplitEntries.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-300">
+                      Parciales por kilómetro ({gpsSplitEntries.length})
+                    </span>
+                    <span className="text-slate-400 font-mono-num">
+                      Último: {gpsSplitEntries[gpsSplitEntries.length - 1].label}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {gpsSplitEntries.map((entry) => (
+                      <div
+                        key={entry.kmNumber}
+                        className="rounded-xl bg-[#090e17] border border-[#223047] p-3 flex items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div className="text-[11px] text-slate-400">
+                            Km {entry.kmNumber}
+                          </div>
+                          <div className="font-mono-num text-base font-bold text-white">
+                            {entry.label}
+                          </div>
+                        </div>
+                        <span
+                          className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${
+                            entry.status === 'faster'
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : entry.status === 'slower'
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'bg-sky-500/15 text-sky-300'
+                          }`}
+                        >
+                          {entry.status === 'faster'
+                            ? 'Rápido'
+                            : entry.status === 'slower'
+                            ? 'Más lento'
+                            : 'Estable'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
+
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Consejo brazalete iPhone: activa <strong className="text-slate-300">Pantalla activa</strong> o abre <strong className="text-slate-300">Modo Brazalete</strong> con dígitos grandes para leer el ritmo de un vistazo sin bloquear el GPS de iOS.
+              </p>
             </div>
           )}
 
@@ -1427,7 +1870,7 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
         </section>
       </div>
 
-      {editingRun && (
+      {editingRun && (selectedRunDay === 'lunes' || selectedRunDay === 'miercoles' || selectedRunDay === 'viernes') && (
         <RunPlanEditorModal
           plan={plan}
           onSave={async (nextPlan) => {
@@ -1441,6 +1884,152 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
           onClose={() => setEditingRun(false)}
         />
       )}
+
+      {/* Fullscreen High-Contrast Outdoor Armband HUD */}
+      {armbandFullscreen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Modo Brazalete GPS en pantalla completa"
+          className="fixed inset-0 z-[60] bg-[#03060c] text-white flex flex-col justify-between p-5 sm:p-8"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-bold uppercase tracking-widest text-emerald-400">
+                Modo Brazalete · {plan.dayLabel}
+              </div>
+              <div className="text-sm text-slate-400 mt-0.5">
+                {gpsSignal.label} · {gpsSignal.detail}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setArmbandFullscreen(false)}
+              className="min-h-[44px] px-4 rounded-xl bg-[#111927] border border-[#223047] text-slate-200 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Minimize2 className="w-4 h-4" /> Salir
+            </button>
+          </div>
+
+          <div className="max-w-xl w-full mx-auto space-y-6 text-center">
+            <div>
+              <div className="text-xs uppercase tracking-widest text-slate-400">Distancia</div>
+              <div className="font-mono-num text-7xl sm:text-8xl font-black text-emerald-400 tracking-tight leading-none mt-1">
+                {gpsDistanceKm.toFixed(2)}
+                <span className="text-2xl sm:text-3xl font-bold text-slate-400 ml-2">km</span>
+              </div>
+              <div className="mt-3 h-2.5 w-full rounded-full bg-[#152033] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-emerald-400 transition-all duration-500"
+                  style={{ width: `${gpsTargetPct}%` }}
+                />
+              </div>
+              <div className="text-xs font-mono-num text-slate-400 mt-1.5">
+                Objetivo {plan.targetDistanceKm} km · {gpsTargetPct}%
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4">
+              <div className="rounded-2xl bg-[#0b1220] border border-[#223047] p-4">
+                <div className="text-xs uppercase tracking-wider text-slate-400">Tiempo</div>
+                <div className="font-mono-num text-4xl sm:text-5xl font-bold text-white mt-1">
+                  {formatClock(gpsElapsedSec)}
+                </div>
+              </div>
+              <div className="rounded-2xl bg-[#0b1220] border border-[#223047] p-4">
+                <div className="text-xs uppercase tracking-wider text-slate-400">Ritmo /km</div>
+                <div className="font-mono-num text-4xl sm:text-5xl font-bold text-sky-400 mt-1">
+                  {gpsInstantPace > 0 ? formatPace(gpsInstantPace).replace('/km', '') : '—'}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="max-w-xl w-full mx-auto grid grid-cols-2 gap-3">
+            {!gpsActive ? (
+              <button
+                type="button"
+                onClick={handleStartGps}
+                className="col-span-2 min-h-[60px] rounded-2xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-black text-base inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Play className="w-5 h-5" />
+                {gpsElapsedSec > 0 ? 'Reanudar GPS' : 'Iniciar carrera GPS'}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handlePauseGps}
+                  className="min-h-[60px] rounded-2xl bg-amber-400 text-slate-950 font-black text-base inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Pause className="w-5 h-5" /> Pausar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleManualGpsLap}
+                  className="min-h-[60px] rounded-2xl bg-[#162236] border border-[#2a3b57] text-white font-bold text-base inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Flag className="w-5 h-5 text-sky-400" /> + Parcial
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={handleSpeakCurrentPaceNow}
+              className="min-h-[50px] rounded-2xl bg-[#111927] border border-[#223047] text-sky-300 font-semibold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Volume2 className="w-4 h-4" /> Leer ritmo
+            </button>
+            {gpsElapsedSec > 0 && !gpsActive ? (
+              <button
+                type="button"
+                onClick={handleFinishGpsRun}
+                className="min-h-[50px] rounded-2xl bg-sky-400 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Check className="w-4 h-4" /> Guardar
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleToggleWakeLock}
+                className={`min-h-[50px] rounded-2xl border text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer ${
+                  wakeLockActive
+                    ? 'bg-amber-500/15 border-amber-400 text-amber-300'
+                    : 'bg-[#111927] border-[#223047] text-slate-300'
+                }`}
+              >
+                <Sun className="w-4 h-4" /> {wakeLockActive ? 'Pantalla fija' : 'Mantener ON'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Universal PREPARADO · 3 · 2 · 1 · ¡YA! Workout Start Countdown */}
+      <WorkoutStartCountdownModal
+        open={Boolean(pendingCountdown)}
+        workoutTitle={pendingCountdown?.title || ''}
+        subtitle={pendingCountdown?.subtitle}
+        soundEnabled={soundEnabled}
+        voiceEnabled={voiceEnabled}
+        accent="emerald"
+        onComplete={handleCountdownComplete}
+        onCancel={() => setPendingCountdown(null)}
+      />
+
+      {/* Mandatory Post-Workout Shoulder & Lumbar Check-in before sending report to Raúl */}
+      <PostWorkoutCheckInModal
+        open={Boolean(pendingCheckIn)}
+        workoutTitle={pendingCheckIn?.draft.title || plan.title}
+        subtitle={pendingCheckIn?.subtitle}
+        initialShoulder={pendingCheckIn?.draft.shoulderStatus || 'ok'}
+        initialLumbar={pendingCheckIn?.draft.lumbarStatus || 'ok'}
+        initialRpe={pendingCheckIn?.draft.effortRpe || 7}
+        saving={confirmingCheckIn}
+        onConfirm={(res) => void handleConfirmRunCheckIn(res)}
+        onCancel={() => setPendingCheckIn(null)}
+      />
     </div>
   );
 };

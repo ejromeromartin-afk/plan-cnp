@@ -1,0 +1,694 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBoundedStringList(arr, maxLen, maxItemLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= maxItemLen));
+    }
+
+    // Validation Blueprint: AthleteProfile
+    function isValidAthleteProfile(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && data.target1000mSec is number
+        && data.target1000mSec >= 120 && data.target1000mSec <= 600
+        && data.targetPullups is number
+        && data.targetPullups >= 1 && data.targetPullups <= 100
+        && data.currentPullupsMax is number
+        && data.currentPullupsMax >= 0 && data.currentPullupsMax <= 100
+        && data.currentWeightKg is number
+        && data.currentWeightKg >= 35 && data.currentWeightKg <= 200
+        && data.targetWeightKg is number
+        && data.targetWeightKg >= 35 && data.targetWeightKg <= 200
+        && data.targetKcal is number
+        && data.targetKcal >= 1000 && data.targetKcal <= 6000
+        && data.targetProteinG is number
+        && data.targetProteinG >= 40 && data.targetProteinG <= 400
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: WorkoutLog
+    function isValidWorkoutLog(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.date is string
+        && data.date.size() == 10
+        && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.dayKey in ['lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado', 'domingo']
+        && data.modality in ['strength', 'run', 'recovery']
+        && data.title is string
+        && data.title.size() >= 1 && data.title.size() <= 120
+        && data.location is string
+        && data.location.size() <= 120
+        && data.durationMin is number
+        && data.durationMin >= 0 && data.durationMin <= 600
+        && data.estimatedKcalBurn is number
+        && data.estimatedKcalBurn >= 0 && data.estimatedKcalBurn <= 5000
+        && data.distanceKm is number
+        && data.distanceKm >= 0 && data.distanceKm <= 100
+        && data.avgPaceSecPerKm is number
+        && data.avgPaceSecPerKm >= 0 && data.avgPaceSecPerKm <= 1800
+        && data.cadenceSpm is number
+        && data.cadenceSpm >= 0 && data.cadenceSpm <= 260
+        && data.avgHr is number
+        && data.avgHr >= 0 && data.avgHr <= 230
+        && isBoundedStringList(data.splits, 30, 40)
+        && data.pullupsTotal is number
+        && data.pullupsTotal >= 0 && data.pullupsTotal <= 500
+        && data.totalSets is number
+        && data.totalSets >= 0 && data.totalSets <= 200
+        && data.effortRpe is number
+        && data.effortRpe >= 1 && data.effortRpe <= 10
+        && data.shoulderStatus in ['ok', 'caution', 'pain']
+        && data.lumbarStatus in ['ok', 'caution', 'pain']
+        && isBoundedStringList(data.sensations, 10, 40)
+        && data.notes is string
+        && data.notes.size() <= 600
+        && data.source in ['guided', 'gps', 'apple_watch_import', 'manual', 'seed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: StrengthExerciseRecord
+    function isValidStrengthRecord(data, userId, exerciseId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.exerciseId is string
+        && data.exerciseId == exerciseId
+        && data.exerciseId.size() >= 1 && data.exerciseId.size() <= 64
+        && data.exerciseId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.lastWeightKg is number
+        && data.lastWeightKg >= 0 && data.lastWeightKg <= 500
+        && data.lastReps is number
+        && data.lastReps >= 0 && data.lastReps <= 200
+        && data.bestWeightKg is number
+        && data.bestWeightKg >= 0 && data.bestWeightKg <= 500
+        && data.bestReps is number
+        && data.bestReps >= 0 && data.bestReps <= 200
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: BodyWeightEntry
+    function isValidBodyWeight(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.date is string
+        && data.date.size() == 10
+        && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.weightKg is number
+        && data.weightKg >= 35 && data.weightKg <= 200
+        && data.note is string
+        && data.note.size() <= 200
+        && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: CustomStrengthPlan
+    function isValidStrengthPlan(data, userId, dayId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.dayId is string
+        && data.dayId == dayId
+        && data.dayId in ['martes', 'jueves']
+        && data.name is string
+        && data.name.size() >= 1 && data.name.size() <= 100
+        && data.shortName is string
+        && data.shortName.size() >= 1 && data.shortName.size() <= 60
+        && data.subtitle is string
+        && data.subtitle.size() <= 240
+        && data.location is string
+        && data.location.size() <= 120
+        && data.duration is string
+        && data.duration.size() <= 40
+        && isBoundedStringList(data.highlights, 6, 80)
+        && data.steps is list
+        && data.steps.size() >= 1 && data.steps.size() <= 25
+        && data.steps[0] is map
+        && data.steps[0].id is string
+        && data.steps[0].id.size() >= 1 && data.steps[0].id.size() <= 64
+        && data.steps[0].title is string
+        && data.steps[0].title.size() >= 1 && data.steps[0].title.size() <= 120
+        && data.steps[0].type in ['drill', 'timed', 'timed_sides', 'sets', 'circuit']
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: CustomRunPlan
+    function isValidRunPlan(data, userId, dayId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.dayId is string
+        && data.dayId == dayId
+        && data.dayId in ['lunes', 'miercoles', 'viernes']
+        && data.title is string
+        && data.title.size() >= 1 && data.title.size() <= 100
+        && data.subtitle is string
+        && data.subtitle.size() <= 240
+        && data.location is string
+        && data.location.size() <= 120
+        && data.targetDistanceKm is number
+        && data.targetDistanceKm >= 0.2 && data.targetDistanceKm <= 50
+        && data.targetPaceLabel is string
+        && data.targetPaceLabel.size() <= 60
+        && data.structure is list
+        && data.structure.size() >= 1 && data.structure.size() <= 10
+        && data.structure[0] is string && data.structure[0].size() <= 240
+        && isBoundedStringList(data.cues, 10, 240)
+        && data.isInterval is bool
+        && data.intervalReps is number
+        && data.intervalReps >= 0 && data.intervalReps <= 30
+        && data.intervalDistanceM is number
+        && data.intervalDistanceM >= 0 && data.intervalDistanceM <= 5000
+        && data.intervalTargetSecMin is number
+        && data.intervalTargetSecMin >= 0 && data.intervalTargetSecMin <= 3600
+        && data.intervalTargetSecMax is number
+        && data.intervalTargetSecMax >= 0 && data.intervalTargetSecMax <= 3600
+        && data.intervalRestSec is number
+        && data.intervalRestSec >= 0 && data.intervalRestSec <= 600
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: NutritionState
+    function isValidNutritionState(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.completedMeals is map
+        && data.completedMeals.size() <= 40
+        && data.mealVariants is map
+        && data.mealVariants.size() <= 40
+        && data.extraMeals is map
+        && data.extraMeals.size() <= 10
+        && data.supplements is map
+        && data.supplements.size() <= 60
+        && data.inventoryChecked is map
+        && data.inventoryChecked.size() <= 120
+        && data.customInventory is list
+        && data.customInventory.size() <= 80
+        && (data.customInventory.size() == 0
+          || (data.customInventory[0] is map
+            && data.customInventory[0].name is string
+            && data.customInventory[0].name.size() >= 1
+            && data.customInventory[0].name.size() <= 120
+            && data.customInventory[0].qty is string
+            && data.customInventory[0].qty.size() <= 40
+            && data.customInventory[0].cat is string
+            && data.customInventory[0].cat.size() <= 40))
+        && data.scanHistory is list
+        && data.scanHistory.size() <= 30
+        && (data.scanHistory.size() == 0
+          || (data.scanHistory[0] is map
+            && data.scanHistory[0].name is string
+            && data.scanHistory[0].name.size() >= 1
+            && data.scanHistory[0].name.size() <= 120
+            && data.scanHistory[0].kcal is number
+            && data.scanHistory[0].prot is number))
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: StudyState
+    function isValidStudyState(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.cutoff is number
+        && data.cutoff >= 1 && data.cutoff <= 10
+        && data.wrongMap is map
+        && data.wrongMap.size() <= 1000
+        && data.favMap is map
+        && data.favMap.size() <= 1000
+        && data.qStats is map
+        && data.qStats.size() <= 1500
+        && data.deletedQMap is map
+        && data.deletedQMap.size() <= 500
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: StudyQuestion
+    function isValidStudyQuestion(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.tema is number
+        && data.tema >= 1 && data.tema <= 45
+        && data.bloque in ['A', 'B', 'C']
+        && data.enunciado is string
+        && data.enunciado.size() >= 5 && data.enunciado.size() <= 1000
+        && data.opciones is list
+        && data.opciones.size() == 3
+        && data.opciones[0] is string && data.opciones[0].size() >= 1 && data.opciones[0].size() <= 400
+        && data.opciones[1] is string && data.opciones[1].size() >= 1 && data.opciones[1].size() <= 400
+        && data.opciones[2] is string && data.opciones[2].size() >= 1 && data.opciones[2].size() <= 400
+        && data.correcta is number
+        && data.correcta >= 0 && data.correcta <= 2
+        && data.ref is string
+        && data.ref.size() <= 160
+        && data.exp is string
+        && data.exp.size() <= 1200
+        && data.fuente is string
+        && data.fuente.size() >= 1 && data.fuente.size() <= 80
+        && data.ts is number
+        && data.ts >= 0
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: StudyHistoryRecord
+    function isValidStudyHistoryRecord(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.date is string
+        && data.date.size() >= 4 && data.date.size() <= 40
+        && data.label is string
+        && data.label.size() >= 1 && data.label.size() <= 160
+        && data.mode in ['simulacro', 'estudio']
+        && data.total is number
+        && data.total >= 1 && data.total <= 500
+        && data.correct is number
+        && data.correct >= 0 && data.correct <= 500
+        && data.wrong is number
+        && data.wrong >= 0 && data.wrong <= 500
+        && data.blank is number
+        && data.blank >= 0 && data.blank <= 500
+        && data.score is number
+        && data.score >= 0 && data.score <= 10
+        && data.scoreNoDudas is number
+        && data.scoreNoDudas >= 0 && data.scoreNoDudas <= 10
+        && data.dudaCount is number
+        && data.dudaCount >= 0 && data.dudaCount <= 500
+        && data.dudaRight is number
+        && data.dudaRight >= 0 && data.dudaRight <= 500
+        && data.dudaWrong is number
+        && data.dudaWrong >= 0 && data.dudaWrong <= 500
+        && data.timeSpent is number
+        && data.timeSpent >= 0 && data.timeSpent <= 36000
+        && data.blockStats is map
+        && data.blockStats.size() <= 5
+        && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: WeeklySchedule
+    function isValidWeeklySchedule(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.days is map
+        && data.days.size() <= 7
+        && data.aiSummary is string
+        && data.aiSummary.size() <= 1500
+        && data.dailyHistory is map
+        && data.dailyHistory.size() <= 90
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: CoachSnapshot (zero-PII trainer read-only snapshot)
+    function isValidCoachSnapshot(data, shareCode) {
+      return data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.shareCode is string
+        && data.shareCode == shareCode
+        && data.shareCode.size() >= 16 && data.shareCode.size() <= 64
+        && isValidId(data.shareCode)
+        && data.athleteName is string
+        && data.athleteName.size() >= 1 && data.athleteName.size() <= 80
+        && data.target1000mSec is number
+        && data.target1000mSec >= 120 && data.target1000mSec <= 600
+        && data.projected1000mSec is number
+        && data.projected1000mSec >= 120 && data.projected1000mSec <= 600
+        && data.currentPullupsMax is number
+        && data.currentPullupsMax >= 0 && data.currentPullupsMax <= 100
+        && data.targetPullups is number
+        && data.targetPullups >= 1 && data.targetPullups <= 100
+        && data.currentWeightKg is number
+        && data.currentWeightKg >= 35 && data.currentWeightKg <= 200
+        && data.targetWeightKg is number
+        && data.targetWeightKg >= 35 && data.targetWeightKg <= 200
+        && data.todayKcal is number
+        && data.todayKcal >= 0 && data.todayKcal <= 10000
+        && data.targetKcal is number
+        && data.targetKcal >= 1000 && data.targetKcal <= 6000
+        && data.todayProt is number
+        && data.todayProt >= 0 && data.todayProt <= 600
+        && data.targetProt is number
+        && data.targetProt >= 40 && data.targetProt <= 400
+        && data.scheduleDailyPct is number
+        && data.scheduleDailyPct >= 0 && data.scheduleDailyPct <= 100
+        && data.scheduleWeeklyPct is number
+        && data.scheduleWeeklyPct >= 0 && data.scheduleWeeklyPct <= 100
+        && data.scheduleMonthlyPct is number
+        && data.scheduleMonthlyPct >= 0 && data.scheduleMonthlyPct <= 100
+        && data.studyAvgScore is number
+        && data.studyAvgScore >= 0 && data.studyAvgScore <= 10
+        && data.studyCutoff is number
+        && data.studyCutoff >= 1 && data.studyCutoff <= 10
+        && data.studyTestsCount is number
+        && data.studyTestsCount >= 0 && data.studyTestsCount <= 5000
+        && data.studyBankCount is number
+        && data.studyBankCount >= 0 && data.studyBankCount <= 50000
+        && data.recentWorkouts is list
+        && data.recentWorkouts.size() <= 12
+        && (data.recentWorkouts.size() == 0
+          || (data.recentWorkouts[0] is map
+            && data.recentWorkouts[0].date is string
+            && data.recentWorkouts[0].title is string
+            && data.recentWorkouts[0].modality is string))
+        && data.recentWeights is list
+        && data.recentWeights.size() <= 14
+        && (data.recentWeights.size() == 0
+          || (data.recentWeights[0] is map
+            && data.recentWeights[0].date is string
+            && data.recentWeights[0].weightKg is number))
+        && data.recentTests is list
+        && data.recentTests.size() <= 10
+        && (data.recentTests.size() == 0
+          || (data.recentTests[0] is map
+            && data.recentTests[0].date is string
+            && data.recentTests[0].label is string
+            && data.recentTests[0].score is number))
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. Athlete Profile (shared across all modules)
+    match /users/{userId}/profile/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && docId == 'athlete';
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'athlete'
+        && incoming().keys().hasAll(['userId', 'displayName', 'target1000mSec', 'targetPullups', 'currentPullupsMax', 'currentWeightKg', 'targetWeightKg', 'targetKcal', 'targetProteinG', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'displayName', 'target1000mSec', 'targetPullups', 'currentPullupsMax', 'currentWeightKg', 'targetWeightKg', 'targetKcal', 'targetProteinG', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidAthleteProfile(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'athlete'
+        && isValidAthleteProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'target1000mSec', 'targetPullups', 'currentPullupsMax', 'currentWeightKg', 'targetWeightKg', 'targetKcal', 'targetProteinG', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 2. Workout Logs (Strength, Running, Recovery)
+    match /users/{userId}/workoutLogs/{logId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(logId);
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(logId)
+        && incoming().keys().hasAll(['userId', 'date', 'dayKey', 'modality', 'title', 'location', 'durationMin', 'estimatedKcalBurn', 'distanceKm', 'avgPaceSecPerKm', 'cadenceSpm', 'avgHr', 'splits', 'pullupsTotal', 'totalSets', 'effortRpe', 'shoulderStatus', 'lumbarStatus', 'sensations', 'notes', 'source', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'date', 'dayKey', 'modality', 'title', 'location', 'durationMin', 'estimatedKcalBurn', 'distanceKm', 'avgPaceSecPerKm', 'cadenceSpm', 'avgHr', 'splits', 'pullupsTotal', 'totalSets', 'effortRpe', 'shoulderStatus', 'lumbarStatus', 'sensations', 'notes', 'source', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidWorkoutLog(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(logId)
+        && isValidWorkoutLog(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'location', 'durationMin', 'estimatedKcalBurn', 'distanceKm', 'avgPaceSecPerKm', 'cadenceSpm', 'avgHr', 'splits', 'pullupsTotal', 'totalSets', 'effortRpe', 'shoulderStatus', 'lumbarStatus', 'sensations', 'notes', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(logId);
+    }
+
+    // 3. Strength Exercise Records (persisted weights/reps)
+    match /users/{userId}/strengthProgress/{exerciseId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(exerciseId);
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(exerciseId)
+        && incoming().keys().hasAll(['userId', 'exerciseId', 'lastWeightKg', 'lastReps', 'bestWeightKg', 'bestReps', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'exerciseId', 'lastWeightKg', 'lastReps', 'bestWeightKg', 'bestReps', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidStrengthRecord(incoming(), userId, exerciseId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(exerciseId)
+        && isValidStrengthRecord(incoming(), userId, exerciseId)
+        && incoming().userId == existing().userId
+        && incoming().exerciseId == existing().exerciseId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastWeightKg', 'lastReps', 'bestWeightKg', 'bestReps', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(exerciseId);
+    }
+
+    // 4. Shared Body Weight Entries (synced across Entrenamiento and Nutrición)
+    match /users/{userId}/bodyWeights/{entryId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(entryId);
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(entryId)
+        && incoming().keys().hasAll(['userId', 'date', 'weightKg', 'note', 'createdAt'])
+        && incoming().keys().hasOnly(['userId', 'date', 'weightKg', 'note', 'createdAt'])
+        && incoming().createdAt == request.time
+        && isValidBodyWeight(incoming(), userId);
+      allow update: if false;
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(entryId);
+    }
+
+    // 5. Customizable Strength Workout Plans (Martes / Jueves)
+    match /users/{userId}/strengthPlans/{dayId} {
+      allow get: if isOwner(userId) && isValidId(userId) && dayId in ['martes', 'jueves'];
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && dayId in ['martes', 'jueves']
+        && incoming().keys().hasAll(['userId', 'dayId', 'name', 'shortName', 'subtitle', 'location', 'duration', 'highlights', 'steps', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'dayId', 'name', 'shortName', 'subtitle', 'location', 'duration', 'highlights', 'steps', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidStrengthPlan(incoming(), userId, dayId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && dayId in ['martes', 'jueves']
+        && isValidStrengthPlan(incoming(), userId, dayId)
+        && incoming().userId == existing().userId
+        && incoming().dayId == existing().dayId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'shortName', 'subtitle', 'location', 'duration', 'highlights', 'steps', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && dayId in ['martes', 'jueves'];
+    }
+
+    // 6. Customizable Running Workout Plans (Lunes / Miércoles / Viernes)
+    match /users/{userId}/runPlans/{dayId} {
+      allow get: if isOwner(userId) && isValidId(userId) && dayId in ['lunes', 'miercoles', 'viernes'];
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && dayId in ['lunes', 'miercoles', 'viernes']
+        && incoming().keys().hasAll(['userId', 'dayId', 'title', 'subtitle', 'location', 'targetDistanceKm', 'targetPaceLabel', 'structure', 'cues', 'isInterval', 'intervalReps', 'intervalDistanceM', 'intervalTargetSecMin', 'intervalTargetSecMax', 'intervalRestSec', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'dayId', 'title', 'subtitle', 'location', 'targetDistanceKm', 'targetPaceLabel', 'structure', 'cues', 'isInterval', 'intervalReps', 'intervalDistanceM', 'intervalTargetSecMin', 'intervalTargetSecMax', 'intervalRestSec', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidRunPlan(incoming(), userId, dayId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && dayId in ['lunes', 'miercoles', 'viernes']
+        && isValidRunPlan(incoming(), userId, dayId)
+        && incoming().userId == existing().userId
+        && incoming().dayId == existing().dayId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subtitle', 'location', 'targetDistanceKm', 'targetPaceLabel', 'structure', 'cues', 'isInterval', 'intervalReps', 'intervalDistanceM', 'intervalTargetSecMin', 'intervalTargetSecMax', 'intervalRestSec', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && dayId in ['lunes', 'miercoles', 'viernes'];
+    }
+
+    // 7. Nutrition Weekly Plan State (docId = 'current')
+    match /users/{userId}/nutritionState/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && docId == 'current';
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'current'
+        && incoming().keys().hasAll(['userId', 'completedMeals', 'mealVariants', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'completedMeals', 'mealVariants', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidNutritionState(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'current'
+        && isValidNutritionState(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['completedMeals', 'mealVariants', 'extraMeals', 'supplements', 'inventoryChecked', 'customInventory', 'scanHistory', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 8. Edupol 2026 Study Progress & Settings State (docId = 'current')
+    match /users/{userId}/studyState/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && docId == 'current';
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'current'
+        && incoming().keys().hasAll(['userId', 'cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidStudyState(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'current'
+        && isValidStudyState(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 9. Edupol 2026 Custom / Imported Study Questions
+    match /users/{userId}/studyQuestions/{questionId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(questionId);
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(questionId)
+        && incoming().keys().hasAll(['userId', 'tema', 'bloque', 'enunciado', 'opciones', 'correcta', 'ref', 'exp', 'fuente', 'ts', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'tema', 'bloque', 'enunciado', 'opciones', 'correcta', 'ref', 'exp', 'fuente', 'ts', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidStudyQuestion(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(questionId)
+        && isValidStudyQuestion(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['tema', 'bloque', 'enunciado', 'opciones', 'correcta', 'ref', 'exp', 'fuente', 'ts', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(questionId);
+    }
+
+    // 10. Edupol 2026 Completed Test / Simulacro History
+    match /users/{userId}/studyHistory/{recordId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(recordId);
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(recordId)
+        && incoming().keys().hasAll(['userId', 'date', 'label', 'mode', 'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas', 'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'blockStats', 'createdAt'])
+        && incoming().keys().hasOnly(['userId', 'date', 'label', 'mode', 'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas', 'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'blockStats', 'createdAt'])
+        && incoming().createdAt == request.time
+        && isValidStudyHistoryRecord(incoming(), userId);
+      allow update: if false;
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(recordId);
+    }
+
+    // 11. Automatic, Editable & Gemini-Assisted Weekly Daily Schedule (docId = 'current')
+    match /users/{userId}/weeklySchedule/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && docId == 'current';
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'current'
+        && incoming().keys().hasAll(['userId', 'days', 'aiSummary', 'dailyHistory', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'days', 'aiSummary', 'dailyHistory', 'updatedAt'])
+        && incoming().updatedAt == request.time
+        && isValidWeeklySchedule(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'current'
+        && isValidWeeklySchedule(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['days', 'aiSummary', 'dailyHistory', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 12. Personal Trainer Read-Only Progress Snapshot (unguessable shareCode, zero PII)
+    match /coachSnapshots/{shareCode} {
+      allow get: if isValidId(shareCode) && shareCode.size() >= 16 && shareCode.size() <= 64;
+      allow list: if false;
+      allow create: if isVerifiedOwner(incoming().ownerId)
+        && isValidId(shareCode)
+        && shareCode.size() >= 16 && shareCode.size() <= 64
+        && incoming().keys().hasAll([
+          'ownerId', 'shareCode', 'athleteName',
+          'target1000mSec', 'projected1000mSec', 'currentPullupsMax', 'targetPullups',
+          'currentWeightKg', 'targetWeightKg', 'todayKcal', 'targetKcal', 'todayProt', 'targetProt',
+          'scheduleDailyPct', 'scheduleWeeklyPct', 'scheduleMonthlyPct',
+          'studyAvgScore', 'studyCutoff', 'studyTestsCount', 'studyBankCount',
+          'recentWorkouts', 'recentWeights', 'recentTests', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'shareCode', 'athleteName',
+          'target1000mSec', 'projected1000mSec', 'currentPullupsMax', 'targetPullups',
+          'currentWeightKg', 'targetWeightKg', 'todayKcal', 'targetKcal', 'todayProt', 'targetProt',
+          'scheduleDailyPct', 'scheduleWeeklyPct', 'scheduleMonthlyPct',
+          'studyAvgScore', 'studyCutoff', 'studyTestsCount', 'studyBankCount',
+          'recentWorkouts', 'recentWeights', 'recentTests', 'updatedAt'
+        ])
+        && incoming().updatedAt == request.time
+        && isValidCoachSnapshot(incoming(), shareCode);
+      allow update: if isVerifiedOwner(existing().ownerId)
+        && isValidId(shareCode)
+        && shareCode.size() >= 16 && shareCode.size() <= 64
+        && isValidCoachSnapshot(incoming(), shareCode)
+        && incoming().ownerId == existing().ownerId
+        && incoming().shareCode == existing().shareCode
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'athleteName',
+          'target1000mSec', 'projected1000mSec', 'currentPullupsMax', 'targetPullups',
+          'currentWeightKg', 'targetWeightKg', 'todayKcal', 'targetKcal', 'todayProt', 'targetProt',
+          'scheduleDailyPct', 'scheduleWeeklyPct', 'scheduleMonthlyPct',
+          'studyAvgScore', 'studyCutoff', 'studyTestsCount', 'studyBankCount',
+          'recentWorkouts', 'recentWeights', 'recentTests', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedOwner(existing().ownerId)
+        && isValidId(shareCode)
+        && shareCode.size() >= 16 && shareCode.size() <= 64;
+    }
+  }
+}

@@ -1,23 +1,72 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { doc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { doc, getDoc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
+import {
+  clearFirestoreSyncError,
+  db,
+  isFirestoreQuotaPaused,
+  OperationType,
+  raceWithFirestoreQuotaPause,
+  reportFirestoreError,
+} from '../lib/firebase';
 import { WEEKLY_MENU } from '../data/nutritionData';
 import type {
   CustomInventoryItem,
   ExtraMealEntry,
   MealKey,
+  MealOptionEdit,
   NutritionDayId,
+  NutritionDayPlan,
   NutritionStateData,
   ScanHistoryEntry,
 } from '../types/nutrition';
+import {
+  getMealEditKey,
+  restoreMealOptionInMenu,
+  sanitizeMealEditsMap,
+  sanitizeMealOptionEdit,
+} from '../utils/mealEditor';
 import { sanitizeNutritionStateForFirestore } from '../utils/nutritionMath';
 
 const LOCAL_STORAGE_KEY = 'plan_cnp_nutrition_v1';
+const LOCAL_DIRTY_KEY = 'plan_cnp_nutrition_dirty_v1';
+const CUSTOM_MENU_STORAGE_KEY = 'plan_cnp_custom_weekly_menu_v1';
+
+function loadNutritionDirty(): boolean {
+  try {
+    return window.localStorage.getItem(LOCAL_DIRTY_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveNutritionDirty(dirty: boolean): void {
+  try {
+    window.localStorage.setItem(LOCAL_DIRTY_KEY, dirty ? '1' : '0');
+  } catch {
+    // Ignore
+  }
+}
+
+function loadSavedCustomMenu(): NutritionDayPlan[] | null {
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_MENU_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed) || parsed.length !== 7) return null;
+    const valid = parsed.every(
+      (d) => d && typeof d === 'object' && Array.isArray((d as NutritionDayPlan).meals)
+    );
+    return valid ? (parsed as NutritionDayPlan[]) : null;
+  } catch {
+    return null;
+  }
+}
 
 const DEFAULT_NUTRITION_STATE: NutritionStateData = {
   completedMeals: {},
   mealVariants: {},
+  mealEdits: {},
   extraMeals: {},
   supplements: {},
   inventoryChecked: {},
@@ -33,6 +82,7 @@ function loadLocalNutrition(): NutritionStateData {
     return {
       completedMeals: parsed.completedMeals && typeof parsed.completedMeals === 'object' ? parsed.completedMeals : {},
       mealVariants: parsed.mealVariants && typeof parsed.mealVariants === 'object' ? parsed.mealVariants : {},
+      mealEdits: sanitizeMealEditsMap(parsed.mealEdits),
       extraMeals: parsed.extraMeals && typeof parsed.extraMeals === 'object' ? parsed.extraMeals : {},
       supplements: parsed.supplements && typeof parsed.supplements === 'object' ? parsed.supplements : {},
       inventoryChecked: parsed.inventoryChecked && typeof parsed.inventoryChecked === 'object' ? parsed.inventoryChecked : {},
@@ -46,8 +96,35 @@ function loadLocalNutrition(): NutritionStateData {
 
 export function useNutritionStore(user: User | null, authReady: boolean) {
   const [state, setState] = useState<NutritionStateData>(() => loadLocalNutrition());
+  const [customWeeklyMenu, setCustomWeeklyMenu] = useState<NutritionDayPlan[] | null>(() =>
+    loadSavedCustomMenu()
+  );
+  const weeklyMenu = customWeeklyMenu ?? WEEKLY_MENU;
+  const weeklyMenuRef = useRef(weeklyMenu);
+  weeklyMenuRef.current = weeklyMenu;
   const stateRef = useRef<NutritionStateData>(state);
   stateRef.current = state;
+  const dirtyLocalRef = useRef<boolean>(loadNutritionDirty());
+
+  const applyCustomWeeklyMenu = useCallback((nextMenu: NutritionDayPlan[]) => {
+    setCustomWeeklyMenu(nextMenu);
+    try {
+      window.localStorage.setItem(CUSTOM_MENU_STORAGE_KEY, JSON.stringify(nextMenu));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const resetCustomWeeklyMenu = useCallback(() => {
+    setCustomWeeklyMenu(null);
+    try {
+      window.localStorage.removeItem(CUSTOM_MENU_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  // Placeholder removed: updateMealOption & restoreMealOption now live below mutate() so they sync to Firestore + localStorage.
 
   // Local offline mirror
   useEffect(() => {
@@ -59,23 +136,30 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
   }, [state]);
 
   const persistToCloud = useCallback(
-    async (nextState: NutritionStateData) => {
-      if (!user) return;
+    async (nextState: NutritionStateData): Promise<boolean> => {
+      if (!user || isFirestoreQuotaPaused()) return false;
       const path = `users/${user.uid}/nutritionState/current`;
       try {
         const clean = sanitizeNutritionStateForFirestore(nextState, user.uid);
-        await setDoc(doc(db, `users/${user.uid}/nutritionState`, 'current'), {
-          ...clean,
-          updatedAt: serverTimestamp(),
-        });
+        await raceWithFirestoreQuotaPause(
+          setDoc(doc(db, `users/${user.uid}/nutritionState`, 'current'), {
+            ...clean,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        dirtyLocalRef.current = false;
+        saveNutritionDirty(false);
+        clearFirestoreSyncError();
+        return true;
       } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, path);
+        reportFirestoreError(error, OperationType.WRITE, path);
+        return false;
       }
     },
     [user]
   );
 
-  // Real-time Firestore listener when signed in
+  // Real-time Firestore listener when signed in (read-only: never write inside onSnapshot)
   useEffect(() => {
     if (!authReady || !user) return;
     const path = `users/${user.uid}/nutritionState/current`;
@@ -84,35 +168,124 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
     const unsub = onSnapshot(
       ref,
       (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as Partial<NutritionStateData>;
-          setState({
-            completedMeals: data.completedMeals || {},
-            mealVariants: data.mealVariants || {},
-            extraMeals: data.extraMeals || {},
-            supplements: data.supplements || {},
-            inventoryChecked: data.inventoryChecked || {},
-            customInventory: Array.isArray(data.customInventory) ? data.customInventory : [],
-            scanHistory: Array.isArray(data.scanHistory) ? data.scanHistory : [],
-          });
-        }
+        if (snap.metadata.hasPendingWrites) return;
+        if (!snap.exists()) return;
+        if (dirtyLocalRef.current && !snap.metadata.fromCache) return;
+        const data = snap.data() as Partial<NutritionStateData>;
+        const next: NutritionStateData = {
+          completedMeals: data.completedMeals || {},
+          mealVariants: data.mealVariants || {},
+          mealEdits: sanitizeMealEditsMap(data.mealEdits),
+          extraMeals: data.extraMeals || {},
+          supplements: data.supplements || {},
+          inventoryChecked: data.inventoryChecked || {},
+          customInventory: Array.isArray(data.customInventory) ? data.customInventory : [],
+          scanHistory: Array.isArray(data.scanHistory) ? data.scanHistory : [],
+        };
+        stateRef.current = next;
+        setState(next);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, path);
+        reportFirestoreError(error, OperationType.GET, path);
       }
     );
 
     return () => unsub();
   }, [authReady, user]);
 
+  const syncNutritionWithCloud = useCallback(async (): Promise<{
+    ok: boolean;
+    errorMessage?: string;
+  }> => {
+    if (!user) return { ok: false, errorMessage: 'Sin sesión de Google activa.' };
+    if (isFirestoreQuotaPaused()) {
+      return {
+        ok: false,
+        errorMessage:
+          'Cuota diaria gratuita de Firebase Firestore alcanzada. Tu plan de nutrición sigue guardado en este dispositivo.',
+      };
+    }
+    const path = `users/${user.uid}/nutritionState/current`;
+    try {
+      if (dirtyLocalRef.current) {
+        const pushed = await persistToCloud(stateRef.current);
+        return pushed ? { ok: true } : { ok: false, errorMessage: 'No se pudo guardar Nutrición en Firestore.' };
+      }
+      const snap = await getDoc(doc(db, `users/${user.uid}/nutritionState`, 'current'));
+      if (snap.exists()) {
+        const data = snap.data() as Partial<NutritionStateData>;
+        const next: NutritionStateData = {
+          completedMeals: data.completedMeals || {},
+          mealVariants: data.mealVariants || {},
+          mealEdits: sanitizeMealEditsMap(data.mealEdits),
+          extraMeals: data.extraMeals || {},
+          supplements: data.supplements || {},
+          inventoryChecked: data.inventoryChecked || {},
+          customInventory: Array.isArray(data.customInventory) ? data.customInventory : [],
+          scanHistory: Array.isArray(data.scanHistory) ? data.scanHistory : [],
+        };
+        stateRef.current = next;
+        setState(next);
+      }
+      return { ok: true };
+    } catch (error) {
+      const alert = reportFirestoreError(error, OperationType.GET, path);
+      return { ok: false, errorMessage: alert.message };
+    }
+  }, [user, persistToCloud]);
+
   const mutate = useCallback(
     (updater: (prev: NutritionStateData) => NutritionStateData) => {
       const next = updater(stateRef.current);
       stateRef.current = next;
+      dirtyLocalRef.current = true;
+      saveNutritionDirty(true);
       setState(next);
       void persistToCloud(next);
     },
     [persistToCloud]
+  );
+
+  const updateMealOption = useCallback(
+    (dayId: NutritionDayId, mealKey: MealKey, variantIdx: number, nextEdit: MealOptionEdit) => {
+      const editKey = getMealEditKey(dayId, mealKey, variantIdx);
+      const cleanEdit = sanitizeMealOptionEdit(nextEdit);
+      if (!cleanEdit) return;
+      mutate((prev) => ({
+        ...prev,
+        mealEdits: {
+          ...(prev.mealEdits || {}),
+          [editKey]: cleanEdit,
+        },
+      }));
+    },
+    [mutate]
+  );
+
+  const restoreMealOption = useCallback(
+    (dayId: NutritionDayId, mealKey: MealKey, variantIdx: number) => {
+      const editKey = getMealEditKey(dayId, mealKey, variantIdx);
+      mutate((prev) => {
+        const nextEdits = { ...(prev.mealEdits || {}) };
+        delete nextEdits[editKey];
+        return {
+          ...prev,
+          mealEdits: nextEdits,
+        };
+      });
+      // Also clean up any legacy local customWeeklyMenu override for this slot if present
+      if (customWeeklyMenu) {
+        const nextMenu = restoreMealOptionInMenu(
+          weeklyMenuRef.current,
+          WEEKLY_MENU,
+          dayId,
+          mealKey,
+          variantIdx
+        );
+        applyCustomWeeklyMenu(nextMenu);
+      }
+    },
+    [mutate, customWeeklyMenu, applyCustomWeeklyMenu]
   );
 
   const toggleMeal = useCallback(
@@ -131,7 +304,7 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
   const cycleMealVariant = useCallback(
     (dayId: NutritionDayId, mealKey: MealKey) => {
       const key = `${dayId}_${mealKey}`;
-      const day = WEEKLY_MENU.find((d) => d.id === dayId);
+      const day = weeklyMenuRef.current.find((d) => d.id === dayId);
       const slot = day?.meals.find((m) => m.key === mealKey);
       const total = slot?.options.length || 3;
       mutate((prev) => ({
@@ -281,6 +454,12 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
 
   return {
     state,
+    weeklyMenu,
+    hasCustomMenu: customWeeklyMenu !== null,
+    applyCustomWeeklyMenu,
+    resetCustomWeeklyMenu,
+    updateMealOption,
+    restoreMealOption,
     toggleMeal,
     cycleMealVariant,
     addExtraMeal,
@@ -293,5 +472,6 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
     resetInventoryChecked,
     addScanHistory,
     clearScanHistory,
+    syncNutritionWithCloud,
   };
 }

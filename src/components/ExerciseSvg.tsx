@@ -2,13 +2,152 @@ import React from 'react';
 
 interface ExerciseSvgProps {
   name: string;
+  compact?: boolean;
 }
 
-export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
+export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name, compact = false }) => {
+  const sizeClass = compact
+    ? 'w-full h-full object-contain'
+    : 'w-full max-w-[360px] h-auto max-h-[184px]';
+
   switch (name) {
+    case 'ankle_hip_mob':
+      return (
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Movilidad de Tobillo y Cadera">
+          <rect x="30" y="132" width="260" height="5" rx="2.5" fill="#223047" />
+          <circle cx="116" cy="36" r="10" fill="#f59e0b" />
+          <g stroke="#f59e0b" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M116 48 V92" />
+            <path d="M116 92 L112 130" />
+            <path d="M116 92 L152 80 L158 110" />
+            <path d="M116 62 L94 82 M116 62 L138 78" />
+          </g>
+          <path d="M150 64 A18 18 0 0 1 174 86" stroke="#38bdf8" strokeWidth="3" strokeDasharray="4 3" strokeLinecap="round" />
+          <circle cx="222" cy="112" r="16" stroke="#10b981" strokeWidth="3" strokeDasharray="5 4" />
+          <path d="M222 86 V112 L238 116" stroke="#38bdf8" strokeWidth="5.5" strokeLinecap="round" strokeLinejoin="round" />
+          {!compact && (
+            <text x="160" y="18" fill="#94a3b8" fontSize="10.5" fontWeight="700" textAnchor="middle">10 CÍRCULOS TOBILLO · 10 APERTURAS CADERA</text>
+          )}
+        </svg>
+      );
+    case 'skipping_drills':
+      return (
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Skipping Bajo y Talones al Glúteo">
+          <rect x="24" y="132" width="272" height="5" rx="2.5" fill="#223047" />
+          <circle cx="112" cy="36" r="10" fill="#f59e0b" />
+          <g stroke="#f59e0b" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M110 48 L106 88" />
+            <path d="M106 88 L100 130" />
+            <path d="M106 88 L138 82 L132 108" />
+            <path d="M108 60 L132 70 M108 60 L88 76" />
+          </g>
+          <path d="M148 92 V70 M148 70 L143 76 M148 70 L153 76" stroke="#10b981" strokeWidth="3" strokeLinecap="round" />
+          <circle cx="218" cy="36" r="10" fill="#38bdf8" />
+          <g stroke="#38bdf8" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M216 48 L212 88" />
+            <path d="M212 88 L224 130" />
+            <path d="M212 88 L200 112 L182 94" />
+            <path d="M214 60 L236 72 M214 60 L194 74" />
+          </g>
+          {!compact && (
+            <text x="160" y="18" fill="#94a3b8" fontSize="10.5" fontWeight="700" textAnchor="middle">SKIPPING BAJO · TALONES AL GLÚTEO (2×20)</text>
+          )}
+        </svg>
+      );
+    case 'leg_swings':
+      return (
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Balanceos de Pierna">
+          <rect x="30" y="132" width="260" height="5" rx="2.5" fill="#223047" />
+          <line x1="94" y1="30" x2="94" y2="132" stroke="#475569" strokeWidth="5" strokeLinecap="round" />
+          <circle cx="154" cy="36" r="10" fill="#f59e0b" />
+          <g stroke="#f59e0b" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M154 48 V90" />
+            <path d="M154 90 L150 130" />
+            <path d="M154 90 L212 78" />
+            <path d="M154 60 L96 68" />
+          </g>
+          <path d="M154 90 L114 114" stroke="#f59e0b" strokeOpacity="0.4" strokeWidth="5" strokeDasharray="5 4" strokeLinecap="round" />
+          <path d="M126 122 Q178 124 218 90" stroke="#10b981" strokeWidth="3" strokeLinecap="round" />
+          {!compact && (
+            <text x="172" y="18" fill="#94a3b8" fontSize="10.5" fontWeight="700" textAnchor="middle">10 FRONTAL · 10 LATERAL POR PIERNA</text>
+          )}
+        </svg>
+      );
+    case 'run_easy':
+      return (
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Trote Suave">
+          <rect x="24" y="132" width="272" height="5" rx="2.5" fill="#223047" />
+          <circle cx="174" cy="34" r="10" fill="#10b981" />
+          <g stroke="#10b981" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M170 46 L156 86" />
+            <path d="M156 86 L192 104 L182 130" />
+            <path d="M156 86 L124 108 L104 98" />
+            <path d="M166 58 L194 68 L206 58" />
+            <path d="M166 58 L138 72 L124 64" />
+          </g>
+          <path d="M74 62 H112 M62 76 H102" stroke="#38bdf8" strokeWidth="3" strokeLinecap="round" />
+          {!compact && (
+            <text x="160" y="18" fill="#94a3b8" fontSize="10.5" fontWeight="700" textAnchor="middle">TROTE CONTROLADO · RESPIRACIÓN CÓMODA</text>
+          )}
+        </svg>
+      );
+    case 'run_intervals':
+      return (
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Series en Pista 6x400m">
+          <rect x="20" y="132" width="280" height="5" rx="2.5" fill="#223047" />
+          <line x1="20" y1="126" x2="300" y2="126" stroke="#38bdf8" strokeOpacity="0.35" strokeWidth="2" strokeDasharray="8 6" />
+          <circle cx="194" cy="34" r="10" fill="#38bdf8" />
+          <g stroke="#38bdf8" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M188 46 L160 82" />
+            <path d="M160 82 L204 92 L222 126" />
+            <path d="M160 82 L116 104 L88 124" />
+            <path d="M178 58 L216 56 L228 42" />
+            <path d="M178 58 L142 66 L126 52" />
+          </g>
+          <path d="M56 54 H108 M44 70 H96 M64 86 H102" stroke="#10b981" strokeWidth="3.5" strokeLinecap="round" />
+          {!compact && (
+            <text x="160" y="18" fill="#94a3b8" fontSize="10.5" fontWeight="700" textAnchor="middle">SERIES EN PISTA · ZANCADA AMPLIA Y FIRME</text>
+          )}
+        </svg>
+      );
+    case 'run_tempo':
+      return (
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Tirada Larga a Ritmo">
+          <rect x="20" y="132" width="280" height="5" rx="2.5" fill="#223047" />
+          <circle cx="184" cy="34" r="10" fill="#38bdf8" />
+          <g stroke="#38bdf8" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M178 46 L158 84" />
+            <path d="M158 84 L198 98 L202 128" />
+            <path d="M158 84 L120 104 L96 116" />
+            <path d="M172 58 L206 62 L218 50" />
+            <path d="M172 58 L140 68 L124 58" />
+          </g>
+          <path d="M62 64 H106 M50 80 H98" stroke="#f59e0b" strokeWidth="3" strokeLinecap="round" />
+          {!compact && (
+            <text x="160" y="18" fill="#94a3b8" fontSize="10.5" fontWeight="700" textAnchor="middle">RITMO SOSTENIDO · CADENCIA 170 PPM</text>
+          )}
+        </svg>
+      );
+    case 'calf_hamstring_stretch':
+      return (
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Estiramiento de Gemelo e Isquiotibiales">
+          <rect x="30" y="130" width="260" height="6" rx="3" fill="#223047" />
+          <circle cx="184" cy="60" r="10" fill="#10b981" />
+          <g stroke="#10b981" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M120 124 H214" />
+            <path d="M120 124 L172 72" />
+            <path d="M164 82 L208 114" />
+            <path d="M214 124 L218 110" />
+          </g>
+          <path d="M188 94 L212 106" stroke="#38bdf8" strokeWidth="3" strokeLinecap="round" />
+          {!compact && (
+            <text x="160" y="24" fill="#94a3b8" fontSize="10.5" fontWeight="700" textAnchor="middle">ESPALDA RECTA · 35s POR PIERNA SIN REBOTE</text>
+          )}
+        </svg>
+      );
     case 'catcamel':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Gato-Camello">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Gato-Camello">
           <rect x="20" y="128" width="280" height="6" rx="3" fill="#223047" />
           <g stroke="#38bdf8" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round">
             <path d="M52 126 V98 H74" />
@@ -30,7 +169,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'psoas':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Estiramiento de Psoas">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Estiramiento de Psoas">
           <rect x="30" y="130" width="260" height="6" rx="3" fill="#223047" />
           <circle cx="164" cy="36" r="11" fill="#38bdf8" />
           <g stroke="#38bdf8" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
@@ -46,7 +185,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'deadbug':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Bicho Muerto">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Bicho Muerto">
           <rect x="30" y="120" width="260" height="7" rx="3.5" fill="#223047" />
           <circle cx="96" cy="108" r="10" fill="#38bdf8" />
           <g stroke="#38bdf8" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
@@ -62,7 +201,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'glutebridge':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Puente de Glúteo">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Puente de Glúteo">
           <rect x="30" y="122" width="260" height="7" rx="3.5" fill="#223047" />
           <circle cx="84" cy="110" r="10" fill="#38bdf8" />
           <g stroke="#38bdf8" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
@@ -75,7 +214,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'birddog':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Bird-Dog">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Bird-Dog">
           <rect x="30" y="126" width="260" height="6" rx="3" fill="#223047" />
           <circle cx="212" cy="70" r="10" fill="#10b981" />
           <g stroke="#10b981" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
@@ -91,7 +230,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'scapular':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Escápulas e Infraespinoso">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Escápulas e Infraespinoso">
           <line x1="70" y1="24" x2="250" y2="24" stroke="#64748b" strokeWidth="6" strokeLinecap="round" />
           <circle cx="160" cy="64" r="10" fill="#38bdf8" />
           <g stroke="#38bdf8" strokeWidth="5.5" strokeLinecap="round" strokeLinejoin="round">
@@ -106,7 +245,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'pullup':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Dominadas Estrictas">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Dominadas Estrictas">
           <path d="M74 142 V24 H246 V142" stroke="#475569" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round" />
           <circle cx="160" cy="18" r="10" fill="#38bdf8" />
           <g stroke="#38bdf8" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
@@ -120,7 +259,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'ohp':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Press Militar de Pie">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Press Militar de Pie">
           <circle cx="160" cy="48" r="10" fill="#38bdf8" />
           <g stroke="#38bdf8" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
             <path d="M144 64 H176 L172 102 H148 Z" fill="#38bdf8" fillOpacity="0.25" />
@@ -138,7 +277,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'dbrow':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Remo con Mancuerna en Banco">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Remo con Mancuerna en Banco">
           <rect x="86" y="96" width="136" height="10" rx="4" fill="#475569" />
           <line x1="102" y1="106" x2="102" y2="136" stroke="#475569" strokeWidth="6" strokeLinecap="round" />
           <line x1="206" y1="106" x2="206" y2="136" stroke="#475569" strokeWidth="6" strokeLinecap="round" />
@@ -157,7 +296,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'rdl':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Peso Muerto Rumano">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Peso Muerto Rumano">
           <rect x="40" y="136" width="240" height="5" rx="2.5" fill="#223047" />
           <circle cx="212" cy="50" r="10" fill="#38bdf8" />
           <g stroke="#38bdf8" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
@@ -172,7 +311,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'bench':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Press Banca Neutro">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Press Banca Neutro">
           <rect x="78" y="96" width="146" height="10" rx="4" fill="#475569" />
           <line x1="94" y1="106" x2="94" y2="136" stroke="#475569" strokeWidth="6" strokeLinecap="round" />
           <line x1="208" y1="106" x2="208" y2="136" stroke="#475569" strokeWidth="6" strokeLinecap="round" />
@@ -188,7 +327,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'cablerow':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Remo en Polea Baja">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Remo en Polea Baja">
           <rect x="40" y="128" width="240" height="6" rx="3" fill="#223047" />
           <line x1="258" y1="22" x2="258" y2="128" stroke="#475569" strokeWidth="7" strokeLinecap="round" />
           <circle cx="122" cy="48" r="10" fill="#10b981" />
@@ -203,7 +342,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'bulgarian':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Zancada Búlgara">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Zancada Búlgara">
           <rect x="64" y="96" width="52" height="10" rx="4" fill="#475569" />
           <line x1="74" y1="106" x2="74" y2="136" stroke="#475569" strokeWidth="6" strokeLinecap="round" />
           <line x1="106" y1="106" x2="106" y2="136" stroke="#475569" strokeWidth="6" strokeLinecap="round" />
@@ -221,7 +360,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'circuit1':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Circuito Metabólico">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Circuito Metabólico">
           <rect x="10" y="16" width="92" height="118" rx="12" fill="#090e17" stroke="#223047" />
           <line x1="34" y1="36" x2="78" y2="36" stroke="#f59e0b" strokeWidth="4" strokeLinecap="round" />
           <circle cx="56" cy="54" r="7" fill="#38bdf8" />
@@ -243,7 +382,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'circuit2':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Circuito Agarre y Resistencia">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Circuito Agarre y Resistencia">
           <rect x="10" y="16" width="92" height="118" rx="12" fill="#090e17" stroke="#223047" />
           <line x1="28" y1="34" x2="84" y2="34" stroke="#64748b" strokeWidth="4" strokeLinecap="round" />
           <circle cx="56" cy="52" r="7" fill="#10b981" />
@@ -266,7 +405,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'childpose':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Posición del Niño">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Posición del Niño">
           <rect x="30" y="122" width="260" height="7" rx="3.5" fill="#223047" />
           <circle cx="192" cy="108" r="10" fill="#10b981" />
           <g stroke="#10b981" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
@@ -279,7 +418,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
       );
     case 'figure4':
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Figura 4">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Figura 4">
           <rect x="30" y="124" width="260" height="7" rx="3.5" fill="#223047" />
           <circle cx="96" cy="112" r="10" fill="#10b981" />
           <g stroke="#10b981" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
@@ -295,7 +434,7 @@ export const ExerciseSvg: React.FC<ExerciseSvgProps> = ({ name }) => {
     case 'kneeschest':
     default:
       return (
-        <svg viewBox="0 0 320 150" fill="none" className="w-full max-w-[340px] h-auto max-h-[168px]" aria-label="Ilustración Rodillas al Pecho">
+        <svg viewBox="0 0 320 150" fill="none" className={sizeClass} aria-label="Ilustración Rodillas al Pecho">
           <rect x="30" y="124" width="260" height="7" rx="3.5" fill="#223047" />
           <circle cx="96" cy="110" r="10" fill="#10b981" />
           <g stroke="#10b981" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">

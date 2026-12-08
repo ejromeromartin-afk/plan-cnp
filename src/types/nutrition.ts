@@ -108,9 +108,28 @@ export interface ScanHistoryEntry {
   dayId: NutritionDayId;
 }
 
+export interface AddedMealIngredient {
+  text: string;
+  kcal: number;
+  prot: number;
+}
+
+export interface MealOptionEdit {
+  name: string;
+  customName?: boolean;
+  kcal: number;
+  prot: number;
+  items: string;
+  prep: string;
+  customPrep?: boolean;
+  removedItems: string[];
+  addedItems: AddedMealIngredient[];
+}
+
 export interface NutritionStateData {
   completedMeals: Record<string, boolean>;
   mealVariants: Record<string, number>;
+  mealEdits?: Record<string, MealOptionEdit>;
   extraMeals: Record<string, ExtraMealEntry[]>;
   supplements: Record<string, boolean>;
   inventoryChecked: Record<string, boolean>;

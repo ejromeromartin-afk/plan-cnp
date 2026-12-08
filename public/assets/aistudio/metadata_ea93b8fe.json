@@ -1,0 +1,6 @@
+{
+  "name": "Entrenamiento Plan CNP",
+  "description": "Planificador y registro de Fuerza, Dominadas, Carrera en el Turia y Recuperación para Oposición Policía Nacional, con sincronización en tiempo real para la App de Nutrición.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

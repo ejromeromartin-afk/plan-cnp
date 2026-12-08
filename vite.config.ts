@@ -11,7 +11,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         useCredentials: true,
         includeAssets: ['apple-touch-icon.png', 'cnp-logo-badge.png', 'pwa-192x192.png', 'pwa-512x512.png'],
         manifest: {
@@ -52,12 +52,23 @@ export default defineConfig(() => {
         },
         workbox: {
           clientsClaim: true,
-          skipWaiting: true,
           cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/__\/auth\//, /^\/assets\/aistudio\//],
           runtimeCaching: [
+            {
+              urlPattern: /^\/api\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^\/__\/auth\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^https:\/\/(firestore|identitytoolkit|securetoken)\.googleapis\.com\/.*/i,
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -89,7 +100,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'classic',
         },
       }),
@@ -112,6 +123,9 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      target: ['es2020', 'safari15'],
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

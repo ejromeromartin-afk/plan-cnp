@@ -1,14 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { deleteDoc, doc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
-import type { StudyHistoryRecord } from '../types/study';
+import {
+  db,
+  isFirestoreQuotaPaused,
+  OperationType,
+  raceWithFirestoreQuotaPause,
+  reportFirestoreError,
+} from '../lib/firebase';
+import type { StudyExamType, StudyHistoryRecord } from '../types/study';
 import type { AthleteProfile, BodyWeightEntry, WorkoutLog } from '../types/training';
+import { shouldPublishCoachSnapshot } from '../utils/cloudSyncPolicy';
 import type { ScheduleAdherenceMetrics } from '../utils/scheduleMetrics';
+import { classifyStudyExamType, splitCoachTestsByExamType } from '../utils/studyStats';
 import { project1000mSeconds } from '../utils/trainingMath';
 
 const SHARE_CODE_KEY = 'plan_cnp_coach_share_code_v1';
 const WHATSAPP_AUTO_PROMPT_KEY = 'plan_cnp_whatsapp_auto_prompt_v1';
+export const COACH_LOCAL_PREVIEW_PREFIX = 'plan_cnp_coach_local_preview_v1_';
 
 export interface CoachSnapshotWorkout {
   date: string;
@@ -19,6 +28,8 @@ export interface CoachSnapshotWorkout {
   avgPaceSecPerKm: number;
   pullupsTotal: number;
   effortRpe: number;
+  shoulderStatus?: string;
+  lumbarStatus?: string;
 }
 
 export interface CoachSnapshotWeight {
@@ -32,6 +43,7 @@ export interface CoachSnapshotTest {
   score: number;
   correct: number;
   total: number;
+  examType: StudyExamType;
 }
 
 export interface CoachSnapshotDoc {
@@ -96,6 +108,42 @@ function loadAutoPrompt(): boolean {
   }
 }
 
+function selectBalancedCoachTests(history: StudyHistoryRecord[], maxTotal = 10): CoachSnapshotTest[] {
+  const tagged = history.map((t) => ({
+    date: t.date,
+    label: t.label.slice(0, 120),
+    score: Number(t.score.toFixed(2)),
+    correct: t.correct,
+    total: t.total,
+    examType: classifyStudyExamType(t),
+  }));
+
+  const { simulacros100, topicTests } = splitCoachTestsByExamType(tagged);
+  const simTake = Math.min(simulacros100.length, 5);
+  const topicTake = Math.min(topicTests.length, 5);
+
+  const chosen: CoachSnapshotTest[] = [
+    ...simulacros100.slice(0, simTake),
+    ...topicTests.slice(0, topicTake),
+  ];
+
+  // Fill remaining slots up to maxTotal (10) if one bucket has fewer than 5 items
+  let remaining = maxTotal - chosen.length;
+  if (remaining > 0 && simulacros100.length > simTake) {
+    const extra = simulacros100.slice(simTake, simTake + remaining);
+    chosen.push(...extra);
+    remaining -= extra.length;
+  }
+  if (remaining > 0 && topicTests.length > topicTake) {
+    const extra = topicTests.slice(topicTake, topicTake + remaining);
+    chosen.push(...extra);
+  }
+
+  return chosen
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+    .slice(0, maxTotal);
+}
+
 export interface UseCoachSyncParams {
   user: User | null;
   authReady: boolean;
@@ -133,8 +181,7 @@ export function useCoachSync(params: UseCoachSyncParams) {
     }
   }, []);
 
-  const buildPayload = useCallback((): CoachSnapshotDoc | null => {
-    if (!params.user) return null;
+  const snapshotObject: CoachSnapshotDoc = (() => {
     let projected = params.profile.target1000mSec;
     const runLogs = params.logs.filter(
       (l) => l.modality === 'run' && l.distanceKm >= 0.8 && l.avgPaceSecPerKm > 0
@@ -148,8 +195,12 @@ export function useCoachSync(params: UseCoachSyncParams) {
     const clamp = (val: number, min: number, max: number) =>
       Math.max(min, Math.min(max, Number.isFinite(val) ? val : min));
 
+    const simulacrosCount = params.studyHistory.filter(
+      (t) => classifyStudyExamType(t) === 'SIMULACRO_100'
+    ).length;
+
     return {
-      ownerId: params.user.uid,
+      ownerId: params.user?.uid || 'local_preview',
       shareCode,
       athleteName: (params.profile.displayName || 'Atleta CNP').slice(0, 80),
       target1000mSec: Math.round(clamp(params.profile.target1000mSec, 120, 600)),
@@ -167,7 +218,7 @@ export function useCoachSync(params: UseCoachSyncParams) {
       scheduleMonthlyPct: Math.round(clamp(params.scheduleMetrics.monthly.pct, 0, 100)),
       studyAvgScore: Number(clamp(params.studyAvgScore, 0, 10).toFixed(2)),
       studyCutoff: Number(clamp(params.studyCutoff, 1, 10).toFixed(2)),
-      studyTestsCount: Math.round(clamp(params.studyHistory.length, 0, 5000)),
+      studyTestsCount: Math.round(clamp(simulacrosCount, 0, 5000)),
       studyBankCount: Math.round(clamp(params.studyBankCount, 0, 50000)),
       recentWorkouts: params.logs.slice(0, 12).map((l) => ({
         date: l.date,
@@ -178,66 +229,122 @@ export function useCoachSync(params: UseCoachSyncParams) {
         avgPaceSecPerKm: Math.round(l.avgPaceSecPerKm || 0),
         pullupsTotal: Math.round(l.pullupsTotal || 0),
         effortRpe: Math.round(l.effortRpe || 7),
+        shoulderStatus: l.shoulderStatus || 'ok',
+        lumbarStatus: l.lumbarStatus || 'ok',
       })),
       recentWeights: params.weights.slice(0, 14).map((w) => ({
         date: w.date,
         weightKg: Number(w.weightKg.toFixed(1)),
       })),
-      recentTests: params.studyHistory.slice(0, 10).map((t) => ({
-        date: t.date,
-        label: t.label.slice(0, 120),
-        score: Number(t.score.toFixed(2)),
-        correct: t.correct,
-        total: t.total,
-      })),
+      recentTests: selectBalancedCoachTests(params.studyHistory, 10),
     };
-  }, [params, shareCode]);
+  })();
 
-  const publishNow = useCallback(async () => {
-    const payload = buildPayload();
-    if (!payload) return;
-    setPublishing(true);
-    try {
-      await setDoc(doc(db, 'coachSnapshots', payload.shareCode), {
-        ...payload,
-        updatedAt: serverTimestamp(),
-      });
-      setLastPublishedAt(new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }));
-    } catch {
-      // Non-fatal: offline cache queues writes or retries when online
-    } finally {
-      setPublishing(false);
-    }
-  }, [buildPayload]);
+  const payloadSignature = JSON.stringify(snapshotObject);
+  const latestPayloadRef = useRef<{
+    userId: string | null;
+    payload: CoachSnapshotDoc;
+    signature: string;
+  }>({
+    userId: params.user?.uid ?? null,
+    payload: snapshotObject,
+    signature: payloadSignature,
+  });
+  latestPayloadRef.current = {
+    userId: params.user?.uid ?? null,
+    payload: snapshotObject,
+    signature: payloadSignature,
+  };
 
-  // Debounced auto-sync to /coachSnapshots/{shareCode} whenever athlete data updates
-  const timerRef = useRef<number | null>(null);
+  const lastPublishedSignatureRef = useRef<string | null>(null);
+  const inFlightRef = useRef(false);
+
+  // Hydrate last published signature for this uid+shareCode from localStorage to avoid redundant writes across reloads
   useEffect(() => {
-    if (!params.authReady || !params.user) return;
-    if (timerRef.current) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => {
-      void publishNow();
-    }, 1500);
-    return () => {
-      if (timerRef.current) window.clearTimeout(timerRef.current);
-    };
-  }, [
-    params.authReady,
-    params.user,
-    shareCode,
-    params.profile,
-    params.logs.length,
-    params.weights.length,
-    params.todayKcal,
-    params.todayProt,
-    params.studyHistory.length,
-    params.studyBankCount,
-    params.scheduleMetrics.daily.done,
-    params.scheduleMetrics.daily.missed,
-    params.scheduleMetrics.weekly.pct,
-    params.scheduleMetrics.monthly.pct,
-    publishNow,
-  ]);
+    if (!params.user?.uid) {
+      lastPublishedSignatureRef.current = null;
+      return;
+    }
+    try {
+      const sigKey = `plan_cnp_coach_sig_v1_${params.user.uid}_${shareCode}`;
+      lastPublishedSignatureRef.current = window.localStorage.getItem(sigKey);
+    } catch {
+      lastPublishedSignatureRef.current = null;
+    }
+  }, [params.user?.uid, shareCode]);
+
+  // Keep a local preview copy synced for instant same-browser coach preview / offline resilience
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        `${COACH_LOCAL_PREVIEW_PREFIX}${shareCode}`,
+        payloadSignature
+      );
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [payloadSignature, shareCode]);
+
+  const executePublish = useCallback(
+    async (options?: { force?: boolean; interactive?: boolean }): Promise<boolean> => {
+      const { userId, payload, signature } = latestPayloadRef.current;
+      if (!userId) return false;
+      const force = Boolean(options?.force);
+      const interactive = Boolean(options?.interactive);
+      if (inFlightRef.current) return false;
+      if (
+        !shouldPublishCoachSnapshot({
+          currentSignature: signature,
+          lastPublishedSignature: lastPublishedSignatureRef.current,
+          quotaPaused: isFirestoreQuotaPaused(),
+          force,
+        })
+      ) {
+        return true;
+      }
+
+      inFlightRef.current = true;
+      if (interactive) setPublishing(true);
+      const path = `coachSnapshots/${payload.shareCode}`;
+      try {
+        await raceWithFirestoreQuotaPause(
+          setDoc(doc(db, 'coachSnapshots', payload.shareCode), {
+            ...payload,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        lastPublishedSignatureRef.current = signature;
+        try {
+          window.localStorage.setItem(
+            `plan_cnp_coach_sig_v1_${userId}_${payload.shareCode}`,
+            signature
+          );
+        } catch {
+          // Ignore storage errors
+        }
+        setLastPublishedAt(
+          new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
+        );
+        return true;
+      } catch (error) {
+        reportFirestoreError(error, OperationType.WRITE, path);
+        return false;
+      } finally {
+        inFlightRef.current = false;
+        if (interactive) setPublishing(false);
+      }
+    },
+    []
+  );
+
+  // Coach snapshot writes ONLY happen on explicit user actions (manual Sync or "Actualizar" in Progreso),
+  // never as an automatic background timer on page load/hydration, preserving daily Firestore write quota.
+  const publishNow = useCallback(
+    async (options?: { force?: boolean }): Promise<boolean> => {
+      return executePublish({ force: options?.force ?? true, interactive: true });
+    },
+    [executePublish]
+  );
 
   const regenerateShareCode = useCallback(async () => {
     const oldCode = shareCode;
@@ -248,9 +355,9 @@ export function useCoachSync(params: UseCoachSyncParams) {
     } catch {
       // Ignore storage error
     }
-    if (params.user) {
+    if (params.user && !isFirestoreQuotaPaused()) {
       try {
-        await deleteDoc(doc(db, 'coachSnapshots', oldCode));
+        await raceWithFirestoreQuotaPause(deleteDoc(doc(db, 'coachSnapshots', oldCode)));
       } catch {
         // Ignore if old doc did not exist yet
       }

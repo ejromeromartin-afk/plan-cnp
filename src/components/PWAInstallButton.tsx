@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Copy, Download, Share, Smartphone, WifiOff, X } from 'lucide-react';
+import { Copy, Download, RefreshCw, Share, Smartphone, WifiOff, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
+import { usePWAUpdate } from '../hooks/usePWAUpdate';
 
 interface PWAInstallButtonProps {
   onToast: (msg: string) => void;
@@ -158,6 +159,55 @@ export const OfflineBanner: React.FC = () => {
     >
       <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
       <span>Modo sin conexión · Tus cambios se guardan localmente y se sincronizarán al volver la señal.</span>
+    </div>
+  );
+};
+
+export const PWAUpdateBanner: React.FC = () => {
+  const { needRefresh, updating, applyUpdate, dismissUpdate } = usePWAUpdate();
+  if (!needRefresh) return null;
+
+  return (
+    <div
+      role="status"
+      data-testid="pwa-update-banner"
+      className="mb-4 rounded-xl bg-emerald-500/15 border border-emerald-400/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs text-emerald-100"
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <RefreshCw
+          className={`w-4 h-4 text-emerald-300 shrink-0 ${updating ? 'animate-spin' : ''}`}
+          aria-hidden="true"
+        />
+        <div className="min-w-0">
+          <span className="font-bold text-white">Nueva versión disponible</span>
+          <span className="hidden sm:inline text-emerald-200/90">
+            {' '}
+            · Actualiza para cargar los últimos cambios de Plan CNP.
+          </span>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-1.5 ml-auto shrink-0">
+        <button
+          type="button"
+          disabled={updating}
+          onClick={() => void applyUpdate()}
+          data-testid="pwa-update-apply-btn"
+          className="min-h-[34px] px-3 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${updating ? 'animate-spin' : ''}`} />
+          {updating ? 'Actualizando...' : 'Actualizar'}
+        </button>
+        <button
+          type="button"
+          disabled={updating}
+          onClick={dismissUpdate}
+          aria-label="Ocultar aviso de nueva versión"
+          className="min-h-[34px] min-w-[34px] rounded-lg bg-[#111927] border border-[#223047] text-slate-400 hover:text-white inline-flex items-center justify-center cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
     </div>
   );
 };

@@ -1,7 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { doc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  doc,
+  getDoc,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+  type Timestamp,
+} from 'firebase/firestore';
+import {
+  clearFirestoreSyncError,
+  db,
+  isFirestoreQuotaPaused,
+  OperationType,
+  raceWithFirestoreQuotaPause,
+  reportFirestoreError,
+} from '../lib/firebase';
 import type {
   ScheduleBlock,
   ScheduleBlockStatus,
@@ -16,6 +30,15 @@ import {
   trimDailyHistory,
 } from '../utils/scheduleMetrics';
 import {
+  createEmptyScheduleMeta,
+  hydrateScheduleFromParsed,
+  markDayEditedInMeta,
+  markScheduleSyncedInMeta,
+  mergeCloudScheduleWithLocal,
+  sanitizeScheduleMeta,
+  type SchedulePersistenceMeta,
+} from '../utils/schedulePersistence';
+import {
   buildDefaultDaySchedule,
   buildDefaultWeeklySchedule,
   ORDERED_DAY_KEYS,
@@ -27,13 +50,47 @@ import {
 import { getTodayISO } from '../utils/trainingMath';
 
 const LOCAL_SCHEDULE_KEY = 'plan_cnp_weekly_schedule_v2';
+const LOCAL_SCHEDULE_META_KEY = 'plan_cnp_weekly_schedule_meta_v1';
 const LEGACY_SCHEDULE_KEY = 'plan_cnp_weekly_schedule_v1';
 
-function loadLocalSchedule(fallback: WeeklyScheduleData): WeeklyScheduleData {
+function loadScheduleMeta(): SchedulePersistenceMeta {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_SCHEDULE_META_KEY);
+    if (!raw) return createEmptyScheduleMeta();
+    return sanitizeScheduleMeta(JSON.parse(raw));
+  } catch {
+    return createEmptyScheduleMeta();
+  }
+}
+
+function saveScheduleMeta(meta: SchedulePersistenceMeta) {
+  try {
+    window.localStorage.setItem(LOCAL_SCHEDULE_META_KEY, JSON.stringify(meta));
+  } catch {
+    // Ignore quota issues
+  }
+}
+
+function extractFirestoreMillis(ts: unknown): number {
+  if (!ts) return 0;
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (typeof ts === 'object' && ts !== null && 'toMillis' in ts && typeof (ts as Timestamp).toMillis === 'function') {
+    try {
+      return (ts as Timestamp).toMillis();
+    } catch {
+      return 0;
+    }
+  }
+  if (typeof ts === 'object' && ts !== null && 'seconds' in ts && typeof (ts as { seconds: number }).seconds === 'number') {
+    return (ts as { seconds: number }).seconds * 1000;
+  }
+  return 0;
+}
+
+function loadLocalSchedule(fallback: WeeklyScheduleData, meta: SchedulePersistenceMeta): WeeklyScheduleData {
   try {
     const raw = window.localStorage.getItem(LOCAL_SCHEDULE_KEY);
     if (!raw) {
-      // Preserve adherence history from v1 while upgrading blocks to the new 1h/30m default layout
       const legacyRaw = window.localStorage.getItem(LEGACY_SCHEDULE_KEY);
       if (legacyRaw) {
         const legacyParsed = JSON.parse(legacyRaw) as Partial<WeeklyScheduleData>;
@@ -49,22 +106,7 @@ function loadLocalSchedule(fallback: WeeklyScheduleData): WeeklyScheduleData {
       return fallback;
     }
     const parsed = JSON.parse(raw) as Partial<WeeklyScheduleData>;
-    const days = { ...fallback.days };
-    if (parsed.days && typeof parsed.days === 'object') {
-      for (const dk of ORDERED_DAY_KEYS) {
-        const list = parsed.days[dk];
-        if (Array.isArray(list) && list.length > 0) {
-          days[dk] = sortScheduleBlocks(
-            list.slice(0, 24).map((b, i) => sanitizeScheduleBlock(b, `${dk}_${i + 1}`))
-          );
-        }
-      }
-    }
-    return {
-      days,
-      aiSummary: typeof parsed.aiSummary === 'string' ? parsed.aiSummary.slice(0, 1450) : '',
-      dailyHistory: sanitizeDailyHistory(parsed.dailyHistory),
-    };
+    return hydrateScheduleFromParsed(parsed, fallback, meta.editedDays);
   } catch {
     return fallback;
   }
@@ -76,8 +118,9 @@ export function useScheduleStore(
   strengthPlans: Record<StrengthDayId, StrengthWorkoutPlan>,
   runPlans: Record<RunDayId, RunWorkoutPlan>
 ) {
+  const metaRef = useRef<SchedulePersistenceMeta>(loadScheduleMeta());
   const [schedule, setSchedule] = useState<WeeklyScheduleData>(() =>
-    loadLocalSchedule(buildDefaultWeeklySchedule({ strengthPlans, runPlans }))
+    loadLocalSchedule(buildDefaultWeeklySchedule({ strengthPlans, runPlans }), metaRef.current)
   );
 
   const scheduleRef = useRef(schedule);
@@ -93,8 +136,8 @@ export function useScheduleStore(
   }, [schedule]);
 
   const persistToCloud = useCallback(
-    async (next: WeeklyScheduleData) => {
-      if (!user) return;
+    async (next: WeeklyScheduleData): Promise<boolean> => {
+      if (!user || isFirestoreQuotaPaused()) return false;
       const path = `users/${user.uid}/weeklySchedule/current`;
       try {
         const cleanDays: Record<string, ScheduleBlock[]> = {};
@@ -104,21 +147,29 @@ export function useScheduleStore(
           );
         }
         const cleanHistory = sanitizeDailyHistory(next.dailyHistory);
-        await setDoc(doc(db, `users/${user.uid}/weeklySchedule`, 'current'), {
-          userId: user.uid,
-          days: cleanDays,
-          aiSummary: (next.aiSummary || '').slice(0, 1450),
-          dailyHistory: cleanHistory,
-          updatedAt: serverTimestamp(),
-        });
+        await raceWithFirestoreQuotaPause(
+          setDoc(doc(db, `users/${user.uid}/weeklySchedule`, 'current'), {
+            userId: user.uid,
+            days: cleanDays,
+            aiSummary: (next.aiSummary || '').slice(0, 1450),
+            dailyHistory: cleanHistory,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        metaRef.current = markScheduleSyncedInMeta(metaRef.current, Date.now());
+        saveScheduleMeta(metaRef.current);
+        clearFirestoreSyncError();
+        return true;
       } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, path);
+        reportFirestoreError(error, OperationType.WRITE, path);
+        return false;
       }
     },
     [user]
   );
 
-  // Real-time cloud listener
+  // Real-time cloud listener (read-only: never write inside onSnapshot).
+  // Only genuinely unsaved offline edits (`dirtyLocal === true`) stay protected until explicit Sync.
   useEffect(() => {
     if (!authReady || !user) return;
     const path = `users/${user.uid}/weeklySchedule/current`;
@@ -126,36 +177,43 @@ export function useScheduleStore(
       doc(db, `users/${user.uid}/weeklySchedule`, 'current'),
       (snap) => {
         if (!snap.exists()) return;
-        const d = snap.data() as Partial<WeeklyScheduleData>;
+        if (snap.metadata.hasPendingWrites) return;
+        const d = snap.data() as Partial<WeeklyScheduleData> & { updatedAt?: unknown };
+        const cloudUpdatedAtMs = extractFirestoreMillis(d.updatedAt);
         const base = buildDefaultWeeklySchedule({ strengthPlans, runPlans });
-        const nextDays = { ...base.days };
-        if (d.days && typeof d.days === 'object') {
-          for (const dk of ORDERED_DAY_KEYS) {
-            const arr = d.days[dk];
-            if (Array.isArray(arr) && arr.length > 0) {
-              nextDays[dk] = sortScheduleBlocks(
-                arr.slice(0, 24).map((b, i) => sanitizeScheduleBlock(b, `${dk}_${i + 1}`))
-              );
-            }
+        const merged = mergeCloudScheduleWithLocal({
+          localSchedule: scheduleRef.current,
+          localMeta: metaRef.current,
+          cloudData: d,
+          cloudUpdatedAtMs,
+          defaultSchedule: base,
+        });
+        if (merged.shouldPushLocalToCloud) return;
+        if (merged.acceptedCloud) {
+          scheduleRef.current = merged.schedule;
+          setSchedule(merged.schedule);
+          if (!snap.metadata.fromCache) {
+            metaRef.current = markScheduleSyncedInMeta(
+              metaRef.current,
+              cloudUpdatedAtMs || Date.now()
+            );
+            saveScheduleMeta(metaRef.current);
           }
         }
-        setSchedule({
-          days: nextDays,
-          aiSummary: typeof d.aiSummary === 'string' ? d.aiSummary.slice(0, 1450) : '',
-          dailyHistory: sanitizeDailyHistory(d.dailyHistory),
-        });
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, path);
+        reportFirestoreError(error, OperationType.GET, path);
       }
     );
     return () => unsub();
   }, [authReady, user]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const commit = useCallback(
-    (updater: (prev: WeeklyScheduleData) => WeeklyScheduleData) => {
+    (updater: (prev: WeeklyScheduleData) => WeeklyScheduleData, editedDay: DayKey | 'all' = 'all') => {
       const next = updater(scheduleRef.current);
       scheduleRef.current = next;
+      metaRef.current = markDayEditedInMeta(metaRef.current, editedDay, Date.now());
+      saveScheduleMeta(metaRef.current);
       setSchedule(next);
       void persistToCloud(next);
     },
@@ -314,23 +372,110 @@ export function useScheduleStore(
     [commit]
   );
 
+  const applyAiDaySchedule = useCallback(
+    (dayKey: DayKey, blocks: ScheduleBlock[], aiSummary: string) => {
+      const targetDateIso = getDateIsoForCurrentWeekDay(dayKey, getTodayISO());
+      const cleaned = sortScheduleBlocks(
+        blocks.slice(0, 24).map((b, i) => sanitizeScheduleBlock(b, `${dayKey}_ai_${i + 1}`))
+      );
+      commit((prev) => {
+        const existingHist = prev.dailyHistory?.[targetDateIso];
+        const nextHistory = existingHist
+          ? trimDailyHistory(
+              {
+                ...prev.dailyHistory,
+                [targetDateIso]: buildDayHistoryEntry(targetDateIso, cleaned),
+              },
+              90
+            )
+          : prev.dailyHistory || {};
+        return {
+          days: {
+            ...prev.days,
+            [dayKey]: cleaned,
+          },
+          aiSummary: aiSummary.slice(0, 1450),
+          dailyHistory: nextHistory,
+        };
+      });
+    },
+    [commit]
+  );
+
   const reorderBlocks = useCallback(
-    (dayKey: DayKey, fromIndex: number, toIndex: number) => {
+    (dayKey: DayKey, fromIndex: number, toIndex: number, blockCount = 1) => {
       if (fromIndex === toIndex) return;
       commit((prev) => ({
         ...prev,
         days: {
           ...prev.days,
-          [dayKey]: reorderScheduleBlocks(prev.days[dayKey] || [], fromIndex, toIndex),
+          [dayKey]: reorderScheduleBlocks(prev.days[dayKey] || [], fromIndex, toIndex, blockCount),
         },
       }));
     },
     [commit]
   );
 
-  const flushScheduleSync = useCallback(() => {
-    void persistToCloud(scheduleRef.current);
-  }, [persistToCloud]);
+  /**
+   * Bidirectional server-first sync for weeklySchedule:
+   * - Fetches fresh data directly from Cloud Firestore server (`getDocFromServer`), bypassing
+   *   stale Safari/Tablet IndexedDB cache.
+   * - Never overwrites newer remote changes from another device unless THIS device has unsaved
+   *   offline edits (`dirtyLocal === true`) that are strictly newer.
+   */
+  const syncScheduleWithCloud = useCallback(async (): Promise<{
+    ok: boolean;
+    errorMessage?: string;
+  }> => {
+    if (!user) return { ok: false, errorMessage: 'Sin sesión de Google activa.' };
+    if (isFirestoreQuotaPaused()) {
+      return {
+        ok: false,
+        errorMessage:
+          'Cuota diaria gratuita de Firebase Firestore alcanzada. Tu horario sigue guardado en este dispositivo.',
+      };
+    }
+    const path = `users/${user.uid}/weeklySchedule/current`;
+    try {
+      const snap = await getDoc(doc(db, `users/${user.uid}/weeklySchedule`, 'current'));
+      if (!snap.exists()) {
+        const pushed = await persistToCloud(scheduleRef.current);
+        return pushed ? { ok: true } : { ok: false, errorMessage: 'No se pudo subir el horario.' };
+      }
+      const d = snap.data() as Partial<WeeklyScheduleData> & { updatedAt?: unknown };
+      const cloudUpdatedAtMs = extractFirestoreMillis(d.updatedAt);
+      const base = buildDefaultWeeklySchedule({ strengthPlans, runPlans });
+      const merged = mergeCloudScheduleWithLocal({
+        localSchedule: scheduleRef.current,
+        localMeta: metaRef.current,
+        cloudData: d,
+        cloudUpdatedAtMs,
+        defaultSchedule: base,
+      });
+      if (merged.shouldPushLocalToCloud) {
+        const pushed = await persistToCloud(scheduleRef.current);
+        return pushed ? { ok: true } : { ok: false, errorMessage: 'No se pudo guardar el horario en Firestore.' };
+      }
+      if (merged.acceptedCloud) {
+        scheduleRef.current = merged.schedule;
+        setSchedule(merged.schedule);
+        metaRef.current = markScheduleSyncedInMeta(
+          metaRef.current,
+          cloudUpdatedAtMs || Date.now()
+        );
+        saveScheduleMeta(metaRef.current);
+      }
+      return { ok: true };
+    } catch (error) {
+      const alert = reportFirestoreError(error, OperationType.GET, path);
+      return { ok: false, errorMessage: alert.message };
+    }
+  }, [user, persistToCloud, strengthPlans, runPlans]);
+
+  const flushScheduleSync = useCallback(async (): Promise<boolean> => {
+    const res = await syncScheduleWithCloud();
+    return res.ok;
+  }, [syncScheduleWithCloud]);
 
   return {
     schedule,
@@ -342,6 +487,8 @@ export function useScheduleStore(
     reorderBlocks,
     resetDayToAuto,
     applyAiWeeklySchedule,
+    applyAiDaySchedule,
     flushScheduleSync,
+    syncScheduleWithCloud,
   };
 }

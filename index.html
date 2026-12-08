@@ -11,12 +11,12 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
     <link rel="shortcut icon" href="/pwa-192x192.png" />
-    <title>Plan CNP · Entreno, Nutrición y Estudio</title>
+    <title>Plan CNP · Entrenamiento, Nutrición y Estudio</title>
     <meta
       name="description"
       content="App unificada de Oposición Policía Nacional (Escala Básica): Entrenamiento de Fuerza y Carrera, Nutrición y Nevera con Escáner IA, y Estudio Edupol BOE 2026 con sincronización en la nube."
     />
-    <meta property="og:title" content="Plan CNP · Entreno, Nutrición y Estudio" />
+    <meta property="og:title" content="Plan CNP · Entrenamiento, Nutrición y Estudio" />
     <meta
       property="og:description"
       content="App unificada de Oposición Policía Nacional (Escala Básica): Entrenamiento de Fuerza y Carrera, Nutrición y Nevera con Escáner IA, y Estudio Edupol BOE 2026 con sincronización en la nube."
@@ -31,7 +31,111 @@
     />
   </head>
   <body class="bg-[#090e17] text-[#f1f5f9] antialiased selection:bg-sky-500/30 selection:text-sky-100">
-    <div id="root"></div>
+    <div id="root">
+      <div
+        id="plan-cnp-boot"
+        style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#090e17;color:#f1f5f9;"
+      >
+        <img
+          src="/pwa-192x192.png"
+          alt="Plan CNP"
+          width="64"
+          height="64"
+          style="width:64px;height:64px;border-radius:16px;margin-bottom:14px;border:1px solid rgba(56,189,248,0.3);"
+        />
+        <div style="font-size:20px;font-weight:700;letter-spacing:-0.01em;">Plan CNP</div>
+        <div id="plan-cnp-boot-status" style="font-size:13px;color:#94a3b8;margin-top:6px;">
+          Cargando tu plan de oposición...
+        </div>
+        <div
+          id="plan-cnp-boot-recovery"
+          style="display:none;margin-top:20px;max-width:340px;width:100%;padding:16px;border-radius:16px;background:#111927;border:1px solid #223047;"
+        >
+          <div style="font-size:13px;color:#cbd5e1;line-height:1.45;margin-bottom:12px;">
+            La app tardó en arrancar o tenía una versión anterior guardada en caché.
+          </div>
+          <div
+            id="plan-cnp-boot-err"
+            style="display:none;font-size:11px;color:#fda4af;background:#090e17;padding:8px;border-radius:8px;margin-bottom:12px;word-break:break-word;text-align:left;"
+          ></div>
+          <button
+            id="plan-cnp-reset-btn"
+            type="button"
+            style="width:100%;min-height:44px;border:none;border-radius:12px;background:#38bdf8;color:#020617;font-size:13px;font-weight:700;cursor:pointer;"
+          >
+            Limpiar caché y abrir Plan CNP
+          </button>
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var shown = false;
+        function showRecovery(msg) {
+          if (window.__PLAN_CNP_MOUNTED__) return;
+          var box = document.getElementById('plan-cnp-boot-recovery');
+          var status = document.getElementById('plan-cnp-boot-status');
+          var errEl = document.getElementById('plan-cnp-boot-err');
+          if (box) box.style.display = 'block';
+          if (status) status.textContent = 'Necesita actualizar la caché del dispositivo';
+          if (msg && errEl) {
+            errEl.style.display = 'block';
+            errEl.textContent = String(msg).slice(0, 260);
+          }
+          shown = true;
+        }
+        window.addEventListener('error', function (ev) {
+          if (!window.__PLAN_CNP_MOUNTED__) {
+            showRecovery((ev && ev.message) || 'Error cargando módulo');
+          }
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (!window.__PLAN_CNP_MOUNTED__) {
+            var r = ev && ev.reason;
+            showRecovery((r && r.message) || r || 'Error al iniciar');
+          }
+        });
+        setTimeout(function () {
+          if (!window.__PLAN_CNP_MOUNTED__ && !shown) {
+            showRecovery('');
+          }
+        }, 6000);
+        var btn = document.getElementById('plan-cnp-reset-btn');
+        if (btn) {
+          btn.addEventListener('click', function () {
+            btn.textContent = 'Actualizando...';
+            var jobs = [];
+            if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+              jobs.push(
+                navigator.serviceWorker.getRegistrations().then(function (regs) {
+                  return Promise.all(
+                    regs.map(function (r) {
+                      return r.unregister();
+                    })
+                  );
+                })
+              );
+            }
+            if ('caches' in window && caches.keys) {
+              jobs.push(
+                caches.keys().then(function (keys) {
+                  return Promise.all(
+                    keys.map(function (k) {
+                      return caches.delete(k);
+                    })
+                  );
+                })
+              );
+            }
+            Promise.all(jobs)
+              .catch(function () {})
+              .finally(function () {
+                window.location.replace(window.location.pathname + '?v=' + Date.now());
+              });
+          });
+        }
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

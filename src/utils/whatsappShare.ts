@@ -1,17 +1,34 @@
+import type { PsicoHistoryRecord } from '../data/psicosData';
 import type { StudyHistoryRecord } from '../types/study';
-import type { WorkoutLog } from '../types/training';
+import type { BodyStatus, BodyWeightEntry, WorkoutLog } from '../types/training';
+import type { RaulLineChartPoint, RaulReportCardData } from './raulReportCard';
 import type { ScheduleAdherenceMetrics } from './scheduleMetrics';
 import { formatClock, formatPace } from './trainingMath';
 
 export interface WhatsAppSharePayload {
-  kind: 'workout' | 'study' | 'weight' | 'daily_summary';
+  kind:
+    | 'workout'
+    | 'study'
+    | 'topic_read'
+    | 'psicos'
+    | 'weight'
+    | 'daily_summary'
+    | 'weekly_summary'
+    | 'monthly_summary';
   title: string;
   message: string;
   whatsappUrl: string;
+  chartCard: RaulReportCardData;
 }
 
 export function buildWhatsAppUrl(message: string): string {
   return `https://wa.me/?text=${encodeURIComponent(message)}`;
+}
+
+function formatBodyStatusEs(status: BodyStatus): string {
+  if (status === 'pain') return 'DOLOR';
+  if (status === 'caution') return 'Molestia leve';
+  return 'OK';
 }
 
 export function formatWorkoutWhatsAppMessage(
@@ -30,41 +47,135 @@ export function formatWorkoutWhatsAppMessage(
     | 'shoulderStatus'
     | 'lumbarStatus'
     | 'notes'
+    | 'estimatedKcalBurn'
   >,
   coachUrl?: string
 ): WhatsAppSharePayload {
+  const isRun = log.modality === 'run';
+  const isStrength = log.modality === 'strength';
+  const paceStr = log.avgPaceSecPerKm > 0 ? formatPace(log.avgPaceSecPerKm) : '—';
+
   const lines: string[] = [
-    `Plan CNP · Entreno completado (${athleteName})`,
-    `Sesión: ${log.title} (${log.date})`,
+    `Hola Raúl, acabo de completar el entrenamiento de hoy (${log.date}):`,
+    `• Sesión: ${log.title}`,
   ];
 
-  if (log.modality === 'run') {
-    const pace = log.avgPaceSecPerKm > 0 ? formatPace(log.avgPaceSecPerKm) : '—';
-    lines.push(`Distancia: ${log.distanceKm.toFixed(2)} km · Ritmo medio: ${pace} · ${log.durationMin} min`);
-  } else if (log.modality === 'strength') {
+  if (isRun) {
     lines.push(
-      `Fuerza: ${log.durationMin} min · ${log.totalSets} series · ${log.pullupsTotal} dominadas`
+      `• Carrera: ${log.distanceKm.toFixed(2)} km · Ritmo medio ${paceStr} · ${log.durationMin} min`
+    );
+  } else if (isStrength) {
+    lines.push(
+      `• Fuerza: ${log.durationMin} min · ${log.totalSets} series · ${log.pullupsTotal} dominadas`
     );
   } else {
-    lines.push(`Recuperación activa: ${log.durationMin} min`);
+    lines.push(`• Recuperación activa: ${log.durationMin} min`);
   }
 
   lines.push(
-    `Esfuerzo RPE ${log.effortRpe}/10 · Hombro: ${log.shoulderStatus.toUpperCase()} · Lumbar: ${log.lumbarStatus.toUpperCase()}`
+    `• Sensaciones: RPE ${log.effortRpe}/10 · Hombro: ${formatBodyStatusEs(
+      log.shoulderStatus
+    )} · Zona lumbar: ${formatBodyStatusEs(log.lumbarStatus)}`
   );
+
   if (log.notes.trim()) {
-    lines.push(`Notas: ${log.notes.trim().slice(0, 180)}`);
+    lines.push(`• Notas: ${log.notes.trim().slice(0, 180)}`);
   }
   if (coachUrl) {
-    lines.push(`Panel preparador en vivo: ${coachUrl}`);
+    lines.push(`Panel en vivo: ${coachUrl}`);
   }
 
   const message = lines.join('\n');
+  const hasAlert = log.shoulderStatus !== 'ok' || log.lumbarStatus !== 'ok';
+
+  const chartCard: RaulReportCardData = {
+    kind: 'workout',
+    badge: isRun ? 'Carrera completada' : isStrength ? 'Fuerza completada' : 'Recuperación',
+    title: log.title,
+    subtitle: `${log.durationMin} min · Esfuerzo RPE ${log.effortRpe}/10`,
+    dateLabel: log.date,
+    athleteName,
+    accent: isRun ? 'emerald' : 'sky',
+    headlineValue: isRun
+      ? `${log.distanceKm.toFixed(2)} km`
+      : isStrength
+      ? `${log.pullupsTotal} dom.`
+      : `${log.durationMin} min`,
+    headlineLabel: isRun
+      ? `Ritmo ${paceStr}`
+      : isStrength
+      ? `${log.totalSets} series completadas`
+      : 'Descarga activa',
+    statusTag: {
+      text: hasAlert ? 'REVISAR MOLESTIA ARTICULAR' : 'ARTICULACIONES OK',
+      tone: hasAlert ? 'amber' : 'emerald',
+    },
+    metrics: isRun
+      ? [
+          { label: 'Distancia', value: `${log.distanceKm.toFixed(2)} km`, tone: 'emerald' },
+          { label: 'Ritmo medio', value: paceStr, tone: 'sky' },
+          { label: 'Duración', value: `${log.durationMin} min`, tone: 'slate' },
+          {
+            label: 'Gasto est.',
+            value: `${log.estimatedKcalBurn || Math.round(log.durationMin * 9)} kcal`,
+            tone: 'amber',
+          },
+        ]
+      : [
+          { label: 'Dominadas', value: `${log.pullupsTotal}`, sub: 'reps totales', tone: 'sky' },
+          { label: 'Series', value: `${log.totalSets}`, sub: 'completadas', tone: 'emerald' },
+          { label: 'Duración', value: `${log.durationMin} min`, tone: 'slate' },
+          {
+            label: 'Gasto est.',
+            value: `${log.estimatedKcalBurn || Math.round(log.durationMin * 6)} kcal`,
+            tone: 'amber',
+          },
+        ],
+    bars: [
+      {
+        label: 'Esfuerzo percibido (RPE)',
+        value: log.effortRpe,
+        max: 10,
+        valueLabel: `${log.effortRpe}/10`,
+        tone: log.effortRpe >= 9 ? 'amber' : isRun ? 'emerald' : 'sky',
+      },
+      ...(isRun
+        ? [
+            {
+              label: 'Volumen de sesión',
+              value: Math.min(12, Math.max(0.5, log.distanceKm)),
+              max: 12,
+              valueLabel: `${log.distanceKm.toFixed(2)} km`,
+              tone: 'emerald' as const,
+            },
+          ]
+        : [
+            {
+              label: 'Volumen de series',
+              value: Math.min(24, Math.max(1, log.totalSets)),
+              max: 24,
+              valueLabel: `${log.totalSets} series`,
+              tone: 'sky' as const,
+            },
+          ]),
+    ],
+    joints: {
+      shoulder: log.shoulderStatus,
+      lumbar: log.lumbarStatus,
+      rpe: log.effortRpe,
+    },
+    footerNote: log.notes.trim()
+      ? `Nota: ${log.notes.trim().slice(0, 95)}`
+      : 'Reporte de entrenamiento · Plan CNP para Raúl',
+    fileName: `entreno-raul-${log.date}.png`,
+  };
+
   return {
     kind: 'workout',
-    title: 'Entreno listo para el grupo WhatsApp',
+    title: 'Enviar entrenamiento a Raúl',
     message,
     whatsappUrl: buildWhatsAppUrl(message),
+    chartCard,
   };
 }
 
@@ -77,23 +188,233 @@ export function formatStudyWhatsAppMessage(
   cutoff: number,
   coachUrl?: string
 ): WhatsAppSharePayload {
-  const apto = rec.score >= cutoff ? 'APTO' : 'POR DEBAJO DEL CORTE';
+  const isApto = rec.score >= cutoff;
+  const dateShort = rec.date.slice(0, 10);
+  const accPct = rec.total > 0 ? Math.round((rec.correct / rec.total) * 100) : 0;
+
   const lines = [
-    `Plan CNP · Test Edupol completado (${athleteName})`,
-    `${rec.label} (${rec.mode === 'simulacro' ? 'Simulacro oficial' : 'Estudio'})`,
-    `Nota: ${rec.score.toFixed(2)} / 10 (Corte ${cutoff.toFixed(2)}) · ${apto}`,
-    `Aciertos: ${rec.correct}/${rec.total} · Fallos: ${rec.wrong} · Blancos: ${rec.blank}`,
+    `Hola Raúl, acabo de terminar un test de estudio (${dateShort}):`,
+    `• Prueba: ${rec.label} (${rec.mode === 'simulacro' ? 'Simulacro oficial' : 'Estudio'})`,
+    `• Nota: ${rec.score.toFixed(2)} / 10 (Corte ${cutoff.toFixed(2)}) · ${
+      isApto ? 'APTO' : 'POR DEBAJO DEL CORTE'
+    }`,
+    `• Desglose: ${rec.correct} aciertos · ${rec.wrong} fallos · ${rec.blank} en blanco (${accPct}% acierto)`,
   ];
   if (coachUrl) {
-    lines.push(`Panel preparador en vivo: ${coachUrl}`);
+    lines.push(`Panel en vivo: ${coachUrl}`);
   }
   const message = lines.join('\n');
+
+  const chartCard: RaulReportCardData = {
+    kind: 'study',
+    badge: rec.mode === 'simulacro' ? 'Simulacro CNP' : 'Test de Estudio',
+    title: rec.label,
+    subtitle: `${rec.total} preguntas · Corte objetivo ${cutoff.toFixed(2)}`,
+    dateLabel: dateShort,
+    athleteName,
+    accent: isApto ? 'emerald' : 'amber',
+    headlineValue: rec.score.toFixed(2),
+    headlineLabel: isApto ? 'APTO SOBRE CORTE' : `CORTE ${cutoff.toFixed(2)}`,
+    statusTag: {
+      text: isApto ? 'APTO · POR ENCIMA DEL CORTE' : 'REPASAR FALLOS DEL TEMA',
+      tone: isApto ? 'emerald' : 'rose',
+    },
+    metrics: [
+      { label: 'Nota neta', value: `${rec.score.toFixed(2)}`, sub: 'escala 0–10', tone: isApto ? 'emerald' : 'amber' },
+      { label: 'Aciertos', value: `${rec.correct}/${rec.total}`, sub: `${accPct}%`, tone: 'emerald' },
+      { label: 'Fallos', value: `${rec.wrong}`, sub: 'penalizan 0,50', tone: rec.wrong > 0 ? 'rose' : 'slate' },
+      { label: 'En blanco', value: `${rec.blank}`, sub: 'sin penalizar', tone: 'slate' },
+    ],
+    bars: [
+      {
+        label: 'Nota vs 10,00',
+        value: Math.max(0, rec.score),
+        max: 10,
+        valueLabel: `${rec.score.toFixed(2)} / 10`,
+        tone: isApto ? 'emerald' : 'amber',
+      },
+      {
+        label: 'Aciertos',
+        value: rec.correct,
+        max: Math.max(1, rec.total),
+        valueLabel: `${rec.correct} (${accPct}%)`,
+        tone: 'emerald',
+      },
+      {
+        label: 'Fallos',
+        value: rec.wrong,
+        max: Math.max(1, rec.total),
+        valueLabel: `${rec.wrong}`,
+        tone: 'rose',
+      },
+    ],
+    footerNote: `Corte CNP configurado: ${cutoff.toFixed(2)} · Plan CNP para Raúl`,
+    fileName: `test-estudio-raul-${dateShort}.png`,
+  };
+
   return {
     kind: 'study',
-    title: 'Resultado del test listo para WhatsApp',
+    title: 'Enviar resultado de estudio a Raúl',
     message,
     whatsappUrl: buildWhatsAppUrl(message),
+    chartCard,
   };
+}
+
+export function formatTopicReadWhatsAppMessage(
+  athleteName: string,
+  temaNum: number,
+  temaTitle: string,
+  dateIso: string,
+  coachUrl?: string
+): WhatsAppSharePayload {
+  const lines = [
+    `Hola Raúl, acabo de leer y repasar el tema de hoy (${dateIso}):`,
+    `• Tema ${temaNum}: ${temaTitle}`,
+    `• Registrado en la Curva del Olvido y listo para test de repaso.`,
+  ];
+  if (coachUrl) {
+    lines.push(`Panel en vivo: ${coachUrl}`);
+  }
+  const message = lines.join('\n');
+
+  const chartCard: RaulReportCardData = {
+    kind: 'topic_read',
+    badge: 'Tema estudiado',
+    title: `Tema ${temaNum} · ${temaTitle}`,
+    subtitle: 'Lectura y estudio completado · Curva del Olvido actualizada',
+    dateLabel: dateIso,
+    athleteName,
+    accent: 'sky',
+    headlineValue: `T${temaNum}`,
+    headlineLabel: 'COMPLETADO',
+    statusTag: {
+      text: 'TEMA LEÍDO Y REGISTRADO',
+      tone: 'emerald',
+    },
+    metrics: [
+      { label: 'Tema', value: `Tema ${temaNum}`, sub: 'Temario Oficial', tone: 'sky' },
+      { label: 'Estado', value: 'Leído', sub: 'Sesión cerrada', tone: 'emerald' },
+      { label: 'Fecha', value: dateIso.slice(5), sub: dateIso.slice(0, 4), tone: 'slate' },
+    ],
+    bars: [
+      {
+        label: 'Retención estimada tras lectura',
+        value: 92,
+        max: 100,
+        valueLabel: '92%',
+        tone: 'emerald',
+      },
+    ],
+    footerNote: 'Lectura completada · Plan CNP para Raúl',
+    fileName: `tema-${temaNum}-raul-${dateIso}.png`,
+  };
+
+  return {
+    kind: 'topic_read',
+    title: `Enviar Tema ${temaNum} leído a Raúl`,
+    message,
+    whatsappUrl: buildWhatsAppUrl(message),
+    chartCard,
+  };
+}
+
+export function formatPsicoWhatsAppMessage(
+  athleteName: string,
+  rec: PsicoHistoryRecord,
+  cutoff: number,
+  coachUrl?: string
+): WhatsAppSharePayload {
+  const isApto = rec.score >= cutoff;
+  const dateShort = rec.date.slice(0, 10);
+  const mins = Math.floor(rec.timeSpentSec / 60);
+  const secs = rec.timeSpentSec % 60;
+  const timeTxt = `${mins}m ${String(secs).padStart(2, '0')}s`;
+  const accPct = rec.total > 0 ? Math.round((rec.correct / rec.total) * 100) : 0;
+
+  const lines = [
+    `Hola Raúl, acabo de terminar un psicotécnico (${dateShort}):`,
+    `• Prueba: ${rec.label}`,
+    `• Nota: ${rec.score.toFixed(2)} / 10 (Corte ${cutoff.toFixed(2)}) · ${
+      isApto ? 'APTO' : 'BAJO CORTE'
+    }`,
+    `• Desglose: ${rec.correct}/${rec.total} aciertos · ${rec.wrong} fallos · ${rec.blank} blancos · Tiempo ${timeTxt}`,
+  ];
+  if (coachUrl) {
+    lines.push(`Panel en vivo: ${coachUrl}`);
+  }
+  const message = lines.join('\n');
+
+  const chartCard: RaulReportCardData = {
+    kind: 'psicos',
+    badge: 'Psicotécnico CNP',
+    title: rec.label,
+    subtitle: `Fórmula oficial 4 opciones (-0,33) · Tiempo ${timeTxt}`,
+    dateLabel: dateShort,
+    athleteName,
+    accent: isApto ? 'emerald' : 'amber',
+    headlineValue: rec.score.toFixed(2),
+    headlineLabel: isApto ? 'APTO PSICOS' : `CORTE ${cutoff.toFixed(2)}`,
+    statusTag: {
+      text: isApto ? 'PSICOTÉCNICO APTO' : 'SEGUIR PULIENDO VELOCIDAD',
+      tone: isApto ? 'emerald' : 'amber',
+    },
+    metrics: [
+      { label: 'Nota', value: rec.score.toFixed(2), sub: 'escala 0–10', tone: isApto ? 'emerald' : 'amber' },
+      { label: 'Aciertos', value: `${rec.correct}/${rec.total}`, sub: `${accPct}%`, tone: 'emerald' },
+      { label: 'Fallos', value: `${rec.wrong}`, sub: 'restan 1/3', tone: rec.wrong > 0 ? 'rose' : 'slate' },
+      { label: 'Tiempo', value: timeTxt, sub: 'cronometrado', tone: 'sky' },
+    ],
+    bars: [
+      {
+        label: 'Puntuación psicotécnica',
+        value: Math.max(0, rec.score),
+        max: 10,
+        valueLabel: `${rec.score.toFixed(2)} / 10`,
+        tone: isApto ? 'emerald' : 'amber',
+      },
+      {
+        label: 'Precisión',
+        value: rec.correct,
+        max: Math.max(1, rec.total),
+        valueLabel: `${accPct}%`,
+        tone: 'sky',
+      },
+    ],
+    footerNote: 'Psicotécnicos Escala Básica · Plan CNP para Raúl',
+    fileName: `psicos-raul-${dateShort}.png`,
+  };
+
+  return {
+    kind: 'psicos',
+    title: 'Enviar psicotécnico a Raúl',
+    message,
+    whatsappUrl: buildWhatsAppUrl(message),
+    chartCard,
+  };
+}
+
+function buildChronologicalWeightPoints(
+  allWeights: Array<Pick<BodyWeightEntry, 'date' | 'weightKg'>>,
+  latestDateIso?: string,
+  latestWeightKg?: number
+): Array<{ date: string; label: string; value: number }> {
+  const map = new Map<string, number>();
+  for (const w of allWeights) {
+    if (w && w.date && Number.isFinite(w.weightKg)) {
+      map.set(w.date, Number(w.weightKg.toFixed(1)));
+    }
+  }
+  if (latestDateIso && typeof latestWeightKg === 'number' && Number.isFinite(latestWeightKg)) {
+    map.set(latestDateIso, Number(latestWeightKg.toFixed(1)));
+  }
+  return Array.from(map.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([date, value]) => ({
+      date,
+      label: `${date.slice(8, 10)}/${date.slice(5, 7)}`,
+      value,
+    }));
 }
 
 export function formatWeightWhatsAppMessage(
@@ -102,26 +423,106 @@ export function formatWeightWhatsAppMessage(
   targetWeightKg: number,
   dateIso: string,
   note?: string,
-  coachUrl?: string
+  coachUrl?: string,
+  allWeights: Array<Pick<BodyWeightEntry, 'date' | 'weightKg'>> = []
 ): WhatsAppSharePayload {
-  const delta = Number((weightKg - targetWeightKg).toFixed(1));
-  const deltaLabel = delta > 0 ? `+${delta} kg sobre objetivo` : `${delta} kg respecto al objetivo`;
+  const chrono = buildChronologicalWeightPoints(allWeights, dateIso, weightKg);
+  const startWeight = chrono.length > 0 ? chrono[0].value : weightKg;
+  const totalDelta = Number((weightKg - startWeight).toFixed(1));
+  const prevWeight = chrono.length >= 2 ? chrono[chrono.length - 2].value : null;
+  const prevDelta = prevWeight !== null ? Number((weightKg - prevWeight).toFixed(1)) : null;
+
+  const deltaToTarget = Number((weightKg - targetWeightKg).toFixed(1));
+  const deltaTargetLabel =
+    deltaToTarget > 0
+      ? `Faltan ${deltaToTarget.toFixed(1)} kg para meta`
+      : 'Peso objetivo logrado';
+  const totalDeltaText =
+    chrono.length >= 2
+      ? `${totalDelta > 0 ? '+' : ''}${totalDelta.toFixed(1)} kg desde inicio (${startWeight.toFixed(1)} kg)`
+      : 'Primer registro en histórico';
+
   const lines = [
-    `Plan CNP · Pesaje registrado (${athleteName})`,
-    `Peso en ayunas (${dateIso}): ${weightKg.toFixed(1)} kg (Objetivo ${targetWeightKg.toFixed(1)} kg · ${deltaLabel})`,
+    `Hola Raúl, te paso mi pesaje en ayunas (${dateIso}):`,
+    `• Peso hoy: ${weightKg.toFixed(1)} kg (Objetivo ${targetWeightKg.toFixed(1)} kg · ${deltaTargetLabel})`,
+    `• Progreso total (${chrono.length} pesaje${chrono.length === 1 ? '' : 's'}): ${totalDeltaText}`,
   ];
+  if (prevDelta !== null) {
+    lines.push(
+      `• Cambio vs pesaje anterior: ${prevDelta > 0 ? '+' : ''}${prevDelta.toFixed(1)} kg`
+    );
+  }
   if (note?.trim()) {
-    lines.push(`Nota: ${note.trim().slice(0, 140)}`);
+    lines.push(`• Nota: ${note.trim().slice(0, 140)}`);
   }
   if (coachUrl) {
-    lines.push(`Panel preparador en vivo: ${coachUrl}`);
+    lines.push(`Panel en vivo: ${coachUrl}`);
   }
   const message = lines.join('\n');
+
+  const chartPoints: RaulLineChartPoint[] = chrono.map((p) => ({
+    label: p.label,
+    value: p.value,
+  }));
+
+  const chartCard: RaulReportCardData = {
+    kind: 'weight',
+    badge: 'Evolución de Peso',
+    title: `${weightKg.toFixed(1)} kg · Progreso completo`,
+    subtitle: `${totalDeltaText} · ${deltaTargetLabel}`,
+    dateLabel: dateIso,
+    athleteName,
+    accent: deltaToTarget <= 0 || totalDelta < 0 ? 'emerald' : 'amber',
+    headlineValue: `${weightKg.toFixed(1)} kg`,
+    headlineLabel:
+      chrono.length >= 2
+        ? `${totalDelta > 0 ? '+' : ''}${totalDelta.toFixed(1)} kg acum.`
+        : deltaTargetLabel,
+    metrics: [
+      { label: 'Peso hoy', value: `${weightKg.toFixed(1)} kg`, sub: dateIso, tone: 'emerald' },
+      {
+        label: 'Acumulado',
+        value: chrono.length >= 2 ? `${totalDelta > 0 ? '+' : ''}${totalDelta.toFixed(1)} kg` : '—',
+        sub: `Inicio ${startWeight.toFixed(1)} kg`,
+        tone: totalDelta <= 0 ? 'emerald' : 'amber',
+      },
+      {
+        label: 'Últ. cambio',
+        value: prevDelta !== null ? `${prevDelta > 0 ? '+' : ''}${prevDelta.toFixed(1)} kg` : '—',
+        sub: `${chrono.length} pesajes`,
+        tone: prevDelta !== null && prevDelta <= 0 ? 'sky' : 'amber',
+      },
+      {
+        label: 'Meta CNP',
+        value: `${targetWeightKg.toFixed(1)} kg`,
+        sub: deltaToTarget > 0 ? `Faltan ${deltaToTarget.toFixed(1)} kg` : 'Cumplida',
+        tone: deltaToTarget <= 0 ? 'emerald' : 'slate',
+      },
+    ],
+    lineChart: {
+      title: `Evolución de todos los pesajes (${chrono.length} registro${chrono.length === 1 ? '' : 's'})`,
+      subtitle:
+        chrono.length >= 2
+          ? `${startWeight.toFixed(1)} → ${weightKg.toFixed(1)} kg (${totalDelta > 0 ? '+' : ''}${totalDelta.toFixed(1)} kg)`
+          : `${weightKg.toFixed(1)} kg`,
+      points: chartPoints,
+      targetValue: targetWeightKg,
+      targetLabel: `Meta ${targetWeightKg.toFixed(1)} kg`,
+      unit: 'kg',
+      accent: 'emerald',
+    },
+    footerNote: note?.trim()
+      ? `Nota: ${note.trim().slice(0, 95)}`
+      : 'Evolución completa de pesajes · Plan CNP para Raúl',
+    fileName: `peso-progreso-raul-${dateIso}.png`,
+  };
+
   return {
     kind: 'weight',
-    title: 'Pesaje listo para el grupo WhatsApp',
+    title: 'Enviar evolución de peso a Raúl',
     message,
     whatsappUrl: buildWhatsAppUrl(message),
+    chartCard,
   };
 }
 
@@ -144,25 +545,256 @@ export function formatDailySummaryWhatsAppMessage(input: {
   scheduleMetrics: ScheduleAdherenceMetrics;
   coachUrl?: string;
 }): WhatsAppSharePayload {
+  const dailyDetail = input.scheduleMetrics.dailyDetail;
+  const horarioTxt =
+    dailyDetail.elapsedTotal > 0
+      ? `Hoy hasta ${dailyDetail.nowHHMM}: ${dailyDetail.elapsedPct}% (${dailyDetail.elapsedDone}/${dailyDetail.elapsedTotal} bloques · ${input.scheduleMetrics.daily.completedHours}h/${input.scheduleMetrics.daily.plannedHours}h)`
+      : `Hoy: ${input.scheduleMetrics.daily.done}/${input.scheduleMetrics.daily.total} bloques`;
+
   const lines = [
-    `Plan CNP · Resumen de progreso (${input.athleteName} · ${input.dateIso})`,
-    `Horario cumplido: Hoy ${input.scheduleMetrics.daily.pct}% (${input.scheduleMetrics.daily.done}/${input.scheduleMetrics.daily.total}) · 7d ${input.scheduleMetrics.weekly.pct}% · 30d ${input.scheduleMetrics.monthly.pct}%`,
-    `Físico: 1.000 m proy. ${formatClock(input.projected1000mSec)} (Obj ${formatClock(input.target1000mSec)}) · Dominadas ${input.currentPullupsMax}/${input.targetPullups}`,
-    `Peso & Dieta: ${input.currentWeightKg.toFixed(1)} kg (Obj ${input.targetWeightKg.toFixed(1)} kg) · Hoy ${input.todayKcal}/${input.targetKcal} kcal · ${input.todayProt}/${input.targetProt} g prot`,
-    `Estudio Edupol: ${
+    `Hola Raúl, te paso el resumen DIARIO (${input.dateIso}):`,
+    `• Horario: ${horarioTxt}`,
+    `• Físico: 1.000 m proy. ${formatClock(input.projected1000mSec)} (Obj ${formatClock(input.target1000mSec)}) · Dominadas ${input.currentPullupsMax}/${input.targetPullups}`,
+    `• Peso & Nutrición hoy: ${input.currentWeightKg.toFixed(1)} kg (Obj ${input.targetWeightKg.toFixed(1)} kg) · ${input.todayKcal}/${input.targetKcal} kcal · ${input.todayProt}/${input.targetProt} g prot`,
+    `• Estudio Edupol (simulacros 100p): ${
       input.studyTestsCount > 0
-        ? `Media ${input.studyAvgScore.toFixed(2)} / corte ${input.studyCutoff.toFixed(2)} (${input.studyTestsCount} tests)`
-        : 'Sin simulacros aún'
+        ? `Media ${input.studyAvgScore.toFixed(2)} / corte ${input.studyCutoff.toFixed(2)} (${input.studyTestsCount} sim.)`
+        : 'Sin simulacros de 100 preguntas aún'
     }`,
   ];
   if (input.coachUrl) {
-    lines.push(`Panel preparador en vivo: ${input.coachUrl}`);
+    lines.push(`Panel en vivo: ${input.coachUrl}`);
   }
   const message = lines.join('\n');
+
+  const chartCard: RaulReportCardData = {
+    kind: 'daily_summary',
+    badge: 'Resumen diario CNP',
+    title: `Balance del día · ${input.athleteName}`,
+    subtitle: `Horario hasta ${dailyDetail.nowHHMM}: ${dailyDetail.elapsedPct}% · ${input.scheduleMetrics.daily.completedHours}h cumplidas`,
+    dateLabel: input.dateIso,
+    athleteName: input.athleteName,
+    accent: 'sky',
+    headlineValue: `${dailyDetail.elapsedPct}%`,
+    headlineLabel: `HOY (${dailyDetail.nowHHMM})`,
+    metrics: [
+      {
+        label: '1.000 m proy.',
+        value: formatClock(input.projected1000mSec),
+        sub: `Obj ${formatClock(input.target1000mSec)}`,
+        tone: 'emerald',
+      },
+      {
+        label: 'Dominadas',
+        value: `${input.currentPullupsMax}/${input.targetPullups}`,
+        sub: 'máximo actual',
+        tone: 'sky',
+      },
+      {
+        label: 'Peso hoy',
+        value: `${input.currentWeightKg.toFixed(1)} kg`,
+        sub: `Obj ${input.targetWeightKg.toFixed(1)} kg`,
+        tone: 'amber',
+      },
+      {
+        label: 'Media 100p',
+        value: input.studyTestsCount > 0 ? input.studyAvgScore.toFixed(2) : '—',
+        sub: `Corte ${input.studyCutoff.toFixed(2)}`,
+        tone: input.studyTestsCount > 0 && input.studyAvgScore >= input.studyCutoff ? 'emerald' : 'rose',
+      },
+    ],
+    bars: [
+      {
+        label: `Cumplimiento horario (hasta ${dailyDetail.nowHHMM})`,
+        value: dailyDetail.elapsedPct,
+        max: 100,
+        valueLabel: `${dailyDetail.elapsedDone}/${dailyDetail.elapsedTotal} (${dailyDetail.elapsedPct}%)`,
+        tone: 'sky',
+      },
+      {
+        label: 'Calorías hoy vs objetivo',
+        value: input.todayKcal,
+        max: Math.max(1, input.targetKcal),
+        valueLabel: `${input.todayKcal}/${input.targetKcal} kcal`,
+        tone: 'amber',
+      },
+      {
+        label: 'Proteína hoy vs objetivo',
+        value: input.todayProt,
+        max: Math.max(1, input.targetProt),
+        valueLabel: `${input.todayProt}/${input.targetProt} g`,
+        tone: 'emerald',
+      },
+    ],
+    footerNote: 'Resumen diario · Plan CNP para Raúl',
+    fileName: `resumen-diario-raul-${input.dateIso}.png`,
+  };
+
   return {
     kind: 'daily_summary',
-    title: 'Resumen diario listo para WhatsApp',
+    title: 'Enviar resumen diario a Raúl',
     message,
     whatsappUrl: buildWhatsAppUrl(message),
+    chartCard,
   };
+}
+
+export interface PeriodSummaryInput {
+  period: 'semanal' | 'mensual';
+  athleteName: string;
+  dateIso: string;
+  daysWindow: number;
+  workoutsCount: number;
+  runKm: number;
+  strengthSessions: number;
+  pullupsTotal: number;
+  totalMinutes: number;
+  projected1000mSec: number;
+  target1000mSec: number;
+  currentWeightKg: number;
+  targetWeightKg: number;
+  allWeights: Array<Pick<BodyWeightEntry, 'date' | 'weightKg'>>;
+  studyAvgScore: number;
+  studyCutoff: number;
+  studySimulacrosCount: number;
+  periodSimulacrosCount: number;
+  scheduleMetrics: ScheduleAdherenceMetrics;
+  coachUrl?: string;
+}
+
+function buildPeriodSummaryWhatsAppMessage(input: PeriodSummaryInput): WhatsAppSharePayload {
+  const isWeekly = input.period === 'semanal';
+  const periodMetric = isWeekly ? input.scheduleMetrics.weekly : input.scheduleMetrics.monthly;
+  const chronoWeights = buildChronologicalWeightPoints(input.allWeights);
+  const startWeight = chronoWeights.length > 0 ? chronoWeights[0].value : input.currentWeightKg;
+  const totalWeightDelta = Number((input.currentWeightKg - startWeight).toFixed(1));
+  const totalHours = Number((input.totalMinutes / 60).toFixed(1));
+
+  const scheduleLine = periodMetric.hasData
+    ? `${periodMetric.pct}% rigor (${periodMetric.done} hechos / ${periodMetric.missed} fallados en ${periodMetric.activeDays}d · ${periodMetric.completedHours}h)`
+    : `Sin días registrados aún en estos ${input.daysWindow} días`;
+
+  const lines = [
+    `Hola Raúl, te paso el resumen ${isWeekly ? 'SEMANAL (7 días)' : 'MENSUAL (30 días)'} (${input.dateIso}):`,
+    `• Entrenamiento: ${input.workoutsCount} sesiones (${input.runKm.toFixed(1)} km carrera · ${input.strengthSessions} fuerza · ${input.pullupsTotal} dom. · ${totalHours} h)`,
+    `• Proyección 1.000 m: ${formatClock(input.projected1000mSec)} (Obj ${formatClock(input.target1000mSec)})`,
+    `• Peso: ${input.currentWeightKg.toFixed(1)} kg (Obj ${input.targetWeightKg.toFixed(1)} kg · ${totalWeightDelta > 0 ? '+' : ''}${totalWeightDelta.toFixed(1)} kg desde inicio)`,
+    `• Cumplimiento horario: ${scheduleLine}`,
+    `• Simulacros 100p Edupol: ${
+      input.studySimulacrosCount > 0
+        ? `Media ${input.studyAvgScore.toFixed(2)} / corte ${input.studyCutoff.toFixed(2)} (${input.periodSimulacrosCount} en el periodo · ${input.studySimulacrosCount} totales)`
+        : 'Sin simulacros de 100 preguntas registrados aún'
+    }`,
+  ];
+  if (input.coachUrl) {
+    lines.push(`Panel en vivo: ${input.coachUrl}`);
+  }
+  const message = lines.join('\n');
+
+  const chartCard: RaulReportCardData = {
+    kind: isWeekly ? 'weekly_summary' : 'monthly_summary',
+    badge: isWeekly ? 'Resumen semanal (7d)' : 'Resumen mensual (30d)',
+    title: `Balance ${isWeekly ? 'semanal' : 'mensual'} · ${input.athleteName}`,
+    subtitle: `${input.workoutsCount} entrenos (${input.runKm.toFixed(1)} km) · Horario ${
+      periodMetric.hasData ? `${periodMetric.pct}%` : 'sin datos'
+    } · Racha ${input.scheduleMetrics.streakDays}d`,
+    dateLabel: input.dateIso,
+    athleteName: input.athleteName,
+    accent: isWeekly ? 'emerald' : 'amber',
+    headlineValue: periodMetric.hasData ? `${periodMetric.pct}%` : `${input.workoutsCount} ses.`,
+    headlineLabel: periodMetric.hasData
+      ? `HORARIO ${isWeekly ? '7D' : '30D'}`
+      : `ENTRENOS ${isWeekly ? '7D' : '30D'}`,
+    metrics: [
+      {
+        label: isWeekly ? 'Carrera 7d' : 'Carrera 30d',
+        value: `${input.runKm.toFixed(1)} km`,
+        sub: `${input.workoutsCount} sesiones (${totalHours}h)`,
+        tone: 'emerald',
+      },
+      {
+        label: 'Peso actual',
+        value: `${input.currentWeightKg.toFixed(1)} kg`,
+        sub:
+          chronoWeights.length >= 2
+            ? `${totalWeightDelta > 0 ? '+' : ''}${totalWeightDelta.toFixed(1)} kg total`
+            : `Obj ${input.targetWeightKg.toFixed(1)} kg`,
+        tone: totalWeightDelta <= 0 ? 'emerald' : 'amber',
+      },
+      {
+        label: 'Horario rigor',
+        value: periodMetric.hasData ? `${periodMetric.pct}%` : '—',
+        sub: `${periodMetric.done} hechos · ${periodMetric.activeDays}d`,
+        tone: 'sky',
+      },
+      {
+        label: 'Media 100p',
+        value: input.studySimulacrosCount > 0 ? input.studyAvgScore.toFixed(2) : '—',
+        sub: `${input.periodSimulacrosCount} sim. (${isWeekly ? '7d' : '30d'})`,
+        tone:
+          input.studySimulacrosCount > 0 && input.studyAvgScore >= input.studyCutoff
+            ? 'emerald'
+            : 'amber',
+      },
+    ],
+    lineChart:
+      chronoWeights.length > 0
+        ? {
+            title: `Curva de peso acumulada (${chronoWeights.length} pesajes)`,
+            subtitle:
+              chronoWeights.length >= 2
+                ? `${startWeight.toFixed(1)} → ${input.currentWeightKg.toFixed(1)} kg`
+                : `${input.currentWeightKg.toFixed(1)} kg`,
+            points: chronoWeights.map((p) => ({ label: p.label, value: p.value })),
+            targetValue: input.targetWeightKg,
+            targetLabel: `Meta ${input.targetWeightKg.toFixed(1)} kg`,
+            unit: 'kg',
+            accent: isWeekly ? 'emerald' : 'amber',
+          }
+        : undefined,
+    bars: [
+      {
+        label: `Cumplimiento horario evaluado (${isWeekly ? '7 días' : '30 días'})`,
+        value: periodMetric.pct,
+        max: 100,
+        valueLabel: periodMetric.hasData
+          ? `${periodMetric.done}/${periodMetric.evaluated} (${periodMetric.pct}%)`
+          : 'Sin registros',
+        tone: 'sky',
+      },
+      {
+        label: 'Nota media simulacros 100p',
+        value: Math.max(0, input.studyAvgScore),
+        max: 10,
+        valueLabel:
+          input.studySimulacrosCount > 0 ? `${input.studyAvgScore.toFixed(2)} / 10` : 'Sin 100p',
+        tone:
+          input.studySimulacrosCount > 0 && input.studyAvgScore >= input.studyCutoff
+            ? 'emerald'
+            : 'amber',
+      },
+    ],
+    footerNote: `Resumen ${input.period} · Plan CNP para Raúl`,
+    fileName: `resumen-${input.period}-raul-${input.dateIso}.png`,
+  };
+
+  return {
+    kind: isWeekly ? 'weekly_summary' : 'monthly_summary',
+    title: isWeekly ? 'Enviar resumen semanal a Raúl' : 'Enviar resumen mensual a Raúl',
+    message,
+    whatsappUrl: buildWhatsAppUrl(message),
+    chartCard,
+  };
+}
+
+export function formatWeeklySummaryWhatsAppMessage(
+  input: Omit<PeriodSummaryInput, 'period' | 'daysWindow'>
+): WhatsAppSharePayload {
+  return buildPeriodSummaryWhatsAppMessage({ ...input, period: 'semanal', daysWindow: 7 });
+}
+
+export function formatMonthlySummaryWhatsAppMessage(
+  input: Omit<PeriodSummaryInput, 'period' | 'daysWindow'>
+): WhatsAppSharePayload {
+  return buildPeriodSummaryWhatsAppMessage({ ...input, period: 'mensual', daysWindow: 30 });
 }

@@ -1,4 +1,14 @@
+export const STUDY_SCHEMA_VERSION = 2;
+export const CURRENT_AUDIT_VERSION = '2026-v2';
+
 export type StudyBlockId = 'A' | 'B' | 'C';
+
+export type StudyQuestionBlock = 'TEORIA' | 'INGLES' | 'PSICOTECNICOS';
+
+export interface StudyQuestionOption {
+  texto: string;
+  esCorrecta: boolean;
+}
 
 export type StudyMode = 'simulacro' | 'estudio';
 
@@ -15,16 +25,17 @@ export interface TemarioItem {
 
 export interface StudyQuestion {
   id: string;
-  tema: number;
-  bloque: StudyBlockId;
+  bloque: StudyQuestionBlock;
+  tema: number | null;
   enunciado: string;
-  opciones: [string, string, string];
-  correcta: 0 | 1 | 2;
-  ref: string;
-  exp: string;
-  fuente: string;
-  ts: number;
-  isBase?: boolean;
+  opciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption];
+  permitirBarajado: boolean;
+  retroalimentacion: string;
+  actualizadaBOE: boolean;
+  notaActualizacion?: string;
+  auditVersion?: string;
+  origen: string;
+  ts?: number;
 }
 
 export interface QuestionStat {
@@ -39,11 +50,14 @@ export interface BlockStatEntry {
   t: number;
 }
 
+export type StudyExamType = 'SIMULACRO_100' | 'TEST_TEMA';
+
 export interface StudyHistoryRecord {
   id: string;
   date: string;
   label: string;
   mode: StudyMode;
+  examType?: StudyExamType;
   total: number;
   correct: number;
   wrong: number;
@@ -57,12 +71,38 @@ export interface StudyHistoryRecord {
   blockStats: Record<StudyBlockId, BlockStatEntry>;
 }
 
+export interface DriveTemarioTopicEntry {
+  fileId: string;
+  name: string;
+  modifiedTime?: string;
+  webViewLink?: string;
+  size?: string;
+}
+
+export interface DriveTemarioIndex {
+  folderId: string;
+  folderName: string;
+  lastSyncedAt: string;
+  topics: Record<string, DriveTemarioTopicEntry>;
+}
+
+export interface StudyTopicTouchStored {
+  lastTs: number;
+  touches: number;
+  avgAcc: number;
+  lastSource: 'test' | 'pdf' | 'manual' | 'tema_leido' | 'horario';
+}
+
 export interface StudyStateData {
   cutoff: number;
   wrongMap: Record<string, boolean>;
   favMap: Record<string, boolean>;
   qStats: Record<string, QuestionStat>;
   deletedQMap: Record<string, boolean>;
+  readTopics?: Record<string, boolean>;
+  topicTouches?: Record<string, StudyTopicTouchStored>;
+  driveTemarioIndex?: DriveTemarioIndex | null;
+  printableSimCounter?: number;
 }
 
 export interface StudyQuizConfig {

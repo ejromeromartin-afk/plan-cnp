@@ -4,7 +4,9 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -14,15 +16,23 @@ import {
 } from 'firebase/firestore';
 import {
   auth,
+  clearFirestoreSyncError,
   db,
+  formatFirebaseAuthError,
   getDriveAccessToken,
-  handleFirestoreError,
+  isFirestoreQuotaPaused,
   OperationType,
+  raceWithFirestoreQuotaPause,
+  reportFirestoreError,
   signInWithGoogleWithDrive,
   signOutGoogleAndClearToken,
   subscribeDriveAccessToken,
   testFirestoreConnection,
 } from '../lib/firebase';
+import {
+  mergeRemoteBodyWeights,
+  mergeRemoteWorkoutLogs,
+} from '../utils/cloudSyncPolicy';
 import {
   DEFAULT_ATHLETE_PROFILE,
   RUN_PLANS,
@@ -34,33 +44,70 @@ import type {
   ActiveStrengthSession,
   AthleteProfile,
   BodyWeightEntry,
+  DayKey,
   RunDayId,
   RunWorkoutPlan,
   StrengthDayId,
   StrengthExerciseRecord,
   StrengthWorkoutPlan,
+  WeeklyTrainingDayPlan,
+  WeeklyTrainingPlan,
   WorkoutLog,
 } from '../types/training';
 import {
   deserializeRunPlanFromFirestore,
   deserializeStrengthPlanFromFirestore,
+  migrateLegacyDefaultRunPlans,
   serializeRunPlanForFirestore,
   serializeStrengthPlanForFirestore,
   type FirestoreRunPlanPayload,
   type FirestoreStrengthPlanPayload,
 } from '../utils/planUtils';
+import {
+  buildDefaultWeeklyTrainingPlan,
+  DAY_KEYS_ORDER,
+  deserializeWeeklyTrainingPlanFromFirestore,
+  normalizeParsedWeeklyTrainingPlan,
+  normalizeWeeklyTrainingDay,
+  serializeWeeklyTrainingPlanForFirestore,
+} from '../utils/weeklyTrainingPlan';
 import { getTodayISO, sanitizeWorkoutLogPayload } from '../utils/trainingMath';
 
 const LOCAL_STORAGE_KEY = 'plan_cnp_training_v1';
+const PENDING_LOGS_KEY = 'plan_cnp_training_pending_logs_v1';
+const PENDING_WEIGHTS_KEY = 'plan_cnp_training_pending_weights_v1';
+
+function loadPendingIds(key: string): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((x): x is string => typeof x === 'string' && x.length > 0))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function savePendingIds(key: string, ids: ReadonlySet<string>): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(Array.from(ids).slice(0, 500)));
+  } catch {
+    // Ignore storage quota
+  }
+}
 
 interface LocalSnapshot {
   profile: AthleteProfile;
   logs: WorkoutLog[];
   strengthProgress: Record<string, StrengthExerciseRecord>;
   bodyWeights: BodyWeightEntry[];
-  activeSessions: Record<StrengthDayId, ActiveStrengthSession>;
+  activeSessions: Record<DayKey, ActiveStrengthSession>;
   strengthPlans: Record<StrengthDayId, StrengthWorkoutPlan>;
   runPlans: Record<RunDayId, RunWorkoutPlan>;
+  weeklyTrainingPlan: WeeklyTrainingPlan;
+  weeklyTrainingPlanSource: string;
   soundEnabled: boolean;
 }
 
@@ -78,25 +125,36 @@ function makeDefaultStrengthSession(): ActiveStrengthSession {
   };
 }
 
+function makeDefaultActiveSessions(
+  raw?: Partial<Record<DayKey, Partial<ActiveStrengthSession>>>
+): Record<DayKey, ActiveStrengthSession> {
+  const map = {} as Record<DayKey, ActiveStrengthSession>;
+  for (const dk of DAY_KEYS_ORDER) {
+    map[dk] = { ...makeDefaultStrengthSession(), ...(raw?.[dk] || {}) };
+  }
+  return map;
+}
+
 function loadLocalSnapshot(): LocalSnapshot {
+  const defaultStrengthPlans: Record<StrengthDayId, StrengthWorkoutPlan> = {
+    martes: STRENGTH_WORKOUTS.martes,
+    jueves: STRENGTH_WORKOUTS.jueves,
+  };
+  const defaultRunPlans: Record<RunDayId, RunWorkoutPlan> = {
+    lunes: RUN_PLANS.lunes,
+    miercoles: RUN_PLANS.miercoles,
+    viernes: RUN_PLANS.viernes,
+  };
   const defaults: LocalSnapshot = {
     profile: DEFAULT_ATHLETE_PROFILE,
     logs: SEED_WORKOUT_LOGS,
     strengthProgress: {},
     bodyWeights: SEED_BODY_WEIGHTS,
-    activeSessions: {
-      martes: makeDefaultStrengthSession(),
-      jueves: makeDefaultStrengthSession(),
-    },
-    strengthPlans: {
-      martes: STRENGTH_WORKOUTS.martes,
-      jueves: STRENGTH_WORKOUTS.jueves,
-    },
-    runPlans: {
-      lunes: RUN_PLANS.lunes,
-      miercoles: RUN_PLANS.miercoles,
-      viernes: RUN_PLANS.viernes,
-    },
+    activeSessions: makeDefaultActiveSessions(),
+    strengthPlans: defaultStrengthPlans,
+    runPlans: defaultRunPlans,
+    weeklyTrainingPlan: buildDefaultWeeklyTrainingPlan(defaultRunPlans, defaultStrengthPlans),
+    weeklyTrainingPlanSource: '',
     soundEnabled: true,
   };
 
@@ -104,6 +162,21 @@ function loadLocalSnapshot(): LocalSnapshot {
     const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<LocalSnapshot>;
+    const loadedStrengthPlans: Record<StrengthDayId, StrengthWorkoutPlan> = {
+      martes:
+        parsed.strengthPlans?.martes?.steps?.length
+          ? parsed.strengthPlans.martes
+          : STRENGTH_WORKOUTS.martes,
+      jueves:
+        parsed.strengthPlans?.jueves?.steps?.length
+          ? parsed.strengthPlans.jueves
+          : STRENGTH_WORKOUTS.jueves,
+    };
+    const loadedRunPlans = migrateLegacyDefaultRunPlans(parsed.runPlans, RUN_PLANS);
+    const loadedWeeklyPlan = parsed.weeklyTrainingPlan
+      ? normalizeParsedWeeklyTrainingPlan(parsed.weeklyTrainingPlan).plan
+      : buildDefaultWeeklyTrainingPlan(loadedRunPlans, loadedStrengthPlans);
+
     return {
       profile: { ...defaults.profile, ...(parsed.profile || {}) },
       logs: Array.isArray(parsed.logs) && parsed.logs.length > 0 ? parsed.logs : defaults.logs,
@@ -112,27 +185,12 @@ function loadLocalSnapshot(): LocalSnapshot {
         Array.isArray(parsed.bodyWeights) && parsed.bodyWeights.length > 0
           ? parsed.bodyWeights
           : defaults.bodyWeights,
-      activeSessions: {
-        martes: { ...makeDefaultStrengthSession(), ...(parsed.activeSessions?.martes || {}) },
-        jueves: { ...makeDefaultStrengthSession(), ...(parsed.activeSessions?.jueves || {}) },
-      },
-      strengthPlans: {
-        martes:
-          parsed.strengthPlans?.martes?.steps?.length
-            ? parsed.strengthPlans.martes
-            : STRENGTH_WORKOUTS.martes,
-        jueves:
-          parsed.strengthPlans?.jueves?.steps?.length
-            ? parsed.strengthPlans.jueves
-            : STRENGTH_WORKOUTS.jueves,
-      },
-      runPlans: {
-        lunes: parsed.runPlans?.lunes?.title ? parsed.runPlans.lunes : RUN_PLANS.lunes,
-        miercoles: parsed.runPlans?.miercoles?.title
-          ? parsed.runPlans.miercoles
-          : RUN_PLANS.miercoles,
-        viernes: parsed.runPlans?.viernes?.title ? parsed.runPlans.viernes : RUN_PLANS.viernes,
-      },
+      activeSessions: makeDefaultActiveSessions(parsed.activeSessions),
+      strengthPlans: loadedStrengthPlans,
+      runPlans: loadedRunPlans,
+      weeklyTrainingPlan: loadedWeeklyPlan,
+      weeklyTrainingPlanSource:
+        typeof parsed.weeklyTrainingPlanSource === 'string' ? parsed.weeklyTrainingPlanSource : '',
       soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
     };
   } catch {
@@ -158,16 +216,32 @@ export function useTrainingStore() {
     local.strengthProgress
   );
   const [bodyWeights, setBodyWeights] = useState<BodyWeightEntry[]>(local.bodyWeights);
-  const [activeSessions, setActiveSessions] = useState<
-    Record<StrengthDayId, ActiveStrengthSession>
-  >(local.activeSessions);
+  const [activeSessions, setActiveSessions] = useState<Record<DayKey, ActiveStrengthSession>>(
+    local.activeSessions
+  );
   const [strengthPlans, setStrengthPlans] = useState<Record<StrengthDayId, StrengthWorkoutPlan>>(
     local.strengthPlans
   );
   const [runPlans, setRunPlans] = useState<Record<RunDayId, RunWorkoutPlan>>(local.runPlans);
+  const [weeklyTrainingPlan, setWeeklyTrainingPlan] = useState<WeeklyTrainingPlan>(
+    local.weeklyTrainingPlan
+  );
+  const [weeklyTrainingPlanSource, setWeeklyTrainingPlanSource] = useState<string>(
+    local.weeklyTrainingPlanSource
+  );
   const [soundEnabled, setSoundEnabled] = useState<boolean>(local.soundEnabled);
 
   const seededRef = useRef<string | null>(null);
+  const logsRef = useRef(logs);
+  logsRef.current = logs;
+  const bodyWeightsRef = useRef(bodyWeights);
+  bodyWeightsRef.current = bodyWeights;
+  const weeklyTrainingPlanRef = useRef(weeklyTrainingPlan);
+  weeklyTrainingPlanRef.current = weeklyTrainingPlan;
+  const weeklyTrainingPlanSourceRef = useRef(weeklyTrainingPlanSource);
+  weeklyTrainingPlanSourceRef.current = weeklyTrainingPlanSource;
+  const pendingLogIdsRef = useRef<Set<string>>(loadPendingIds(PENDING_LOGS_KEY));
+  const pendingWeightIdsRef = useRef<Set<string>>(loadPendingIds(PENDING_WEIGHTS_KEY));
 
   // Persist local mirror on any state update
   useEffect(() => {
@@ -180,13 +254,26 @@ export function useTrainingStore() {
         activeSessions,
         strengthPlans,
         runPlans,
+        weeklyTrainingPlan,
+        weeklyTrainingPlanSource,
         soundEnabled,
       };
       window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(snapshot));
     } catch {
       // Ignore storage quota / private mode restrictions
     }
-  }, [profile, logs, strengthProgress, bodyWeights, activeSessions, strengthPlans, runPlans, soundEnabled]);
+  }, [
+    profile,
+    logs,
+    strengthProgress,
+    bodyWeights,
+    activeSessions,
+    strengthPlans,
+    runPlans,
+    weeklyTrainingPlan,
+    weeklyTrainingPlanSource,
+    soundEnabled,
+  ]);
 
   // Startup Firestore connectivity validation + Auth & Drive token listener
   useEffect(() => {
@@ -207,15 +294,15 @@ export function useTrainingStore() {
 
   // Seed initial CNP data on first cloud sign-in if user has no cloud logs yet
   const ensureInitialCloudSeed = useCallback(async (u: User) => {
-    if (seededRef.current === u.uid) return;
+    if (seededRef.current === u.uid || isFirestoreQuotaPaused()) return;
     seededRef.current = u.uid;
 
     const logsPath = `users/${u.uid}/workoutLogs`;
     try {
       const existingSnap = await getDocs(
-        query(collection(db, logsPath), where('userId', '==', u.uid))
+        query(collection(db, logsPath), where('userId', '==', u.uid), limit(1))
       );
-      if (existingSnap.empty) {
+      if (existingSnap.empty && !existingSnap.metadata.fromCache && !isFirestoreQuotaPaused()) {
         const batch = writeBatch(db);
 
         const profileRef = doc(db, `users/${u.uid}/profile`, 'athlete');
@@ -253,14 +340,72 @@ export function useTrainingStore() {
           });
         }
 
-        await batch.commit();
+        await raceWithFirestoreQuotaPause(batch.commit());
       }
     } catch (error) {
+      const alert = reportFirestoreError(error, OperationType.WRITE, logsPath);
       setSyncStatus('error');
-      setSyncError('No se pudo inicializar el respaldo en la nube.');
-      handleFirestoreError(error, OperationType.WRITE, logsPath);
+      setSyncError(alert.message);
     }
   }, []);
+
+  const uploadPendingLogs = useCallback(async (uid: string, toUpload: WorkoutLog[]): Promise<boolean> => {
+    if (toUpload.length === 0) return true;
+    if (isFirestoreQuotaPaused()) return false;
+    const logsPath = `users/${uid}/workoutLogs`;
+    try {
+      const batch = writeBatch(db);
+      for (const item of toUpload) {
+        const clean = sanitizeWorkoutLogPayload({ ...item, userId: uid });
+        batch.set(doc(db, logsPath, item.id), {
+          ...clean,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await raceWithFirestoreQuotaPause(batch.commit());
+      toUpload.forEach((item) => pendingLogIdsRef.current.delete(item.id));
+      savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
+      clearFirestoreSyncError();
+      return true;
+    } catch (error) {
+      const alert = reportFirestoreError(error, OperationType.WRITE, logsPath);
+      setSyncStatus('error');
+      setSyncError(alert.message);
+      return false;
+    }
+  }, []);
+
+  const uploadPendingWeights = useCallback(
+    async (uid: string, toUpload: BodyWeightEntry[]): Promise<boolean> => {
+      if (toUpload.length === 0) return true;
+      if (isFirestoreQuotaPaused()) return false;
+      const weightsPath = `users/${uid}/bodyWeights`;
+      try {
+        const batch = writeBatch(db);
+        for (const item of toUpload) {
+          batch.set(doc(db, weightsPath, item.id), {
+            userId: uid,
+            date: item.date,
+            weightKg: Math.max(35, Math.min(200, Number(item.weightKg.toFixed(1)))),
+            note: String(item.note || '').trim().slice(0, 200),
+            createdAt: serverTimestamp(),
+          });
+        }
+        await raceWithFirestoreQuotaPause(batch.commit());
+        toUpload.forEach((item) => pendingWeightIdsRef.current.delete(item.id));
+        savePendingIds(PENDING_WEIGHTS_KEY, pendingWeightIdsRef.current);
+        clearFirestoreSyncError();
+        return true;
+      } catch (error) {
+        const alert = reportFirestoreError(error, OperationType.WRITE, weightsPath);
+        setSyncStatus('error');
+        setSyncError(alert.message);
+        return false;
+      }
+    },
+    []
+  );
 
   // Real-time Firestore listeners when signed in
   useEffect(() => {
@@ -278,40 +423,57 @@ export function useTrainingStore() {
     const unsubProfile = onSnapshot(
       doc(db, `users/${user.uid}/profile`, 'athlete'),
       (snap) => {
+        if (snap.metadata.hasPendingWrites) return;
         if (snap.exists()) {
           setProfile(snap.data() as AthleteProfile);
         }
         setSyncStatus('synced');
       },
       (error) => {
+        const alert = reportFirestoreError(error, OperationType.GET, profilePath);
         setSyncStatus('error');
-        handleFirestoreError(error, OperationType.GET, profilePath);
+        setSyncError(alert.message);
       }
     );
 
     const unsubLogs = onSnapshot(
-      query(collection(db, logsPath), where('userId', '==', user.uid)),
+      query(collection(db, logsPath), where('userId', '==', user.uid), limit(250)),
       (snap) => {
-        const next: WorkoutLog[] = snap.docs
+        if (snap.metadata.hasPendingWrites) return;
+        const remoteLogs: WorkoutLog[] = snap.docs
           .map((d) => ({
             ...(d.data() as Omit<WorkoutLog, 'id'>),
             id: d.id,
           }))
           .sort((a, b) => b.date.localeCompare(a.date));
-        if (next.length > 0) {
-          setLogs(next);
+
+        if (!snap.metadata.fromCache || remoteLogs.length > 0) {
+          const { merged, confirmedUploadedIds } = mergeRemoteWorkoutLogs({
+            remoteLogs,
+            localLogs: logsRef.current,
+            pendingUploadIds: pendingLogIdsRef.current,
+          });
+          if (confirmedUploadedIds.length > 0) {
+            confirmedUploadedIds.forEach((id) => pendingLogIdsRef.current.delete(id));
+            savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
+          }
+          logsRef.current = merged;
+          setLogs(merged);
         }
         setSyncStatus('synced');
       },
       (error) => {
+        const alert = reportFirestoreError(error, OperationType.LIST, logsPath);
         setSyncStatus('error');
-        handleFirestoreError(error, OperationType.LIST, logsPath);
+        setSyncError(alert.message);
       }
     );
 
     const unsubStrength = onSnapshot(
-      query(collection(db, strengthPath), where('userId', '==', user.uid)),
+      query(collection(db, strengthPath), where('userId', '==', user.uid), limit(150)),
       (snap) => {
+        if (snap.metadata.hasPendingWrites) return;
+        if (snap.metadata.fromCache && snap.empty) return;
         const map: Record<string, StrengthExerciseRecord> = {};
         snap.docs.forEach((d) => {
           map[d.id] = d.data() as StrengthExerciseRecord;
@@ -319,34 +481,50 @@ export function useTrainingStore() {
         setStrengthProgress(map);
       },
       (error) => {
+        const alert = reportFirestoreError(error, OperationType.LIST, strengthPath);
         setSyncStatus('error');
-        handleFirestoreError(error, OperationType.LIST, strengthPath);
+        setSyncError(alert.message);
       }
     );
 
     const unsubWeights = onSnapshot(
-      query(collection(db, weightsPath), where('userId', '==', user.uid)),
+      query(collection(db, weightsPath), where('userId', '==', user.uid), limit(250)),
       (snap) => {
-        const list: BodyWeightEntry[] = snap.docs
+        if (snap.metadata.hasPendingWrites) return;
+        const remoteWeights: BodyWeightEntry[] = snap.docs
           .map((d) => ({
             ...(d.data() as Omit<BodyWeightEntry, 'id'>),
             id: d.id,
           }))
           .sort((a, b) => b.date.localeCompare(a.date));
-        if (list.length > 0) {
-          setBodyWeights(list);
+
+        if (!snap.metadata.fromCache || remoteWeights.length > 0) {
+          const { merged, confirmedUploadedIds } = mergeRemoteBodyWeights({
+            remoteWeights,
+            localWeights: bodyWeightsRef.current,
+            pendingUploadIds: pendingWeightIdsRef.current,
+          });
+          if (confirmedUploadedIds.length > 0) {
+            confirmedUploadedIds.forEach((id) => pendingWeightIdsRef.current.delete(id));
+            savePendingIds(PENDING_WEIGHTS_KEY, pendingWeightIdsRef.current);
+          }
+          bodyWeightsRef.current = merged;
+          setBodyWeights(merged);
         }
       },
       (error) => {
+        const alert = reportFirestoreError(error, OperationType.LIST, weightsPath);
         setSyncStatus('error');
-        handleFirestoreError(error, OperationType.LIST, weightsPath);
+        setSyncError(alert.message);
       }
     );
 
     const strengthPlansPath = `users/${user.uid}/strengthPlans`;
     const unsubStrengthPlans = onSnapshot(
-      query(collection(db, strengthPlansPath), where('userId', '==', user.uid)),
+      query(collection(db, strengthPlansPath), where('userId', '==', user.uid), limit(10)),
       (snap) => {
+        if (snap.metadata.hasPendingWrites) return;
+        if (snap.metadata.fromCache && snap.empty) return;
         const nextPlans: Record<StrengthDayId, StrengthWorkoutPlan> = {
           martes: STRENGTH_WORKOUTS.martes,
           jueves: STRENGTH_WORKOUTS.jueves,
@@ -363,15 +541,18 @@ export function useTrainingStore() {
         setStrengthPlans(nextPlans);
       },
       (error) => {
+        const alert = reportFirestoreError(error, OperationType.LIST, strengthPlansPath);
         setSyncStatus('error');
-        handleFirestoreError(error, OperationType.LIST, strengthPlansPath);
+        setSyncError(alert.message);
       }
     );
 
     const runPlansPath = `users/${user.uid}/runPlans`;
     const unsubRunPlans = onSnapshot(
-      query(collection(db, runPlansPath), where('userId', '==', user.uid)),
+      query(collection(db, runPlansPath), where('userId', '==', user.uid), limit(10)),
       (snap) => {
+        if (snap.metadata.hasPendingWrites) return;
+        if (snap.metadata.fromCache && snap.empty) return;
         const nextRunPlans: Record<RunDayId, RunWorkoutPlan> = {
           lunes: RUN_PLANS.lunes,
           miercoles: RUN_PLANS.miercoles,
@@ -389,8 +570,31 @@ export function useTrainingStore() {
         setRunPlans(nextRunPlans);
       },
       (error) => {
+        const alert = reportFirestoreError(error, OperationType.LIST, runPlansPath);
         setSyncStatus('error');
-        handleFirestoreError(error, OperationType.LIST, runPlansPath);
+        setSyncError(alert.message);
+      }
+    );
+
+    const weeklyTrainingPlanPath = `users/${user.uid}/weeklyTrainingPlan/current`;
+    const unsubWeeklyTrainingPlan = onSnapshot(
+      doc(db, `users/${user.uid}/weeklyTrainingPlan`, 'current'),
+      (snap) => {
+        if (snap.metadata.hasPendingWrites) return;
+        if (snap.exists()) {
+          const decoded = deserializeWeeklyTrainingPlanFromFirestore(snap.data());
+          if (decoded) {
+            weeklyTrainingPlanRef.current = decoded.days;
+            weeklyTrainingPlanSourceRef.current = decoded.sourceLabel;
+            setWeeklyTrainingPlan(decoded.days);
+            setWeeklyTrainingPlanSource(decoded.sourceLabel);
+          }
+        }
+      },
+      (error) => {
+        const alert = reportFirestoreError(error, OperationType.GET, weeklyTrainingPlanPath);
+        setSyncStatus('error');
+        setSyncError(alert.message);
       }
     );
 
@@ -401,8 +605,147 @@ export function useTrainingStore() {
       unsubWeights();
       unsubStrengthPlans();
       unsubRunPlans();
+      unsubWeeklyTrainingPlan();
     };
-  }, [authReady, user, ensureInitialCloudSeed]);
+  }, [authReady, user, ensureInitialCloudSeed, uploadPendingLogs, uploadPendingWeights]);
+
+  /**
+   * Forces a true Cloud Firestore server pull (`getDocFromServer` + `getDocsFromServer`)
+   * for profile, workoutLogs, strengthProgress, bodyWeights, strengthPlans, runPlans,
+   * and weeklyTrainingPlan, flushing only genuinely pending local logs/weights created offline.
+   */
+  const syncTrainingWithCloud = useCallback(async (): Promise<{
+    ok: boolean;
+    errorMessage?: string;
+  }> => {
+    if (!user) return { ok: false, errorMessage: 'Sin sesión de Google activa.' };
+    if (isFirestoreQuotaPaused()) {
+      return {
+        ok: false,
+        errorMessage:
+          'Cuota diaria gratuita de Firebase Firestore alcanzada. Tus entrenamientos siguen guardados en este dispositivo.',
+      };
+    }
+    const profilePath = `users/${user.uid}/profile/athlete`;
+    const logsPath = `users/${user.uid}/workoutLogs`;
+    const strengthPath = `users/${user.uid}/strengthProgress`;
+    const weightsPath = `users/${user.uid}/bodyWeights`;
+    const strengthPlansPath = `users/${user.uid}/strengthPlans`;
+    const runPlansPath = `users/${user.uid}/runPlans`;
+
+    setSyncStatus('syncing');
+    try {
+      const [profileSnap, logsSnap, strengthSnap, weightsSnap, spSnap, rpSnap, weeklyPlanSnap] =
+        await Promise.all([
+          getDoc(doc(db, `users/${user.uid}/profile`, 'athlete')),
+          getDocs(query(collection(db, logsPath), where('userId', '==', user.uid), limit(250))),
+          getDocs(query(collection(db, strengthPath), where('userId', '==', user.uid), limit(150))),
+          getDocs(query(collection(db, weightsPath), where('userId', '==', user.uid), limit(250))),
+          getDocs(query(collection(db, strengthPlansPath), where('userId', '==', user.uid), limit(10))),
+          getDocs(query(collection(db, runPlansPath), where('userId', '==', user.uid), limit(10))),
+          getDoc(doc(db, `users/${user.uid}/weeklyTrainingPlan`, 'current')).catch(
+            () => null
+          ),
+        ]);
+
+      if (profileSnap.exists()) {
+        setProfile(profileSnap.data() as AthleteProfile);
+      }
+
+      const remoteLogs: WorkoutLog[] = logsSnap.docs
+        .map((d) => ({ ...(d.data() as Omit<WorkoutLog, 'id'>), id: d.id }))
+        .sort((a, b) => b.date.localeCompare(a.date));
+      const logMerge = mergeRemoteWorkoutLogs({
+        remoteLogs,
+        localLogs: logsRef.current,
+        pendingUploadIds: pendingLogIdsRef.current,
+      });
+      if (logMerge.confirmedUploadedIds.length > 0) {
+        logMerge.confirmedUploadedIds.forEach((id) => pendingLogIdsRef.current.delete(id));
+        savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
+      }
+      logsRef.current = logMerge.merged;
+      setLogs(logMerge.merged);
+      if (logMerge.toUpload.length > 0) {
+        await uploadPendingLogs(user.uid, logMerge.toUpload);
+      }
+
+      const strengthMap: Record<string, StrengthExerciseRecord> = {};
+      strengthSnap.docs.forEach((d) => {
+        strengthMap[d.id] = d.data() as StrengthExerciseRecord;
+      });
+      setStrengthProgress(strengthMap);
+
+      const remoteWeights: BodyWeightEntry[] = weightsSnap.docs
+        .map((d) => ({ ...(d.data() as Omit<BodyWeightEntry, 'id'>), id: d.id }))
+        .sort((a, b) => b.date.localeCompare(a.date));
+      const weightMerge = mergeRemoteBodyWeights({
+        remoteWeights,
+        localWeights: bodyWeightsRef.current,
+        pendingUploadIds: pendingWeightIdsRef.current,
+      });
+      if (weightMerge.confirmedUploadedIds.length > 0) {
+        weightMerge.confirmedUploadedIds.forEach((id) => pendingWeightIdsRef.current.delete(id));
+        savePendingIds(PENDING_WEIGHTS_KEY, pendingWeightIdsRef.current);
+      }
+      bodyWeightsRef.current = weightMerge.merged;
+      setBodyWeights(weightMerge.merged);
+      if (weightMerge.toUpload.length > 0) {
+        await uploadPendingWeights(user.uid, weightMerge.toUpload);
+      }
+
+      const nextSp: Record<StrengthDayId, StrengthWorkoutPlan> = {
+        martes: STRENGTH_WORKOUTS.martes,
+        jueves: STRENGTH_WORKOUTS.jueves,
+      };
+      spSnap.docs.forEach((d) => {
+        const dayId = d.id as StrengthDayId;
+        if (dayId === 'martes' || dayId === 'jueves') {
+          nextSp[dayId] = deserializeStrengthPlanFromFirestore(
+            d.data() as Partial<FirestoreStrengthPlanPayload>,
+            STRENGTH_WORKOUTS[dayId]
+          );
+        }
+      });
+      setStrengthPlans(nextSp);
+
+      const nextRp: Record<RunDayId, RunWorkoutPlan> = {
+        lunes: RUN_PLANS.lunes,
+        miercoles: RUN_PLANS.miercoles,
+        viernes: RUN_PLANS.viernes,
+      };
+      rpSnap.docs.forEach((d) => {
+        const dayId = d.id as RunDayId;
+        if (dayId === 'lunes' || dayId === 'miercoles' || dayId === 'viernes') {
+          nextRp[dayId] = deserializeRunPlanFromFirestore(
+            d.data() as Partial<FirestoreRunPlanPayload>,
+            RUN_PLANS[dayId]
+          );
+        }
+      });
+      setRunPlans(nextRp);
+
+      if (weeklyPlanSnap && weeklyPlanSnap.exists()) {
+        const decoded = deserializeWeeklyTrainingPlanFromFirestore(weeklyPlanSnap.data());
+        if (decoded) {
+          weeklyTrainingPlanRef.current = decoded.days;
+          weeklyTrainingPlanSourceRef.current = decoded.sourceLabel;
+          setWeeklyTrainingPlan(decoded.days);
+          setWeeklyTrainingPlanSource(decoded.sourceLabel);
+        }
+      }
+
+      setSyncStatus('synced');
+      setSyncError(null);
+      clearFirestoreSyncError();
+      return { ok: true };
+    } catch (error) {
+      const alert = reportFirestoreError(error, OperationType.GET, profilePath);
+      setSyncStatus('error');
+      setSyncError(alert.message);
+      return { ok: false, errorMessage: alert.message };
+    }
+  }, [user, uploadPendingLogs, uploadPendingWeights]);
 
   const signInWithGoogle = useCallback(async (forceDriveConsent = false) => {
     setAuthLoading(true);
@@ -412,12 +755,15 @@ export function useTrainingStore() {
       setDriveAccessToken(res.accessToken);
       return res.accessToken;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error al iniciar sesión con Google.';
-      setSyncError(msg);
+      setSyncError(formatFirebaseAuthError(err));
       return null;
     } finally {
       setAuthLoading(false);
     }
+  }, []);
+
+  const clearSyncError = useCallback(() => {
+    setSyncError(null);
   }, []);
 
   const signOutUser = useCallback(async () => {
@@ -434,21 +780,30 @@ export function useTrainingStore() {
       const clean = sanitizeWorkoutLogPayload({ ...raw, userId: uid });
       const newLog: WorkoutLog = { ...clean, id };
 
-      // Optimistic local state update
-      setLogs((prev) =>
-        [newLog, ...prev].sort((a, b) => b.date.localeCompare(a.date))
-      );
+      // Optimistic local state update + pending upload tracking
+      const nextLogs = [newLog, ...logsRef.current].sort((a, b) => b.date.localeCompare(a.date));
+      logsRef.current = nextLogs;
+      setLogs(nextLogs);
+      pendingLogIdsRef.current.add(id);
+      savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
 
-      if (user) {
+      if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/workoutLogs`;
         try {
-          await setDoc(doc(db, path, id), {
-            ...clean,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          await raceWithFirestoreQuotaPause(
+            setDoc(doc(db, path, id), {
+              ...clean,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+          pendingLogIdsRef.current.delete(id);
+          savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
+          clearFirestoreSyncError();
         } catch (error) {
-          handleFirestoreError(error, OperationType.CREATE, `${path}/${id}`);
+          const alert = reportFirestoreError(error, OperationType.CREATE, `${path}/${id}`);
+          setSyncStatus('error');
+          setSyncError(alert.message);
         }
       }
 
@@ -459,13 +814,22 @@ export function useTrainingStore() {
 
   const deleteWorkoutLog = useCallback(
     async (logId: string) => {
-      setLogs((prev) => prev.filter((item) => item.id !== logId));
-      if (user) {
+      const nextLogs = logsRef.current.filter((item) => item.id !== logId);
+      logsRef.current = nextLogs;
+      setLogs(nextLogs);
+      pendingLogIdsRef.current.delete(logId);
+      savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
+      if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/workoutLogs/${logId}`;
         try {
-          await deleteDoc(doc(db, `users/${user.uid}/workoutLogs`, logId));
+          await raceWithFirestoreQuotaPause(
+            deleteDoc(doc(db, `users/${user.uid}/workoutLogs`, logId))
+          );
+          clearFirestoreSyncError();
         } catch (error) {
-          handleFirestoreError(error, OperationType.DELETE, path);
+          const alert = reportFirestoreError(error, OperationType.DELETE, path);
+          setSyncStatus('error');
+          setSyncError(alert.message);
         }
       }
     },
@@ -497,7 +861,7 @@ export function useTrainingStore() {
         return next;
       });
 
-      if (user) {
+      if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/strengthProgress`;
         try {
           const batch = writeBatch(db);
@@ -507,9 +871,12 @@ export function useTrainingStore() {
               updatedAt: serverTimestamp(),
             });
           }
-          await batch.commit();
+          await raceWithFirestoreQuotaPause(batch.commit());
+          clearFirestoreSyncError();
         } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, path);
+          const alert = reportFirestoreError(error, OperationType.WRITE, path);
+          setSyncStatus('error');
+          setSyncError(alert.message);
         }
       }
     },
@@ -533,23 +900,28 @@ export function useTrainingStore() {
 
       setProfile(next);
 
-      if (user) {
+      if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/profile/athlete`;
         try {
-          await setDoc(doc(db, `users/${user.uid}/profile`, 'athlete'), {
-            userId: next.userId,
-            displayName: next.displayName,
-            target1000mSec: next.target1000mSec,
-            targetPullups: next.targetPullups,
-            currentPullupsMax: next.currentPullupsMax,
-            currentWeightKg: next.currentWeightKg,
-            targetWeightKg: next.targetWeightKg,
-            targetKcal: next.targetKcal,
-            targetProteinG: next.targetProteinG,
-            updatedAt: serverTimestamp(),
-          });
+          await raceWithFirestoreQuotaPause(
+            setDoc(doc(db, `users/${user.uid}/profile`, 'athlete'), {
+              userId: next.userId,
+              displayName: next.displayName,
+              target1000mSec: next.target1000mSec,
+              targetPullups: next.targetPullups,
+              currentPullupsMax: next.currentPullupsMax,
+              currentWeightKg: next.currentWeightKg,
+              targetWeightKg: next.targetWeightKg,
+              targetKcal: next.targetKcal,
+              targetProteinG: next.targetProteinG,
+              updatedAt: serverTimestamp(),
+            })
+          );
+          clearFirestoreSyncError();
         } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, path);
+          const alert = reportFirestoreError(error, OperationType.WRITE, path);
+          setSyncStatus('error');
+          setSyncError(alert.message);
         }
       }
     },
@@ -572,24 +944,35 @@ export function useTrainingStore() {
         note: safeNote,
       };
 
-      setBodyWeights((prev) =>
-        [entry, ...prev].sort((a, b) => b.date.localeCompare(a.date))
+      const nextWeights = [entry, ...bodyWeightsRef.current].sort((a, b) =>
+        b.date.localeCompare(a.date)
       );
+      bodyWeightsRef.current = nextWeights;
+      setBodyWeights(nextWeights);
+      pendingWeightIdsRef.current.add(id);
+      savePendingIds(PENDING_WEIGHTS_KEY, pendingWeightIdsRef.current);
 
       await updateProfileGoals({ currentWeightKg: safeWeight });
 
-      if (user) {
+      if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/bodyWeights`;
         try {
-          await setDoc(doc(db, path, id), {
-            userId: uid,
-            date: safeDate,
-            weightKg: safeWeight,
-            note: safeNote,
-            createdAt: serverTimestamp(),
-          });
+          await raceWithFirestoreQuotaPause(
+            setDoc(doc(db, path, id), {
+              userId: uid,
+              date: safeDate,
+              weightKg: safeWeight,
+              note: safeNote,
+              createdAt: serverTimestamp(),
+            })
+          );
+          pendingWeightIdsRef.current.delete(id);
+          savePendingIds(PENDING_WEIGHTS_KEY, pendingWeightIdsRef.current);
+          clearFirestoreSyncError();
         } catch (error) {
-          handleFirestoreError(error, OperationType.CREATE, `${path}/${id}`);
+          const alert = reportFirestoreError(error, OperationType.CREATE, `${path}/${id}`);
+          setSyncStatus('error');
+          setSyncError(alert.message);
         }
       }
     },
@@ -598,13 +981,22 @@ export function useTrainingStore() {
 
   const deleteBodyWeight = useCallback(
     async (entryId: string) => {
-      setBodyWeights((prev) => prev.filter((item) => item.id !== entryId));
-      if (user) {
+      const nextWeights = bodyWeightsRef.current.filter((item) => item.id !== entryId);
+      bodyWeightsRef.current = nextWeights;
+      setBodyWeights(nextWeights);
+      pendingWeightIdsRef.current.delete(entryId);
+      savePendingIds(PENDING_WEIGHTS_KEY, pendingWeightIdsRef.current);
+      if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/bodyWeights/${entryId}`;
         try {
-          await deleteDoc(doc(db, `users/${user.uid}/bodyWeights`, entryId));
+          await raceWithFirestoreQuotaPause(
+            deleteDoc(doc(db, `users/${user.uid}/bodyWeights`, entryId))
+          );
+          clearFirestoreSyncError();
         } catch (error) {
-          handleFirestoreError(error, OperationType.DELETE, path);
+          const alert = reportFirestoreError(error, OperationType.DELETE, path);
+          setSyncStatus('error');
+          setSyncError(alert.message);
         }
       }
     },
@@ -612,21 +1004,105 @@ export function useTrainingStore() {
   );
 
   const updateActiveStrengthSession = useCallback(
-    (dayId: StrengthDayId, updater: (prev: ActiveStrengthSession) => ActiveStrengthSession) => {
+    (dayId: DayKey, updater: (prev: ActiveStrengthSession) => ActiveStrengthSession) => {
       setActiveSessions((prev) => ({
         ...prev,
-        [dayId]: updater(prev[dayId]),
+        [dayId]: updater(prev[dayId] || makeDefaultStrengthSession()),
       }));
     },
     []
   );
 
-  const resetActiveStrengthSession = useCallback((dayId: StrengthDayId) => {
+  const resetActiveStrengthSession = useCallback((dayId: DayKey) => {
     setActiveSessions((prev) => ({
       ...prev,
       [dayId]: makeDefaultStrengthSession(),
     }));
   }, []);
+
+  const persistWeeklyTrainingPlanToCloud = useCallback(
+    async (nextPlan: WeeklyTrainingPlan, sourceLabel: string) => {
+      if (!user || isFirestoreQuotaPaused()) return;
+      const path = `users/${user.uid}/weeklyTrainingPlan/current`;
+      try {
+        const payload = serializeWeeklyTrainingPlanForFirestore(user.uid, nextPlan, sourceLabel);
+        await raceWithFirestoreQuotaPause(
+          setDoc(doc(db, `users/${user.uid}/weeklyTrainingPlan`, 'current'), {
+            ...payload,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        setSyncStatus('synced');
+        setSyncError(null);
+        clearFirestoreSyncError();
+      } catch (error) {
+        const alert = reportFirestoreError(error, OperationType.WRITE, path);
+        setSyncStatus('error');
+        setSyncError(alert.message);
+      }
+    },
+    [user]
+  );
+
+  /**
+   * Completely replaces the 7-day weekly training plan (e.g. from a weekly schedule PDF)
+   * and syncs it to localStorage + Firestore without touching workoutLogs history.
+   */
+  const replaceWeeklyTrainingPlan = useCallback(
+    async (plan: WeeklyTrainingPlan, sourceLabel = '') => {
+      const cleanPlan = normalizeParsedWeeklyTrainingPlan(plan).plan;
+      const cleanSource = sourceLabel.trim().slice(0, 200);
+      weeklyTrainingPlanRef.current = cleanPlan;
+      weeklyTrainingPlanSourceRef.current = cleanSource;
+      setWeeklyTrainingPlan(cleanPlan);
+      setWeeklyTrainingPlanSource(cleanSource);
+      // Reset active step index safely if a day has fewer exercises than before
+      setActiveSessions((prev) => {
+        const next = { ...prev };
+        for (const dk of DAY_KEYS_ORDER) {
+          const maxIdx = Math.max(0, (cleanPlan[dk]?.ejercicios?.length || 1) - 1);
+          const cur = prev[dk] || makeDefaultStrengthSession();
+          next[dk] = {
+            ...cur,
+            stepIdx: Math.min(cur.stepIdx, maxIdx),
+          };
+        }
+        return next;
+      });
+      await persistWeeklyTrainingPlanToCloud(cleanPlan, cleanSource);
+    },
+    [persistWeeklyTrainingPlanToCloud]
+  );
+
+  /**
+   * Edits a single day of the dynamic weekly training plan and persists immediately to
+   * localStorage + Firestore without touching workoutLogs history.
+   */
+  const updateWeeklyTrainingDay = useCallback(
+    async (dayKey: DayKey, nextDay: WeeklyTrainingDayPlan) => {
+      const normalizedDay = normalizeWeeklyTrainingDay(dayKey, nextDay);
+      const nextPlan: WeeklyTrainingPlan = {
+        ...weeklyTrainingPlanRef.current,
+        [dayKey]: normalizedDay,
+      };
+      const sourceLabel = weeklyTrainingPlanSourceRef.current || 'Editado manualmente';
+      weeklyTrainingPlanRef.current = nextPlan;
+      setWeeklyTrainingPlan(nextPlan);
+      setActiveSessions((prev) => {
+        const maxIdx = Math.max(0, (normalizedDay.ejercicios.length || 1) - 1);
+        const cur = prev[dayKey] || makeDefaultStrengthSession();
+        return {
+          ...prev,
+          [dayKey]: {
+            ...cur,
+            stepIdx: Math.min(cur.stepIdx, maxIdx),
+          },
+        };
+      });
+      await persistWeeklyTrainingPlanToCloud(nextPlan, sourceLabel);
+    },
+    [persistWeeklyTrainingPlanToCloud]
+  );
 
   const saveStrengthPlan = useCallback(
     async (dayId: StrengthDayId, plan: StrengthWorkoutPlan) => {
@@ -638,20 +1114,25 @@ export function useTrainingStore() {
       setActiveSessions((prev) => ({
         ...prev,
         [dayId]: {
-          ...prev[dayId],
-          stepIdx: Math.min(prev[dayId].stepIdx, Math.max(0, cleanPlan.steps.length - 1)),
+          ...(prev[dayId] || makeDefaultStrengthSession()),
+          stepIdx: Math.min((prev[dayId]?.stepIdx ?? 0), Math.max(0, cleanPlan.steps.length - 1)),
         },
       }));
 
-      if (user) {
+      if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/strengthPlans/${dayId}`;
         try {
-          await setDoc(doc(db, `users/${user.uid}/strengthPlans`, dayId), {
-            ...serialized,
-            updatedAt: serverTimestamp(),
-          });
+          await raceWithFirestoreQuotaPause(
+            setDoc(doc(db, `users/${user.uid}/strengthPlans`, dayId), {
+              ...serialized,
+              updatedAt: serverTimestamp(),
+            })
+          );
+          clearFirestoreSyncError();
         } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, path);
+          const alert = reportFirestoreError(error, OperationType.WRITE, path);
+          setSyncStatus('error');
+          setSyncError(alert.message);
         }
       }
     },
@@ -664,16 +1145,21 @@ export function useTrainingStore() {
       setActiveSessions((prev) => ({
         ...prev,
         [dayId]: {
-          ...prev[dayId],
-          stepIdx: Math.min(prev[dayId].stepIdx, STRENGTH_WORKOUTS[dayId].steps.length - 1),
+          ...(prev[dayId] || makeDefaultStrengthSession()),
+          stepIdx: Math.min((prev[dayId]?.stepIdx ?? 0), STRENGTH_WORKOUTS[dayId].steps.length - 1),
         },
       }));
-      if (user) {
+      if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/strengthPlans/${dayId}`;
         try {
-          await deleteDoc(doc(db, `users/${user.uid}/strengthPlans`, dayId));
+          await raceWithFirestoreQuotaPause(
+            deleteDoc(doc(db, `users/${user.uid}/strengthPlans`, dayId))
+          );
+          clearFirestoreSyncError();
         } catch (error) {
-          handleFirestoreError(error, OperationType.DELETE, path);
+          const alert = reportFirestoreError(error, OperationType.DELETE, path);
+          setSyncStatus('error');
+          setSyncError(alert.message);
         }
       }
     },
@@ -688,15 +1174,20 @@ export function useTrainingStore() {
 
       setRunPlans((prev) => ({ ...prev, [dayId]: cleanPlan }));
 
-      if (user) {
+      if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/runPlans/${dayId}`;
         try {
-          await setDoc(doc(db, `users/${user.uid}/runPlans`, dayId), {
-            ...serialized,
-            updatedAt: serverTimestamp(),
-          });
+          await raceWithFirestoreQuotaPause(
+            setDoc(doc(db, `users/${user.uid}/runPlans`, dayId), {
+              ...serialized,
+              updatedAt: serverTimestamp(),
+            })
+          );
+          clearFirestoreSyncError();
         } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, path);
+          const alert = reportFirestoreError(error, OperationType.WRITE, path);
+          setSyncStatus('error');
+          setSyncError(alert.message);
         }
       }
     },
@@ -706,12 +1197,17 @@ export function useTrainingStore() {
   const resetRunPlan = useCallback(
     async (dayId: RunDayId) => {
       setRunPlans((prev) => ({ ...prev, [dayId]: RUN_PLANS[dayId] }));
-      if (user) {
+      if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/runPlans/${dayId}`;
         try {
-          await deleteDoc(doc(db, `users/${user.uid}/runPlans`, dayId));
+          await raceWithFirestoreQuotaPause(
+            deleteDoc(doc(db, `users/${user.uid}/runPlans`, dayId))
+          );
+          clearFirestoreSyncError();
         } catch (error) {
-          handleFirestoreError(error, OperationType.DELETE, path);
+          const alert = reportFirestoreError(error, OperationType.DELETE, path);
+          setSyncStatus('error');
+          setSyncError(alert.message);
         }
       }
     },
@@ -725,6 +1221,7 @@ export function useTrainingStore() {
     driveAccessToken,
     syncStatus,
     syncError,
+    clearSyncError,
     signInWithGoogle,
     signOutUser,
     profile,
@@ -734,6 +1231,8 @@ export function useTrainingStore() {
     activeSessions,
     strengthPlans,
     runPlans,
+    weeklyTrainingPlan,
+    weeklyTrainingPlanSource,
     soundEnabled,
     setSoundEnabled,
     addWorkoutLog,
@@ -748,5 +1247,8 @@ export function useTrainingStore() {
     resetStrengthPlan,
     saveRunPlan,
     resetRunPlan,
+    replaceWeeklyTrainingPlan,
+    updateWeeklyTrainingDay,
+    syncTrainingWithCloud,
   };
 }
