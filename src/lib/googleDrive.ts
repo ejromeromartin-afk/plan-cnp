@@ -3,6 +3,12 @@ import {
   matchFilenameToTema,
   type DrivePdfFile,
 } from '../utils/driveTopicMatcher';
+import {
+  sortDriveBrowserItems,
+  type DriveBrowserItem,
+} from '../utils/driveBankPicker';
+
+export type { DriveBrowserItem };
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3/files';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
@@ -88,7 +94,12 @@ async function driveFetchJson(url: string, accessToken: string): Promise<DriveLi
   return data;
 }
 
-async function listItemsByQuery(q: string, accessToken: string, maxPages = 5): Promise<RawDriveItem[]> {
+async function listItemsByQuery(
+  q: string,
+  accessToken: string,
+  maxPages = 5,
+  orderBy = 'name'
+): Promise<RawDriveItem[]> {
   const collected: RawDriveItem[] = [];
   let pageToken: string | undefined;
   let guard = 0;
@@ -99,7 +110,7 @@ async function listItemsByQuery(q: string, accessToken: string, maxPages = 5): P
       fields:
         'nextPageToken, files(id, name, mimeType, size, modifiedTime, webViewLink, shortcutDetails(targetId, targetMimeType))',
       pageSize: '100',
-      orderBy: 'name',
+      orderBy,
       includeItemsFromAllDrives: 'true',
       supportsAllDrives: 'true',
     });
@@ -155,6 +166,95 @@ function sortDrivePdfs(list: DrivePdfFile[]): DrivePdfFile[] {
     if (b.matchedTema !== null) return 1;
     return a.name.localeCompare(b.name, 'es');
   });
+}
+
+function mapRawItemsToBrowserItems(
+  items: RawDriveItem[],
+  source?: 'my_drive' | 'shared'
+): DriveBrowserItem[] {
+  const out: DriveBrowserItem[] = [];
+  const seen = new Set<string>();
+
+  for (const item of items) {
+    const folderTarget = resolveFolderTargetId(item);
+    if (folderTarget) {
+      const key = `folder:${folderTarget}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        id: item.id,
+        targetId: folderTarget,
+        name: item.name,
+        kind: 'folder',
+        modifiedTime: item.modifiedTime,
+        webViewLink: item.webViewLink,
+        source,
+      });
+      continue;
+    }
+
+    const pdfCheck = isPdfItem(item);
+    if (pdfCheck.isPdf) {
+      const key = `pdf:${pdfCheck.effectiveId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        id: item.id,
+        targetId: pdfCheck.effectiveId,
+        name: item.name,
+        kind: 'pdf',
+        size: item.size,
+        modifiedTime: item.modifiedTime,
+        webViewLink: item.webViewLink,
+        source,
+        matchedTema: matchFilenameToTema(item.name),
+      });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Lists folders and ALL PDF files (including tests, simulacros, and question banks) inside
+ * "Mi unidad" root, "Compartido conmigo", or any specific Drive folder ID.
+ */
+export async function listDriveFolderContents(
+  folderId: 'root' | 'shared' | string,
+  accessToken: string
+): Promise<DriveBrowserItem[]> {
+  let q: string;
+  let source: 'my_drive' | 'shared' | undefined;
+
+  if (folderId === 'root') {
+    q = `'root' in parents and trashed = false and (mimeType = '${FOLDER_MIME}' or mimeType = 'application/pdf' or mimeType = '${SHORTCUT_MIME}' or name contains '.pdf')`;
+    source = 'my_drive';
+  } else if (folderId === 'shared') {
+    q = `sharedWithMe = true and trashed = false and (mimeType = '${FOLDER_MIME}' or mimeType = 'application/pdf' or mimeType = '${SHORTCUT_MIME}' or name contains '.pdf')`;
+    source = 'shared';
+  } else {
+    const safeId = folderId.replace(/'/g, '');
+    q = `'${safeId}' in parents and trashed = false and (mimeType = '${FOLDER_MIME}' or mimeType = 'application/pdf' or mimeType = '${SHORTCUT_MIME}' or name contains '.pdf')`;
+  }
+
+  const raw = await listItemsByQuery(q, accessToken, 3, 'folder,name');
+  return sortDriveBrowserItems(mapRawItemsToBrowserItems(raw, source), 'folder');
+}
+
+/**
+ * Searches PDFs across all of the user's Google Drive (ordered most recent first),
+ * returning test/question-bank PDFs as well as study notes.
+ */
+export async function searchDrivePdfsByQuery(
+  queryText: string,
+  accessToken: string
+): Promise<DriveBrowserItem[]> {
+  const escaped = queryText.trim().replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const base = `trashed = false and (mimeType = 'application/pdf' or name contains '.pdf')`;
+  const q = escaped ? `${base} and name contains '${escaped}'` : base;
+  const raw = await listItemsByQuery(q, accessToken, 2, 'modifiedTime desc');
+  const mapped = mapRawItemsToBrowserItems(raw).filter((item) => item.kind === 'pdf');
+  return sortDriveBrowserItems(mapped, 'recent');
 }
 
 /**

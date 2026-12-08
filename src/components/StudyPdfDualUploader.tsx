@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
+  Cloud,
   Database,
   FileUp,
   FolderInput,
@@ -40,10 +41,11 @@ interface StudyPdfDualUploaderProps {
   temaToDriveMap: Record<number, DrivePdfFile>;
   localImporting: boolean;
   onImportBankPdfs: (
-    files: FileList,
+    files: FileList | File[],
     temaOverride: number | null,
     mode: BankPdfImportMode
   ) => Promise<void>;
+  onOpenDriveBankPicker?: (temaOverride: number | null, mode: BankPdfImportMode) => void;
   onPickTemarioPdfs: () => void;
   onPickTemarioFolder: () => void;
   onRemoveTemarioPdf: (fileId: string) => Promise<void>;
@@ -65,6 +67,7 @@ export const StudyPdfDualUploader: React.FC<StudyPdfDualUploaderProps> = ({
   temaToDriveMap,
   localImporting,
   onImportBankPdfs,
+  onOpenDriveBankPicker,
   onPickTemarioPdfs,
   onPickTemarioFolder,
   onRemoveTemarioPdf,
@@ -129,7 +132,7 @@ export const StudyPdfDualUploader: React.FC<StudyPdfDualUploaderProps> = ({
               </h2>
             </div>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Limpia marcas/academias, audita con BOE 2026 (IA) y abre la revisión previa antes de guardar en el banco.
+              Sube un PDF desde tu dispositivo o Google Drive: limpia marcas/academias, extrae y audita con BOE 2026 y abre la revisión previa para guardar las preguntas en el banco.
             </p>
           </div>
 
@@ -221,6 +224,24 @@ export const StudyPdfDualUploader: React.FC<StudyPdfDualUploaderProps> = ({
               </>
             )}
           </button>
+
+          {onOpenDriveBankPicker && (
+            <button
+              type="button"
+              disabled={bankImporting}
+              onClick={() =>
+                onOpenDriveBankPicker(
+                  selectedTema === 'auto' ? null : Number(selectedTema),
+                  importMode
+                )
+              }
+              data-testid="bank-import-drive-btn"
+              className="min-h-[42px] px-3.5 rounded-xl bg-sky-500/15 border border-sky-400/50 hover:bg-sky-500/25 hover:border-sky-300 disabled:opacity-55 text-sky-200 hover:text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Cloud className="w-4 h-4 text-sky-300 shrink-0" />
+              <span>Desde Drive</span>
+            </button>
+          )}
 
           <button
             type="button"

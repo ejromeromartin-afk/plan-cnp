@@ -22,7 +22,16 @@ import {
 import { computeGeneralSimulacroStats, INTERNAL_COMPAT_CUTOFF } from '../utils/studyStats';
 import { BLOQUE_INFO, TEMARIO } from '../data/studyData';
 import { invalidateDriveAccessToken } from '../lib/firebase';
-import { fetchTemarioEdupolPdfs, type DriveFolderOption } from '../lib/googleDrive';
+import {
+  fetchDrivePdfBytes,
+  fetchTemarioEdupolPdfs,
+  type DriveBrowserItem,
+  type DriveFolderOption,
+} from '../lib/googleDrive';
+import {
+  buildLocalAuditedFallbackPayloads,
+  ensurePdfFilename,
+} from '../utils/driveBankPicker';
 import {
   blobToBase64,
   clearSavedLocalPdfs,
@@ -94,6 +103,7 @@ import {
 import { resolveTodayStudyPlan } from '../utils/todayStudyPlan';
 import { getDayKeyFromDate, getTodayISO } from '../utils/trainingMath';
 import { StudyBankView } from './StudyBankView';
+import { StudyDriveBankPickerModal } from './StudyDriveBankPickerModal';
 import {
   StudyDriveSyncPanel,
   type GeneratedQuestionDraft,
@@ -312,6 +322,10 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
     onAfterConfirm?: (addedCount: number) => Promise<void> | void;
   } | null>(null);
   const [stagingCommitting, setStagingCommitting] = useState(false);
+  const [driveBankPickerConfig, setDriveBankPickerConfig] = useState<{
+    temaOverride: number | null;
+    mode: BankPdfImportMode;
+  } | null>(null);
 
   const setLocalFolderInputNode = useCallback((el: HTMLInputElement | null) => {
     localFolderInputRef.current = el;
@@ -1145,7 +1159,15 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   );
 
   const handleImportBankPdfs = useCallback(
-    async (files: FileList, temaOverride: number | null, mode: BankPdfImportMode) => {
+    async (
+      files: FileList | File[],
+      temaOverride: number | null,
+      mode: BankPdfImportMode,
+      options?: {
+        sourcePrefix?: string;
+        onAfterConfirm?: (addedCount: number) => Promise<void> | void;
+      }
+    ) => {
       const pdfFiles = Array.from(files).filter(
         (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
       );
@@ -1154,10 +1176,12 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
         return;
       }
 
+      const sourcePrefix = options?.sourcePrefix || 'PDF';
       setBankPdfImporting(true);
       const collectedAudited: AuditedImportItemPayload[] = [];
       const processedNames: string[] = [];
       let totalErrors = 0;
+      let usedLocalFallbackWithoutAi = false;
 
       try {
         for (let i = 0; i < pdfFiles.length; i++) {
@@ -1221,7 +1245,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                             : localParsed.detectedTema || fallbackTema),
                         refHint: rawQ.ref,
                         expHint: rawQ.exp,
-                        origen: `PDF · ${cleanName}`,
+                        origen: `${sourcePrefix} · ${cleanName}`,
                       });
                       if (
                         candidate.enunciado.length >= 6 &&
@@ -1233,6 +1257,9 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
 
                     if (preCleaned.length > 0) {
                       const BATCH_SIZE = 15;
+                      const auditedForThisFile: AuditedImportItemPayload[] = [];
+                      let aiAuditFailed = false;
+
                       for (let start = 0; start < preCleaned.length; start += BATCH_SIZE) {
                         const chunk = preCleaned.slice(start, start + BATCH_SIZE);
                         const endIdx = Math.min(start + chunk.length, preCleaned.length);
@@ -1240,38 +1267,58 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                           currentFile: i + 1,
                           totalFiles: pdfFiles.length,
                           fileName: file.name,
-                          addedSoFar: collectedAudited.length,
+                          addedSoFar: collectedAudited.length + auditedForThisFile.length,
                           stageLabel: `Auditando BOE 2026 (${start + 1}–${endIdx} de ${preCleaned.length})...`,
                         });
 
-                        const auditResp = await fetch('/api/study/audit-import-questions', {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({
-                            questions: chunk,
-                            fileName: file.name,
-                            temaOverride,
-                          }),
-                        });
-                        const auditJson = (await auditResp.json()) as {
-                          ok?: boolean;
-                          data?: { auditedQuestions?: AuditedImportItemPayload[] };
-                          error?: string;
-                        };
-                        if (!auditResp.ok || !auditJson.ok || !auditJson.data?.auditedQuestions) {
-                          throw new Error(
-                            auditJson.error ||
-                              `Error en la auditoría BOE 2026 del lote ${start + 1}–${endIdx}.`
-                          );
+                        try {
+                          const auditResp = await fetch('/api/study/audit-import-questions', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              questions: chunk,
+                              fileName: file.name,
+                              temaOverride,
+                            }),
+                          });
+                          const auditJson = (await auditResp.json().catch(() => ({}))) as {
+                            ok?: boolean;
+                            data?: { auditedQuestions?: AuditedImportItemPayload[] };
+                            error?: string;
+                          };
+                          if (!auditResp.ok || !auditJson.ok || !auditJson.data?.auditedQuestions) {
+                            aiAuditFailed = true;
+                            break;
+                          }
+                          auditedForThisFile.push(...auditJson.data.auditedQuestions);
+                        } catch {
+                          aiAuditFailed = true;
+                          break;
                         }
-                        collectedAudited.push(...auditJson.data.auditedQuestions);
+                      }
+
+                      if (!aiAuditFailed && auditedForThisFile.length > 0) {
+                        collectedAudited.push(...auditedForThisFile);
+                      } else {
+                        // Graceful local fallback: keep ALL extracted questions from the PDF so the user
+                        // can review and save them in Staging even if the AI audit endpoint is unavailable.
+                        const remaining = preCleaned.slice(auditedForThisFile.length);
+                        collectedAudited.push(
+                          ...auditedForThisFile,
+                          ...buildLocalAuditedFallbackPayloads({
+                            candidates: remaining,
+                            fallbackTema,
+                            reasonNote:
+                              'Extraída directamente del PDF (auditoría IA no disponible en este momento).',
+                          })
+                        );
+                        usedLocalFallbackWithoutAi = true;
                       }
                       handledLocallyWithAudit = true;
                     }
                   }
                 }
               } catch (localErr) {
-                // If the Gemini BOE audit endpoint itself failed, bubble up so we never bypass audit
                 if (
                   localErr instanceof Error &&
                   (localErr.message.includes('BOE 2026') ||
@@ -1316,7 +1363,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                   existingStems,
                 }),
               });
-              const json = (await resp.json()) as {
+              const json = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 data?: {
                   auditedQuestions?: AuditedImportItemPayload[];
@@ -1353,9 +1400,12 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               fileNames: processedNames,
               filesProcessed: pdfFiles.length,
               errors: totalErrors,
+              onAfterConfirm: options?.onAfterConfirm,
             });
             onToast(
-              `${staged.length} preguntas auditadas (BOE 2026). Revísalas y pulsa «Confirmar e importar seleccionadas».`
+              usedLocalFallbackWithoutAi
+                ? `${staged.length} preguntas extraídas del PDF (revisión directa). Revísalas y pulsa «Confirmar e importar seleccionadas».`
+                : `${staged.length} preguntas auditadas (BOE 2026). Revísalas y pulsa «Confirmar e importar seleccionadas».`
             );
           } else {
             onToast('No quedaron preguntas válidas tras la limpieza y auditoría.');
@@ -1369,6 +1419,84 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
       }
     },
     [allQuestions, onToast]
+  );
+
+  const handleImportBankPdfsFromDrive = useCallback(
+    async (
+      selectedFiles: DriveBrowserItem[],
+      temaOverride: number | null,
+      mode: BankPdfImportMode
+    ) => {
+      if (selectedFiles.length === 0) return;
+
+      let token = driveAccessToken;
+      if (!token) {
+        token = await onConnectGoogleDrive(false);
+      }
+      if (!token) {
+        onToast('Conecta Google Drive para descargar el PDF seleccionado.');
+        return;
+      }
+
+      setDriveBankPickerConfig(null);
+      setBankPdfImporting(true);
+      const downloadedFiles: File[] = [];
+      const downloadedIds: string[] = [];
+
+      try {
+        for (let i = 0; i < selectedFiles.length; i++) {
+          const item = selectedFiles[i];
+          setBankPdfProgress({
+            currentFile: i + 1,
+            totalFiles: selectedFiles.length,
+            fileName: item.name,
+            addedSoFar: 0,
+            stageLabel: `Descargando «${item.name}» desde Google Drive...`,
+          });
+
+          try {
+            const bytes = await fetchDrivePdfBytes(item.targetId, token);
+            const copy = new Uint8Array(bytes.byteLength);
+            copy.set(bytes);
+            const safeName = ensurePdfFilename(item.name);
+            downloadedFiles.push(new File([copy], safeName, { type: 'application/pdf' }));
+            downloadedIds.push(item.targetId);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : '';
+            if (msg === 'AUTH_EXPIRED') {
+              invalidateDriveAccessToken();
+              setDriveTokenExpired(true);
+              onToast(
+                'El permiso temporal de Google Drive caducó. Pulsa «Desde Drive» para reconectar.'
+              );
+              return;
+            }
+            onToast(`No se pudo descargar "${item.name}" de Drive${msg ? `: ${msg}` : ''}.`);
+          }
+        }
+      } finally {
+        if (downloadedFiles.length === 0) {
+          setBankPdfImporting(false);
+          setBankPdfProgress(null);
+        }
+      }
+
+      if (downloadedFiles.length === 0) return;
+
+      await handleImportBankPdfs(downloadedFiles, temaOverride, mode, {
+        sourcePrefix: 'Drive',
+        onAfterConfirm: (addedCount) => {
+          downloadedIds.forEach((fid) => onMarkDriveFileProcessed(fid, addedCount));
+        },
+      });
+    },
+    [
+      driveAccessToken,
+      handleImportBankPdfs,
+      onConnectGoogleDrive,
+      onMarkDriveFileProcessed,
+      onToast,
+    ]
   );
 
   const handleOpenTemaPdf = async (temaNum: number, temaTitle: string) => {
@@ -2462,6 +2590,9 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             temaToDriveMap={temaToDriveMap}
             localImporting={localImporting}
             onImportBankPdfs={handleImportBankPdfs}
+            onOpenDriveBankPicker={(temaOverride, mode) =>
+              setDriveBankPickerConfig({ temaOverride, mode })
+            }
             onPickTemarioPdfs={handlePickLocalPdfs}
             onPickTemarioFolder={handlePickLocalFolder}
             onRemoveTemarioPdf={handleRemoveLocalPdf}
@@ -3157,6 +3288,23 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             if (!stagingCommitting) {
               setStagingSession(null);
               onToast('Importación cancelada · No se guardó ninguna pregunta en el banco');
+            }
+          }}
+        />
+      )}
+      {/* Google Drive PDF Picker for 1. PDF -> Banco de preguntas */}
+      {driveBankPickerConfig && (
+        <StudyDriveBankPickerModal
+          driveAccessToken={driveAccessToken}
+          authLoading={authLoading}
+          initialTema={driveBankPickerConfig.temaOverride}
+          initialMode={driveBankPickerConfig.mode}
+          importing={bankPdfImporting}
+          onConnectDrive={onConnectGoogleDrive}
+          onImportSelected={handleImportBankPdfsFromDrive}
+          onClose={() => {
+            if (!bankPdfImporting) {
+              setDriveBankPickerConfig(null);
             }
           }}
         />
