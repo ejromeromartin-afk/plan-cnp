@@ -31,6 +31,16 @@ import {
   type PdfAnnotationStroke,
   type PenThicknessPreset,
 } from '../utils/pdfAnnotations';
+import {
+  PDF_MAX_ZOOM,
+  PDF_MIN_ZOOM,
+  computeClampedPinchZoom,
+  computePinchGeometry,
+  computeZoomedScrollPosition,
+  createPalmRejectionTracker,
+  type PalmRejectionTracker,
+  type TouchPoint,
+} from '../utils/pdfTouchGestures';
 import { PdfAnnotationCanvasLayer } from './PdfAnnotationCanvasLayer';
 
 interface PdfCanvasViewerProps {
@@ -54,6 +64,7 @@ interface PdfPageCanvasProps {
   activeWidth: number;
   activeOpacity: number;
   showAnnotations: boolean;
+  palmTracker: PalmRejectionTracker;
   onAddStroke: (pageNumber: number, stroke: PdfAnnotationStroke) => void;
   onEraseStrokes: (pageNumber: number, strokeIds: string[]) => void;
   onInteractPage: (pageNumber: number) => void;
@@ -73,6 +84,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   activeWidth,
   activeOpacity,
   showAnnotations,
+  palmTracker,
   onAddStroke,
   onEraseStrokes,
   onInteractPage,
@@ -194,15 +206,21 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       className="mx-auto flex flex-col items-center"
     >
       <div
-        className="relative rounded-lg overflow-hidden bg-white shadow-xl border border-[#223047] [touch-action:pan-x_pan-y_pinch-zoom]"
+        className={`relative rounded-lg overflow-hidden bg-white shadow-xl border border-[#223047] ${
+          isAnnotating ? 'touch-none' : '[touch-action:pan-x_pan-y_pinch-zoom]'
+        }`}
         style={
-          !rendered
+          rendered && renderedSize.width > 0 && renderedSize.height > 0
             ? {
+                width: `${renderedSize.width}px`,
+                height: `${renderedSize.height}px`,
+                touchAction: isAnnotating ? 'none' : 'pan-x pan-y pinch-zoom',
+              }
+            : {
                 width: `${Math.floor(estimatedWidth)}px`,
                 minHeight: `${estimatedHeight}px`,
-                touchAction: 'pan-x pan-y pinch-zoom',
+                touchAction: isAnnotating ? 'none' : 'pan-x pan-y pinch-zoom',
               }
-            : { touchAction: 'pan-x pan-y pinch-zoom' }
         }
       >
         <canvas
@@ -222,6 +240,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             activeWidth={activeWidth}
             activeOpacity={activeOpacity}
             showAnnotations={showAnnotations}
+            palmTracker={palmTracker}
             onAddStroke={onAddStroke}
             onEraseStrokes={onEraseStrokes}
             onInteractPage={onInteractPage}
@@ -251,10 +270,35 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 }) => {
   const maxPageWidth = isFullscreen ? 1280 : 960;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const pagesContentRef = useRef<HTMLDivElement | null>(null);
+  const palmTrackerRef = useRef<PalmRejectionTracker>(createPalmRejectionTracker());
+  const touchPointsRef = useRef<Map<number, TouchPoint>>(new Map());
+  const panLastRef = useRef<{ id: number; x: number; y: number; time: number } | null>(null);
+  const velocityRef = useRef<{ vx: number; vy: number }>({ vx: 0, vy: 0 });
+  const inertiaRafRef = useRef<number | null>(null);
+  const pinchStateRef = useRef<{
+    startDistance: number;
+    startZoom: number;
+    lastZoom: number;
+    startMidX: number;
+    startMidY: number;
+    lastPanDx: number;
+    lastPanDy: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+    focalX: number;
+    focalY: number;
+    contentOriginX: number;
+    contentOriginY: number;
+  } | null>(null);
+  const pendingScrollRef = useRef<{ scrollLeft: number; scrollTop: number } | null>(null);
+
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [zoom, setZoom] = useState(1);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
   const [containerWidth, setContainerWidth] = useState(760);
   const [loading, setLoading] = useState(true);
   const [parseError, setParseError] = useState<string | null>(null);
@@ -442,6 +486,316 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   };
 
+  const stopInertia = useCallback(() => {
+    if (inertiaRafRef.current !== null) {
+      cancelAnimationFrame(inertiaRafRef.current);
+      inertiaRafRef.current = null;
+    }
+    velocityRef.current = { vx: 0, vy: 0 };
+  }, []);
+
+  const clearPinchPreview = useCallback(() => {
+    const pagesEl = pagesContentRef.current;
+    if (pagesEl) {
+      pagesEl.style.transform = '';
+      pagesEl.style.transformOrigin = '';
+      pagesEl.style.willChange = '';
+    }
+  }, []);
+
+  // Apply focal-point scroll position immediately after a committed pinch zoom layout update
+  useEffect(() => {
+    const target = pendingScrollRef.current;
+    if (!target) return;
+    pendingScrollRef.current = null;
+    const rafId = requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      container.scrollLeft = target.scrollLeft;
+      container.scrollTop = target.scrollTop;
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [zoom]);
+
+  // Prevent browser overscroll / pull-to-refresh while annotating so 1-finger pan & 2-finger pinch feel native
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container || !isAnnotating) return;
+
+    const preventNativeScroll = (ev: TouchEvent) => {
+      if (ev.cancelable) {
+        ev.preventDefault();
+      }
+    };
+
+    container.addEventListener('touchmove', preventNativeScroll, { passive: false });
+    return () => {
+      container.removeEventListener('touchmove', preventNativeScroll);
+    };
+  }, [isAnnotating]);
+
+  const endTouchPointer = useCallback(
+    (pointerId: number, cancelled: boolean) => {
+      palmTrackerRef.current.onTouchUp(pointerId);
+      const hadTouch = touchPointsRef.current.delete(pointerId);
+      if (!hadTouch) return;
+
+      const ps = pinchStateRef.current;
+      if (ps && touchPointsRef.current.size < 2) {
+        pinchStateRef.current = null;
+        clearPinchPreview();
+
+        const finalZoom = Number(
+          Math.max(PDF_MIN_ZOOM, Math.min(PDF_MAX_ZOOM, ps.lastZoom)).toFixed(2)
+        );
+        const anchored = computeZoomedScrollPosition({
+          oldScrollLeft: Math.max(0, ps.startScrollLeft - ps.lastPanDx),
+          oldScrollTop: Math.max(0, ps.startScrollTop - ps.lastPanDy),
+          focalX: ps.focalX,
+          focalY: ps.focalY,
+          oldZoom: ps.startZoom,
+          newZoom: finalZoom,
+        });
+
+        if (Math.abs(finalZoom - zoomRef.current) >= 0.01) {
+          pendingScrollRef.current = anchored;
+          setZoom(finalZoom);
+        } else {
+          const container = scrollContainerRef.current;
+          if (container) {
+            container.scrollLeft = anchored.scrollLeft;
+            container.scrollTop = anchored.scrollTop;
+          }
+        }
+
+        // Re-anchor remaining single finger so lifting one finger of a pinch never jumps scroll
+        if (touchPointsRef.current.size === 1) {
+          const remaining = Array.from(touchPointsRef.current.values())[0];
+          panLastRef.current = {
+            id: remaining.id,
+            x: remaining.x,
+            y: remaining.y,
+            time: performance.now(),
+          };
+          velocityRef.current = { vx: 0, vy: 0 };
+        } else {
+          panLastRef.current = null;
+        }
+        return;
+      }
+
+      if (touchPointsRef.current.size === 0) {
+        const lastPan = panLastRef.current;
+        panLastRef.current = null;
+
+        if (!cancelled && lastPan && performance.now() - lastPan.time < 100) {
+          const speed = Math.hypot(velocityRef.current.vx, velocityRef.current.vy);
+          if (speed > 0.8 && scrollContainerRef.current) {
+            const maxSpeed = 65;
+            const clampRatio = speed > maxSpeed ? maxSpeed / speed : 1;
+            let vx = velocityRef.current.vx * clampRatio;
+            let vy = velocityRef.current.vy * clampRatio;
+
+            const step = () => {
+              const container = scrollContainerRef.current;
+              if (!container) {
+                inertiaRafRef.current = null;
+                return;
+              }
+              container.scrollLeft += vx;
+              container.scrollTop += vy;
+              vx *= 0.92;
+              vy *= 0.92;
+              if (Math.hypot(vx, vy) > 0.35) {
+                inertiaRafRef.current = requestAnimationFrame(step);
+              } else {
+                inertiaRafRef.current = null;
+              }
+            };
+            inertiaRafRef.current = requestAnimationFrame(step);
+          }
+        }
+      }
+    },
+    [clearPinchPreview]
+  );
+
+  // Clean up touches even if a finger slides off the scroll container before lifting
+  useEffect(() => {
+    const onGlobalPointerEnd = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') {
+        endTouchPointer(e.pointerId, e.type === 'pointercancel');
+      } else if (e.pointerType === 'pen') {
+        palmTrackerRef.current.onPenUp(e.pointerId);
+      }
+    };
+    window.addEventListener('pointerup', onGlobalPointerEnd);
+    window.addEventListener('pointercancel', onGlobalPointerEnd);
+    return () => {
+      window.removeEventListener('pointerup', onGlobalPointerEnd);
+      window.removeEventListener('pointercancel', onGlobalPointerEnd);
+      stopInertia();
+    };
+  }, [endTouchPointer, stopInertia]);
+
+  // Reset transient gesture state when switching between annotating and read-only
+  useEffect(() => {
+    stopInertia();
+    clearPinchPreview();
+    touchPointsRef.current.clear();
+    pinchStateRef.current = null;
+    panLastRef.current = null;
+    palmTrackerRef.current.reset();
+  }, [isAnnotating, clearPinchPreview, stopInertia]);
+
+  const handleScrollContainerPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'pen') {
+      // Stylus just touched down: immediately reject any resting palm touches and stop scroll inertia
+      stopInertia();
+      if (pinchStateRef.current) {
+        pinchStateRef.current = null;
+        clearPinchPreview();
+      }
+      touchPointsRef.current.clear();
+      panLastRef.current = null;
+      palmTrackerRef.current.onPenDown(e.pointerId);
+    }
+  };
+
+  const handleScrollContainerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isAnnotating || e.pointerType !== 'touch') return;
+
+    stopInertia();
+    if (!palmTrackerRef.current.onTouchDown(e.pointerId)) {
+      return;
+    }
+
+    touchPointsRef.current.set(e.pointerId, {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+    });
+
+    if (touchPointsRef.current.size === 1) {
+      panLastRef.current = {
+        id: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        time: performance.now(),
+      };
+      velocityRef.current = { vx: 0, vy: 0 };
+      return;
+    }
+
+    if (touchPointsRef.current.size === 2) {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const [p1, p2] = Array.from(touchPointsRef.current.values());
+      const geom = computePinchGeometry(p1, p2);
+      if (geom.distance < 10) return;
+
+      const rect = container.getBoundingClientRect();
+      const focalX = geom.midX - rect.left;
+      const focalY = geom.midY - rect.top;
+      panLastRef.current = null;
+      velocityRef.current = { vx: 0, vy: 0 };
+      pinchStateRef.current = {
+        startDistance: geom.distance,
+        startZoom: zoomRef.current,
+        lastZoom: zoomRef.current,
+        startMidX: geom.midX,
+        startMidY: geom.midY,
+        lastPanDx: 0,
+        lastPanDy: 0,
+        startScrollLeft: container.scrollLeft,
+        startScrollTop: container.scrollTop,
+        focalX,
+        focalY,
+        contentOriginX: container.scrollLeft + focalX,
+        contentOriginY: container.scrollTop + focalY,
+      };
+    }
+  };
+
+  const handleScrollContainerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isAnnotating || e.pointerType !== 'touch') return;
+    if (!palmTrackerRef.current.isTouchAllowedForNavigation(e.pointerId)) return;
+    if (!touchPointsRef.current.has(e.pointerId)) return;
+
+    touchPointsRef.current.set(e.pointerId, {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+    });
+
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    if (touchPointsRef.current.size === 2 && pinchStateRef.current) {
+      const [p1, p2] = Array.from(touchPointsRef.current.values());
+      const ps = pinchStateRef.current;
+      const geom = computePinchGeometry(p1, p2);
+      const nextZoom = computeClampedPinchZoom(
+        ps.startZoom,
+        ps.startDistance,
+        geom.distance,
+        PDF_MIN_ZOOM,
+        PDF_MAX_ZOOM
+      );
+      ps.lastZoom = nextZoom;
+      const panDx = geom.midX - ps.startMidX;
+      const panDy = geom.midY - ps.startMidY;
+      ps.lastPanDx = panDx;
+      ps.lastPanDy = panDy;
+
+      const pagesEl = pagesContentRef.current;
+      if (pagesEl) {
+        const scaleRatio = nextZoom / ps.startZoom;
+        pagesEl.style.willChange = 'transform';
+        pagesEl.style.transformOrigin = `${ps.contentOriginX}px ${ps.contentOriginY}px`;
+        pagesEl.style.transform = `translate3d(${panDx}px, ${panDy}px, 0) scale(${scaleRatio})`;
+      }
+      return;
+    }
+
+    if (touchPointsRef.current.size === 1 && !pinchStateRef.current) {
+      const last = panLastRef.current;
+      const now = performance.now();
+      if (last && last.id === e.pointerId) {
+        const dx = e.clientX - last.x;
+        const dy = e.clientY - last.y;
+        const dt = Math.max(1, now - last.time);
+
+        container.scrollLeft -= dx;
+        container.scrollTop -= dy;
+
+        const frameScale = 16 / dt;
+        velocityRef.current = {
+          vx: velocityRef.current.vx * 0.45 + -dx * frameScale * 0.55,
+          vy: velocityRef.current.vy * 0.45 + -dy * frameScale * 0.55,
+        };
+      }
+      panLastRef.current = {
+        id: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        time: now,
+      };
+    }
+  };
+
+  const handleScrollContainerPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'touch') {
+      endTouchPointer(e.pointerId, false);
+    }
+  };
+
+  const handleScrollContainerPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'touch') {
+      endTouchPointer(e.pointerId, true);
+    }
+  };
+
   const pageNumbers = Array.from({ length: numPages }, (_, i) => i + 1);
 
   return (
@@ -478,8 +832,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            disabled={zoom <= 0.6}
-            onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.15).toFixed(2))))}
+            disabled={zoom <= PDF_MIN_ZOOM}
+            onClick={() => setZoom((z) => Math.max(PDF_MIN_ZOOM, Number((z - 0.15).toFixed(2))))}
             aria-label="Reducir zoom"
             className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white disabled:opacity-40 flex items-center justify-center cursor-pointer"
           >
@@ -489,14 +843,15 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             type="button"
             onClick={() => setZoom(1)}
             aria-label="Restablecer zoom al 100%"
+            data-testid="pdf-zoom-value"
             className="min-h-[32px] px-2 rounded-lg bg-[#111927] border border-[#223047] text-[11px] font-mono-num text-slate-200 hover:text-white cursor-pointer"
           >
             {Math.round(zoom * 100)}%
           </button>
           <button
             type="button"
-            disabled={zoom >= 2.2}
-            onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
+            disabled={zoom >= PDF_MAX_ZOOM}
+            onClick={() => setZoom((z) => Math.min(PDF_MAX_ZOOM, Number((z + 0.15).toFixed(2))))}
             aria-label="Aumentar zoom"
             className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white disabled:opacity-40 flex items-center justify-center cursor-pointer"
           >
@@ -804,12 +1159,19 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         </div>
       )}
 
-      {/* Scrollable Canvas Pages (native touch pan & pinch-zoom at any zoom level) */}
+      {/* Scrollable Canvas Pages (dedicated 1-finger pan + 2-finger pinch-zoom in annotate mode; native in read-only) */}
       <div
         ref={scrollContainerRef}
         data-testid="pdf-scroll-container"
-        style={{ touchAction: 'pan-x pan-y pinch-zoom' }}
-        className="flex-1 overflow-auto bg-[#070b13] px-2.5 sm:px-3 py-4 pb-safe space-y-5 [touch-action:pan-x_pan-y_pinch-zoom]"
+        onPointerDownCapture={handleScrollContainerPointerDownCapture}
+        onPointerDown={handleScrollContainerPointerDown}
+        onPointerMove={handleScrollContainerPointerMove}
+        onPointerUp={handleScrollContainerPointerUp}
+        onPointerCancel={handleScrollContainerPointerCancel}
+        style={{ touchAction: isAnnotating ? 'none' : 'pan-x pan-y pinch-zoom' }}
+        className={`flex-1 overflow-auto overscroll-contain bg-[#070b13] px-2.5 sm:px-3 py-4 pb-safe ${
+          isAnnotating ? 'touch-none select-none' : '[touch-action:pan-x_pan-y_pinch-zoom]'
+        }`}
       >
         {loading && (
           <div className="h-full min-h-[240px] flex flex-col items-center justify-center gap-2 text-slate-300 text-xs">
@@ -871,30 +1233,36 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           </div>
         )}
 
-        {!loading &&
-          !parseError &&
-          pdfDoc &&
-          pageNumbers.map((pageNum) => (
-            <PdfPageCanvas
-              key={pageNum}
-              pdfDoc={pdfDoc}
-              pageNumber={pageNum}
-              containerWidth={containerWidth}
-              zoom={zoom}
-              maxPageWidth={maxPageWidth}
-              strokes={annotationsByPage[String(pageNum)] ?? []}
-              isAnnotating={isAnnotating}
-              activeTool={activeTool}
-              activeColor={activeColor}
-              activeWidth={activeWidth}
-              activeOpacity={activeOpacity}
-              showAnnotations={showAnnotations}
-              onAddStroke={addStroke}
-              onEraseStrokes={eraseStrokes}
-              onInteractPage={handleInteractPage}
-              onBecomeVisible={handlePageVisible}
-            />
-          ))}
+        {!loading && !parseError && pdfDoc && (
+          <div
+            ref={pagesContentRef}
+            data-testid="pdf-pages-content"
+            className="w-fit min-w-full flex flex-col items-center gap-5 origin-top-left"
+          >
+            {pageNumbers.map((pageNum) => (
+              <PdfPageCanvas
+                key={pageNum}
+                pdfDoc={pdfDoc}
+                pageNumber={pageNum}
+                containerWidth={containerWidth}
+                zoom={zoom}
+                maxPageWidth={maxPageWidth}
+                strokes={annotationsByPage[String(pageNum)] ?? []}
+                isAnnotating={isAnnotating}
+                activeTool={activeTool}
+                activeColor={activeColor}
+                activeWidth={activeWidth}
+                activeOpacity={activeOpacity}
+                showAnnotations={showAnnotations}
+                palmTracker={palmTrackerRef.current}
+                onAddStroke={addStroke}
+                onEraseStrokes={eraseStrokes}
+                onInteractPage={handleInteractPage}
+                onBecomeVisible={handlePageVisible}
+              />
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

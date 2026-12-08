@@ -212,20 +212,14 @@ export function computeModulatedStrokeWidth(baseWidthPx: number, pressure?: numb
 }
 
 /**
- * Acquires a low-latency desynchronized 2D canvas context on Chrome Android when supported,
- * falling back gracefully to standard 2D context.
+ * Acquires a reliable, synchronized 2D canvas context.
+ * Avoids `{ desynchronized: true }` which causes severe flickering, dropped ink, and broken
+ * CSS `mix-blend-mode: multiply` compositing on Chrome Android mobile GPUs (e.g. Adreno / Honor Pad).
  */
 export function getLowLatency2DContext(
   canvas: HTMLCanvasElement
 ): CanvasRenderingContext2D | null {
-  try {
-    return (
-      canvas.getContext('2d', { desynchronized: true }) ||
-      canvas.getContext('2d')
-    );
-  } catch {
-    return canvas.getContext('2d');
-  }
+  return canvas.getContext('2d');
 }
 
 /**
@@ -535,7 +529,9 @@ export function drawStrokeOnContext(
   const basePxWidth = Math.max(1.2, stroke.width * cssWidth);
 
   ctx.save();
-  ctx.globalCompositeOperation = stroke.tool === 'highlighter' ? 'multiply' : 'source-over';
+  // Always draw with 'source-over' on the transparent annotation canvas;
+  // CSS `mix-blend-multiply` on the <canvas> blends translucent highlights cleanly over the PDF page underneath.
+  ctx.globalCompositeOperation = 'source-over';
   ctx.globalAlpha = stroke.opacity;
   ctx.strokeStyle = stroke.color;
   ctx.fillStyle = stroke.color;
@@ -578,7 +574,7 @@ export function drawStrokeOnContext(
     return;
   }
 
-  // Opaque pen: smooth midpoint-to-midpoint quadratic curves with natural pressure modulation
+  // Opaque pen: smooth midpoint-to-midpoint quadratic curves with gently low-pass-filtered pressure modulation
   if (pts.length === 2) {
     ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, pts[1].p);
     ctx.beginPath();
@@ -589,14 +585,13 @@ export function drawStrokeOnContext(
     return;
   }
 
-  // First half-segment from p0 to mid(p0, p1)
-  ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, pts[0].p);
+  let smoothedP = pts[0].p;
+  ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, smoothedP);
   ctx.beginPath();
   ctx.moveTo(pts[0].x * cssWidth, pts[0].y * cssHeight);
   ctx.lineTo(((pts[0].x + pts[1].x) / 2) * cssWidth, ((pts[0].y + pts[1].y) / 2) * cssHeight);
   ctx.stroke();
 
-  // Midpoint quadratic segments
   for (let i = 1; i < pts.length - 1; i++) {
     const prev = pts[i - 1];
     const curr = pts[i];
@@ -607,17 +602,18 @@ export function drawStrokeOnContext(
     const ctrlY = curr.y * cssHeight;
     const endX = ((curr.x + next.x) / 2) * cssWidth;
     const endY = ((curr.y + next.y) / 2) * cssHeight;
-    ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, curr.p);
+    smoothedP = smoothedP * 0.65 + curr.p * 0.35;
+    ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, smoothedP);
     ctx.beginPath();
     ctx.moveTo(startX, startY);
     ctx.quadraticCurveTo(ctrlX, ctrlY, endX, endY);
     ctx.stroke();
   }
 
-  // Final half-segment from mid(p_{n-2}, p_{n-1}) to p_{n-1}
   const secondLast = pts[pts.length - 2];
   const last = pts[pts.length - 1];
-  ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, last.p);
+  smoothedP = smoothedP * 0.65 + last.p * 0.35;
+  ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, smoothedP);
   ctx.beginPath();
   ctx.moveTo(
     ((secondLast.x + last.x) / 2) * cssWidth,
