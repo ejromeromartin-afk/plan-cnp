@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   appendNormalizedPoint,
+  computeModulatedStrokeWidth,
+  extractCoalescedPointerSamples,
   hitTestStroke,
   MAX_PAGES_JSON_LENGTH,
   normalizePressure,
@@ -54,20 +56,60 @@ test('appendNormalizedPoint normalizes coordinates, pressure, and deduplicates m
   assert.equal(normalizePressure(1.4, 'pen'), 1);
 });
 
-test('shouldAcceptPointerForDrawing enforces palm rejection in pen_only mode and allows touch/mouse when toggled', () => {
-  // Read-only mode rejects everything
-  assert.equal(shouldAcceptPointerForDrawing('pen', 'pen_only', false), false);
-  assert.equal(shouldAcceptPointerForDrawing('mouse', 'all', false), false);
+test('shouldAcceptPointerForDrawing automatically separates pen, touch (palm/scroll), and desktop left mouse without mode toggles', () => {
+  // Closed/hidden annotations reject everything
+  assert.equal(shouldAcceptPointerForDrawing('pen', false), false);
+  assert.equal(shouldAcceptPointerForDrawing('mouse', false, { button: 0 }), false);
+  assert.equal(shouldAcceptPointerForDrawing('touch', false), false);
 
-  // Default pen_only mode: ONLY stylus draws; touch/palm and mouse do not stain PDF
-  assert.equal(shouldAcceptPointerForDrawing('pen', 'pen_only', true), true);
-  assert.equal(shouldAcceptPointerForDrawing('touch', 'pen_only', true), false);
-  assert.equal(shouldAcceptPointerForDrawing('mouse', 'pen_only', true), false);
+  // When annotation bar is open:
+  // - touch (finger or palm) is ALWAYS ignored so native scroll & pinch-zoom work freely
+  assert.equal(shouldAcceptPointerForDrawing('touch', true), false);
+  // - pen (stylus) ALWAYS draws immediately
+  assert.equal(shouldAcceptPointerForDrawing('pen', true), true);
+  // - mouse (desktop) draws with left button only
+  assert.equal(shouldAcceptPointerForDrawing('mouse', true, { button: 0 }), true);
+  assert.equal(shouldAcceptPointerForDrawing('mouse', true, { button: 2 }), false);
+  assert.equal(shouldAcceptPointerForDrawing('mouse', true, { buttons: 1, isMove: true }), true);
+  assert.equal(shouldAcceptPointerForDrawing('mouse', true, { buttons: 0, isMove: true }), false);
 
-  // Optional "Permitir dedo/ratón" mode accepts pen, touch, and mouse
-  assert.equal(shouldAcceptPointerForDrawing('pen', 'all', true), true);
-  assert.equal(shouldAcceptPointerForDrawing('touch', 'all', true), true);
-  assert.equal(shouldAcceptPointerForDrawing('mouse', 'all', true), true);
+  // Total palm rejection while an active pen stroke is in progress
+  assert.equal(
+    shouldAcceptPointerForDrawing('touch', true, { hasActivePenStroke: true }),
+    false
+  );
+  assert.equal(
+    shouldAcceptPointerForDrawing('pen', true, { hasActivePenStroke: true }),
+    false
+  );
+});
+
+test('computeModulatedStrokeWidth applies smooth base * (0.8 + 0.4 * p) only when p > 0 && p !== 0.5', () => {
+  assert.equal(computeModulatedStrokeWidth(4, 0), 4);
+  assert.equal(computeModulatedStrokeWidth(4, 0.5), 4);
+  assert.equal(computeModulatedStrokeWidth(4, undefined), 4);
+  assert.ok(Math.abs(computeModulatedStrokeWidth(4, 0.25) - 3.6) < 1e-6);
+  assert.ok(Math.abs(computeModulatedStrokeWidth(4, 1.0) - 4.8) < 1e-6);
+  assert.equal(computeModulatedStrokeWidth(0.5, 0.1), 1.2);
+});
+
+test('extractCoalescedPointerSamples uses getCoalescedEvents when available and falls back safely', () => {
+  const s1 = { clientX: 10, clientY: 20, pressure: 0.4, pointerType: 'pen' };
+  const s2 = { clientX: 14, clientY: 24, pressure: 0.6, pointerType: 'pen' };
+  const withCoalesced = {
+    ...s2,
+    getCoalescedEvents: () => [s1, s2],
+  };
+  assert.deepEqual(extractCoalescedPointerSamples(withCoalesced), [s1, s2]);
+
+  const emptyCoalesced = {
+    ...s1,
+    getCoalescedEvents: (): Array<typeof s1> => [],
+  };
+  assert.deepEqual(extractCoalescedPointerSamples(emptyCoalesced), [emptyCoalesced]);
+
+  const noMethod = { clientX: 5, clientY: 8, pressure: 0.5, pointerType: 'mouse' };
+  assert.deepEqual(extractCoalescedPointerSamples(noMethod), [noMethod]);
 });
 
 test('hitTestStroke detects touches along the full segment for smart stroke erasing', () => {

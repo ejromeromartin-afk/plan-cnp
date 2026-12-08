@@ -299,6 +299,18 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
     [mutatePageStrokes]
   );
 
+  const eraseStrokes = useCallback(
+    (pageNumber: number, strokeIds: string[]) => {
+      if (strokeIds.length === 0) return;
+      const idSet = new Set(strokeIds);
+      mutatePageStrokes(pageNumber, (prev) => {
+        const next = prev.filter((s) => !idSet.has(s.id));
+        return next.length === prev.length ? prev : next;
+      });
+    },
+    [mutatePageStrokes]
+  );
+
   const clearPage = useCallback(
     (pageNumber: number) => {
       mutatePageStrokes(pageNumber, (prev) => (prev.length === 0 ? prev : []));
@@ -387,6 +399,7 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
     pages,
     addStroke,
     eraseStroke,
+    eraseStrokes,
     clearPage,
     undoPage,
     redoPage,

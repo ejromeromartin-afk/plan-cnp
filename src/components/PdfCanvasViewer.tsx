@@ -8,7 +8,6 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  Hand,
   Highlighter,
   Loader2,
   PenTool,
@@ -28,7 +27,6 @@ import {
   HIGHLIGHTER_WIDTH_NORM,
   PEN_COLORS,
   PEN_THICKNESS_VALUES,
-  type AnnotationInputMode,
   type AnnotationTool,
   type PdfAnnotationStroke,
   type PenThicknessPreset,
@@ -51,14 +49,13 @@ interface PdfPageCanvasProps {
   maxPageWidth: number;
   strokes: PdfAnnotationStroke[];
   isAnnotating: boolean;
-  inputMode: AnnotationInputMode;
   activeTool: AnnotationTool;
   activeColor: string;
   activeWidth: number;
   activeOpacity: number;
   showAnnotations: boolean;
   onAddStroke: (pageNumber: number, stroke: PdfAnnotationStroke) => void;
-  onEraseStroke: (pageNumber: number, strokeId: string) => void;
+  onEraseStrokes: (pageNumber: number, strokeIds: string[]) => void;
   onInteractPage: (pageNumber: number) => void;
   onBecomeVisible: (pageNumber: number) => void;
 }
@@ -71,14 +68,13 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   maxPageWidth,
   strokes,
   isAnnotating,
-  inputMode,
   activeTool,
   activeColor,
   activeWidth,
   activeOpacity,
   showAnnotations,
   onAddStroke,
-  onEraseStroke,
+  onEraseStrokes,
   onInteractPage,
   onBecomeVisible,
 }) => {
@@ -198,17 +194,21 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       className="mx-auto flex flex-col items-center"
     >
       <div
-        className="relative rounded-lg overflow-hidden bg-white shadow-xl border border-[#223047]"
+        className="relative rounded-lg overflow-hidden bg-white shadow-xl border border-[#223047] [touch-action:pan-x_pan-y_pinch-zoom]"
         style={
           !rendered
-            ? { width: `${Math.floor(estimatedWidth)}px`, minHeight: `${estimatedHeight}px` }
-            : undefined
+            ? {
+                width: `${Math.floor(estimatedWidth)}px`,
+                minHeight: `${estimatedHeight}px`,
+                touchAction: 'pan-x pan-y pinch-zoom',
+              }
+            : { touchAction: 'pan-x pan-y pinch-zoom' }
         }
       >
         <canvas
           ref={canvasRef}
           data-testid={`pdf-page-canvas-${pageNumber}`}
-          className="block bg-white"
+          className="relative z-0 block bg-white"
         />
         {rendered && renderedSize.width > 0 && renderedSize.height > 0 && (
           <PdfAnnotationCanvasLayer
@@ -217,14 +217,13 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             cssHeight={renderedSize.height}
             strokes={strokes}
             isAnnotating={isAnnotating}
-            inputMode={inputMode}
             activeTool={activeTool}
             activeColor={activeColor}
             activeWidth={activeWidth}
             activeOpacity={activeOpacity}
             showAnnotations={showAnnotations}
             onAddStroke={onAddStroke}
-            onEraseStroke={onEraseStroke}
+            onEraseStrokes={onEraseStrokes}
             onInteractPage={onInteractPage}
           />
         )}
@@ -261,9 +260,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [parseError, setParseError] = useState<string | null>(null);
   const [fallbackBlobUrl, setFallbackBlobUrl] = useState<string | null>(null);
 
-  // Annotation mode & toolbar state (Solo lectura by default; Solo lápiz by default when annotating)
+  // Annotation toolbar state (automatic pen vs. touch/palm detection, no manual input mode toggle)
   const [isAnnotating, setIsAnnotating] = useState(false);
-  const [inputMode, setInputMode] = useState<AnnotationInputMode>('pen_only');
   const [activeTool, setActiveTool] = useState<AnnotationTool>('highlighter');
   const [highlighterColor, setHighlighterColor] = useState<string>(HIGHLIGHTER_COLORS[0].hex);
   const [penColor, setPenColor] = useState<string>(PEN_COLORS[0].hex);
@@ -275,7 +273,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     docId,
     pages: annotationsByPage,
     addStroke,
-    eraseStroke,
+    eraseStrokes,
     clearPage,
     undoPage,
     redoPage,
@@ -305,8 +303,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     setIsAnnotating((prev) => {
       const next = !prev;
       if (next) {
-        // Default to palm-rejection "Solo lápiz" whenever entering annotation mode
-        setInputMode('pen_only');
         setShowAnnotations(true);
       } else {
         setConfirmClearPage(null);
@@ -567,7 +563,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         <div
           data-testid="pdf-annotation-toolbar"
           data-doc-id={docId}
-          data-input-mode={inputMode}
           className="w-full max-w-full overflow-x-hidden px-2.5 sm:px-3 py-1.5 bg-[#0a101c] border-b border-[#223047] flex flex-col gap-1.5 shrink-0"
         >
           <div className="flex flex-wrap items-center gap-1.5 w-full max-w-full">
@@ -703,47 +698,13 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               </span>
             )}
 
-            {/* Palm Rejection Input Mode & Read-only */}
+            {/* Close annotation bar / Read-only */}
             <div className="inline-flex items-center gap-1 ml-auto sm:ml-0">
               <button
                 type="button"
-                onClick={() => setInputMode((m) => (m === 'pen_only' ? 'all' : 'pen_only'))}
-                aria-pressed={inputMode === 'all'}
-                aria-label={
-                  inputMode === 'pen_only'
-                    ? 'Modo Solo lápiz activo. Pulsa para permitir dedo o ratón'
-                    : 'Dibujo con dedo o ratón activo. Pulsa para volver a Solo lápiz'
-                }
-                title={
-                  inputMode === 'pen_only'
-                    ? 'Rechazo de palma activo: solo el lápiz dibuja; dedo y palma hacen scroll y zoom'
-                    : 'Dibujo con lápiz, dedo o ratón activo'
-                }
-                data-testid="pdf-input-mode-toggle"
-                className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
-                  inputMode === 'pen_only'
-                    ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/25'
-                    : 'bg-amber-400/20 border-amber-400/60 text-amber-200 hover:bg-amber-400/30'
-                }`}
-              >
-                {inputMode === 'pen_only' ? (
-                  <>
-                    <PenTool className="w-3.5 h-3.5 shrink-0" />
-                    <span>Solo lápiz</span>
-                  </>
-                ) : (
-                  <>
-                    <Hand className="w-3.5 h-3.5 shrink-0" />
-                    <span>Permitir dedo/ratón</span>
-                  </>
-                )}
-              </button>
-
-              <button
-                type="button"
                 onClick={exitToReadOnly}
-                aria-label="Cambiar a modo solo lectura"
-                title="Desactivar dibujo y ocultar barra de anotaciones"
+                aria-label="Cerrar barra de anotaciones"
+                title="Cerrar barra de anotaciones"
                 data-testid="pdf-readonly-btn"
                 className="min-h-[30px] px-2 rounded-lg bg-[#111927] border border-[#223047] text-[11px] font-semibold text-slate-300 hover:text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
@@ -843,10 +804,12 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         </div>
       )}
 
-      {/* Scrollable Canvas Pages */}
+      {/* Scrollable Canvas Pages (native touch pan & pinch-zoom at any zoom level) */}
       <div
         ref={scrollContainerRef}
-        className="flex-1 overflow-auto bg-[#070b13] px-2.5 sm:px-3 py-4 pb-safe space-y-5"
+        data-testid="pdf-scroll-container"
+        style={{ touchAction: 'pan-x pan-y pinch-zoom' }}
+        className="flex-1 overflow-auto bg-[#070b13] px-2.5 sm:px-3 py-4 pb-safe space-y-5 [touch-action:pan-x_pan-y_pinch-zoom]"
       >
         {loading && (
           <div className="h-full min-h-[240px] flex flex-col items-center justify-center gap-2 text-slate-300 text-xs">
@@ -921,14 +884,13 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               maxPageWidth={maxPageWidth}
               strokes={annotationsByPage[String(pageNum)] ?? []}
               isAnnotating={isAnnotating}
-              inputMode={inputMode}
               activeTool={activeTool}
               activeColor={activeColor}
               activeWidth={activeWidth}
               activeOpacity={activeOpacity}
               showAnnotations={showAnnotations}
               onAddStroke={addStroke}
-              onEraseStroke={eraseStroke}
+              onEraseStrokes={eraseStrokes}
               onInteractPage={handleInteractPage}
               onBecomeVisible={handlePageVisible}
             />

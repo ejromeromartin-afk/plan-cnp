@@ -1,5 +1,4 @@
 export type AnnotationTool = 'highlighter' | 'pen' | 'eraser';
-export type AnnotationInputMode = 'pen_only' | 'all';
 export type PenThicknessPreset = 'thin' | 'medium' | 'thick';
 
 export interface NormalizedStrokePoint {
@@ -136,21 +135,97 @@ export function sanitizeAnnotationDocId(
 }
 
 /**
- * Determines whether a PointerEvent should draw/erase on the annotation canvas.
- * - Read-only mode (not annotating): never draws.
- * - 'pen_only' mode (default when annotating): ONLY 'pen' draws; 'touch' & palm scroll/zoom normally.
- * - 'all' mode ("Permitir dedo/ratón"): 'pen', 'touch', and 'mouse' can draw.
+ * Automatic pointer separation for native tablet behavior (Honor Pad 9 + stylus, iPad, desktop):
+ * - Closed/hidden annotations: never draws.
+ * - Active pen stroke in progress: rejects any other pointer (total palm rejection).
+ * - 'touch' (finger or palm): ALWAYS rejected so the browser natively handles scroll & pinch-zoom.
+ * - 'pen' (stylus): ALWAYS accepted when annotations are active.
+ * - 'mouse' (desktop): accepted on primary left button when annotations are active.
  */
 export function shouldAcceptPointerForDrawing(
   pointerType: string,
-  inputMode: AnnotationInputMode,
-  isAnnotating: boolean
+  isAnnotating: boolean,
+  options?: {
+    button?: number;
+    buttons?: number;
+    isMove?: boolean;
+    hasActivePenStroke?: boolean;
+  }
 ): boolean {
   if (!isAnnotating) return false;
-  if (inputMode === 'pen_only') {
-    return pointerType === 'pen';
+  if (options?.hasActivePenStroke) return false;
+  if (pointerType === 'touch') return false;
+  if (pointerType === 'pen') return true;
+  if (pointerType === 'mouse') {
+    if (options?.isMove) {
+      return typeof options.buttons === 'number' ? (options.buttons & 1) === 1 : true;
+    }
+    return typeof options?.button === 'number' ? options.button === 0 : true;
   }
-  return pointerType === 'pen' || pointerType === 'touch' || pointerType === 'mouse';
+  return false;
+}
+
+export interface PointerSampleLike {
+  clientX: number;
+  clientY: number;
+  pressure?: number;
+  pointerType?: string;
+}
+
+/**
+ * Extracts high-frequency stylus sub-points via `getCoalescedEvents()` when available,
+ * falling back cleanly to the single event.
+ */
+export function extractCoalescedPointerSamples<T extends PointerSampleLike>(
+  event: T & { getCoalescedEvents?: () => T[] }
+): T[] {
+  if (typeof event.getCoalescedEvents === 'function') {
+    try {
+      const coalesced = event.getCoalescedEvents();
+      if (Array.isArray(coalesced) && coalesced.length > 0) {
+        return coalesced;
+      }
+    } catch {
+      // Fall back to main event
+    }
+  }
+  return [event];
+}
+
+/**
+ * Smooth, natural stylus pressure modulation:
+ * `baseWidthPx * (0.8 + 0.4 * pressure)` ONLY when `pressure > 0 && pressure !== 0.5`.
+ * Prevents abrupt width jumps when writing fast or when pressure is unreported (0 or 0.5).
+ */
+export function computeModulatedStrokeWidth(baseWidthPx: number, pressure?: number): number {
+  const safeBase = Math.max(1.2, Number.isFinite(baseWidthPx) ? baseWidthPx : 1.2);
+  if (
+    typeof pressure === 'number' &&
+    Number.isFinite(pressure) &&
+    pressure > 0 &&
+    pressure !== 0.5
+  ) {
+    const clampedP = Math.max(0.05, Math.min(1, pressure));
+    return Math.max(1.2, safeBase * (0.8 + 0.4 * clampedP));
+  }
+  return safeBase;
+}
+
+/**
+ * Acquires a low-latency desynchronized 2D canvas context on Chrome Android when supported,
+ * falling back gracefully to standard 2D context.
+ */
+export function getLowLatency2DContext(
+  canvas: HTMLCanvasElement
+): CanvasRenderingContext2D | null {
+  try {
+    return (
+      canvas.getContext('2d', { desynchronized: true }) ||
+      canvas.getContext('2d')
+    );
+  } catch {
+    return canvas.getContext('2d');
+  }
 }
 
 /**
@@ -380,8 +455,73 @@ export function serializePagesToJson(pages: PdfAnnotationsByPage): string {
 }
 
 /**
- * Renders a single stroke using smooth quadratic Bézier curves (`quadraticCurveTo`)
- * with pressure-modulated stroke width and `multiply` compositing for translucent highlighters.
+ * Draws a single incremental midpoint quadratic Bézier segment for ultra-low-latency live pen ink.
+ * Called directly during `pointermove` without clearing or redrawing the full page.
+ */
+export function drawIncrementalPenSegment(
+  ctx: CanvasRenderingContext2D,
+  stroke: PdfAnnotationStroke,
+  prevIndex: number,
+  cssWidth: number,
+  cssHeight: number
+): void {
+  const pts = stroke.points;
+  const len = pts.length;
+  if (len === 0 || cssWidth <= 0 || cssHeight <= 0) return;
+
+  const basePxWidth = Math.max(1.2, stroke.width * cssWidth);
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = stroke.opacity;
+  ctx.strokeStyle = stroke.color;
+  ctx.fillStyle = stroke.color;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (len === 1) {
+    const w = computeModulatedStrokeWidth(basePxWidth, pts[0].p);
+    ctx.beginPath();
+    ctx.arc(pts[0].x * cssWidth, pts[0].y * cssHeight, w / 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  const startIdx = Math.max(1, prevIndex);
+  for (let i = startIdx; i < len; i++) {
+    const curr = pts[i];
+    const prev = pts[i - 1];
+    ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, curr.p);
+    ctx.beginPath();
+    if (i === 1) {
+      const p0x = prev.x * cssWidth;
+      const p0y = prev.y * cssHeight;
+      const p1x = curr.x * cssWidth;
+      const p1y = curr.y * cssHeight;
+      const midX = (p0x + p1x) / 2;
+      const midY = (p0y + p1y) / 2;
+      ctx.moveTo(p0x, p0y);
+      ctx.lineTo(midX, midY);
+    } else {
+      const prevPrev = pts[i - 2];
+      const startX = ((prevPrev.x + prev.x) / 2) * cssWidth;
+      const startY = ((prevPrev.y + prev.y) / 2) * cssHeight;
+      const ctrlX = prev.x * cssWidth;
+      const ctrlY = prev.y * cssHeight;
+      const endX = ((prev.x + curr.x) / 2) * cssWidth;
+      const endY = ((prev.y + curr.y) / 2) * cssHeight;
+      ctx.moveTo(startX, startY);
+      ctx.quadraticCurveTo(ctrlX, ctrlY, endX, endY);
+    }
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Renders a single stroke using smooth midpoint quadratic Bézier curves (`quadraticCurveTo`)
+ * with smooth pressure modulation and `multiply` compositing for translucent highlighters.
  */
 export function drawStrokeOnContext(
   ctx: CanvasRenderingContext2D,
@@ -393,55 +533,99 @@ export function drawStrokeOnContext(
   if (pts.length === 0 || cssWidth <= 0 || cssHeight <= 0) return;
 
   const basePxWidth = Math.max(1.2, stroke.width * cssWidth);
-  const avgPressure =
-    pts.reduce((acc, pt) => acc + (Number.isFinite(pt.p) ? pt.p : 0.5), 0) / pts.length;
-  const pressureScale =
-    stroke.tool === 'highlighter'
-      ? 0.85 + avgPressure * 0.3
-      : 0.65 + avgPressure * 0.7;
-  const effectiveWidth = Math.max(1.2, basePxWidth * pressureScale);
 
   ctx.save();
   ctx.globalCompositeOperation = stroke.tool === 'highlighter' ? 'multiply' : 'source-over';
   ctx.globalAlpha = stroke.opacity;
   ctx.strokeStyle = stroke.color;
   ctx.fillStyle = stroke.color;
-  ctx.lineWidth = effectiveWidth;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
   if (pts.length === 1) {
+    const w = computeModulatedStrokeWidth(basePxWidth, pts[0].p);
     const x = pts[0].x * cssWidth;
     const y = pts[0].y * cssHeight;
     ctx.beginPath();
-    ctx.arc(x, y, effectiveWidth / 2, 0, Math.PI * 2);
+    ctx.arc(x, y, w / 2, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
     return;
   }
 
-  ctx.beginPath();
-  const firstX = pts[0].x * cssWidth;
-  const firstY = pts[0].y * cssHeight;
-  ctx.moveTo(firstX, firstY);
-
-  if (pts.length === 2) {
-    ctx.lineTo(pts[1].x * cssWidth, pts[1].y * cssHeight);
-  } else {
-    for (let i = 1; i < pts.length - 1; i++) {
-      const currX = pts[i].x * cssWidth;
-      const currY = pts[i].y * cssHeight;
-      const nextX = pts[i + 1].x * cssWidth;
-      const nextY = pts[i + 1].y * cssHeight;
-      const midX = (currX + nextX) / 2;
-      const midY = (currY + nextY) / 2;
-      ctx.quadraticCurveTo(currX, currY, midX, midY);
+  // Translucent highlighter MUST be stroked as a single unbroken path to avoid dark joint dots
+  if (stroke.tool === 'highlighter') {
+    const avgPressure =
+      pts.reduce((acc, pt) => acc + (Number.isFinite(pt.p) ? pt.p : 0.5), 0) / pts.length;
+    ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, avgPressure);
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x * cssWidth, pts[0].y * cssHeight);
+    if (pts.length === 2) {
+      ctx.lineTo(pts[1].x * cssWidth, pts[1].y * cssHeight);
+    } else {
+      for (let i = 1; i < pts.length - 1; i++) {
+        const currX = pts[i].x * cssWidth;
+        const currY = pts[i].y * cssHeight;
+        const nextX = pts[i + 1].x * cssWidth;
+        const nextY = pts[i + 1].y * cssHeight;
+        ctx.quadraticCurveTo(currX, currY, (currX + nextX) / 2, (currY + nextY) / 2);
+      }
+      const last = pts[pts.length - 1];
+      ctx.lineTo(last.x * cssWidth, last.y * cssHeight);
     }
-    const last = pts[pts.length - 1];
-    ctx.lineTo(last.x * cssWidth, last.y * cssHeight);
+    ctx.stroke();
+    ctx.restore();
+    return;
   }
 
+  // Opaque pen: smooth midpoint-to-midpoint quadratic curves with natural pressure modulation
+  if (pts.length === 2) {
+    ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, pts[1].p);
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x * cssWidth, pts[0].y * cssHeight);
+    ctx.lineTo(pts[1].x * cssWidth, pts[1].y * cssHeight);
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  // First half-segment from p0 to mid(p0, p1)
+  ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, pts[0].p);
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x * cssWidth, pts[0].y * cssHeight);
+  ctx.lineTo(((pts[0].x + pts[1].x) / 2) * cssWidth, ((pts[0].y + pts[1].y) / 2) * cssHeight);
   ctx.stroke();
+
+  // Midpoint quadratic segments
+  for (let i = 1; i < pts.length - 1; i++) {
+    const prev = pts[i - 1];
+    const curr = pts[i];
+    const next = pts[i + 1];
+    const startX = ((prev.x + curr.x) / 2) * cssWidth;
+    const startY = ((prev.y + curr.y) / 2) * cssHeight;
+    const ctrlX = curr.x * cssWidth;
+    const ctrlY = curr.y * cssHeight;
+    const endX = ((curr.x + next.x) / 2) * cssWidth;
+    const endY = ((curr.y + next.y) / 2) * cssHeight;
+    ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, curr.p);
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.quadraticCurveTo(ctrlX, ctrlY, endX, endY);
+    ctx.stroke();
+  }
+
+  // Final half-segment from mid(p_{n-2}, p_{n-1}) to p_{n-1}
+  const secondLast = pts[pts.length - 2];
+  const last = pts[pts.length - 1];
+  ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, last.p);
+  ctx.beginPath();
+  ctx.moveTo(
+    ((secondLast.x + last.x) / 2) * cssWidth,
+    ((secondLast.y + last.y) / 2) * cssHeight
+  );
+  ctx.lineTo(last.x * cssWidth, last.y * cssHeight);
+  ctx.stroke();
+
   ctx.restore();
 }
 
@@ -455,7 +639,8 @@ export function renderPageAnnotations(
   cssWidth: number,
   cssHeight: number,
   dpr: number,
-  visible: boolean
+  visible: boolean,
+  existingCtx?: CanvasRenderingContext2D | null
 ): void {
   const safeDpr = Math.max(1, Math.min(3, Number.isFinite(dpr) ? dpr : 1));
   const pixelWidth = Math.max(1, Math.floor(cssWidth * safeDpr));
@@ -466,7 +651,7 @@ export function renderPageAnnotations(
     canvas.height = pixelHeight;
   }
 
-  const ctx = canvas.getContext('2d');
+  const ctx = existingCtx || getLowLatency2DContext(canvas);
   if (!ctx) return;
 
   ctx.save();
