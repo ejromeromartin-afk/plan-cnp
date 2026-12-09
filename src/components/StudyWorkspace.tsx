@@ -87,6 +87,7 @@ import {
   filterTemarioPdfs,
   type DrivePdfFile,
 } from '../utils/driveTopicMatcher';
+import type { DriveBankSyncMeta } from '../utils/driveAppsScriptBank';
 import type { AutoBankReauditController } from '../hooks/useAutoBankReaudit';
 import type { AddSingleQuestionInput } from '../hooks/useStudyStore';
 import {
@@ -186,6 +187,17 @@ interface StudyWorkspaceProps {
   driveAccessToken: string | null;
   authLoading: boolean;
   processedDriveFiles: Record<string, { count: number; ts: number }>;
+  driveBankMeta?: DriveBankSyncMeta | null;
+  driveBankSyncing?: boolean;
+  driveBankSyncError?: string | null;
+  onSyncDriveBank?: () => Promise<{
+    ok: boolean;
+    addedCount: number;
+    duplicateCount: number;
+    totalLoaded: number;
+    meta: DriveBankSyncMeta | null;
+    errorMessage?: string;
+  }>;
   onMarkDriveFileProcessed: (fileId: string, addedCount: number) => void;
   onConnectGoogleDrive: (forceConsent?: boolean) => Promise<string | null>;
   onShareTopicRead?: (temaNum: number, temaTitle: string) => void;
@@ -234,6 +246,10 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   driveAccessToken,
   authLoading,
   processedDriveFiles,
+  driveBankMeta = null,
+  driveBankSyncing = false,
+  driveBankSyncError = null,
+  onSyncDriveBank,
   onMarkDriveFileProcessed,
   onConnectGoogleDrive,
   onShareTopicRead,
@@ -2605,6 +2621,10 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
           <StudyBankView
             allQuestions={allQuestions}
             customQuestionsCount={customQuestions.length}
+            driveBankMeta={driveBankMeta}
+            driveBankSyncing={driveBankSyncing}
+            driveBankSyncError={driveBankSyncError}
+            onSyncDriveBank={onSyncDriveBank}
             onAddSingle={onAddSingleQuestion}
             onImportUniversal={onImportUniversalText}
             onUpdateQuestion={onUpdateQuestion}

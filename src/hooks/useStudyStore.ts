@@ -27,8 +27,10 @@ import {
   deleteCustomQuestionFromIdb,
   loadCustomQuestionsFromIdb,
   loadDeletedCustomQuestionIds,
+  loadDriveBankMetaFromIdb,
   recordDeletedCustomQuestionId,
   saveCustomQuestionsToIdb,
+  saveDriveBankMetaToIdb,
   upsertCustomQuestionsInIdb,
   wipeLegacyStudyBankIdb,
 } from '../lib/localStudyBankDb';
@@ -44,9 +46,14 @@ import {
 } from '../types/study';
 import {
   mergeRemoteStudyHistory,
-  mergeRemoteStudyQuestions,
   sanitizeFirestoreDocId,
 } from '../utils/cloudSyncPolicy';
+import {
+  DRIVE_APPS_SCRIPT_BANK_URL,
+  fetchDriveAppsScriptBank,
+  mergeDriveBankQuestions,
+  type DriveBankSyncMeta,
+} from '../utils/driveAppsScriptBank';
 import { sanitizeDriveTemarioIndex } from '../utils/driveTemarioSync';
 import {
   mergeTopicTouchMaps,
@@ -273,51 +280,6 @@ function trimStatsMap(
   return out;
 }
 
-function serializeQuestionForFirestore(userId: string, q: StudyQuestion) {
-  const cleanEnunciado = String(q.enunciado || '').trim().slice(0, 1000);
-  const safeTema =
-    q.bloque === 'TEORIA'
-      ? Math.max(1, Math.min(45, Math.round(Number(q.tema) || 1)))
-      : null;
-
-  const rawOpts = Array.isArray(q.opciones) ? q.opciones.slice(0, 3) : [];
-  while (rawOpts.length < 3) {
-    rawOpts.push({ texto: '-', esCorrecta: false });
-  }
-  const firstCorrectIdx = rawOpts.findIndex((o) => Boolean(o?.esCorrecta));
-  const safeCorrectIdx = firstCorrectIdx >= 0 ? firstCorrectIdx : 0;
-
-  const payload: Record<string, unknown> = {
-    userId,
-    bloque: q.bloque,
-    tema: safeTema,
-    enunciado: cleanEnunciado.length >= 5 ? cleanEnunciado : `${cleanEnunciado} .....`.slice(0, 1000),
-    opciones: rawOpts.map((opt, idx) => ({
-      texto: String(opt?.texto || '').trim().slice(0, 400) || '-',
-      esCorrecta: idx === safeCorrectIdx,
-    })),
-    permitirBarajado: Boolean(q.permitirBarajado),
-    retroalimentacion: String(q.retroalimentacion || '').trim().slice(0, 1500),
-    actualizadaBOE: Boolean(q.actualizadaBOE),
-    origen: String(q.origen || 'Local').trim().slice(0, 160) || 'Local',
-    ts: typeof q.ts === 'number' && Number.isFinite(q.ts) && q.ts >= 0 ? q.ts : Date.now(),
-    updatedAt: serverTimestamp(),
-  };
-  if (q.notaActualizacion && q.notaActualizacion.trim().length > 0) {
-    payload.notaActualizacion = q.notaActualizacion.trim().slice(0, 500);
-  }
-  if (typeof q.auditVersion === 'string') {
-    const cleanAuditVer = q.auditVersion
-      .trim()
-      .replace(/[^a-zA-Z0-9._-]/g, '')
-      .slice(0, 32);
-    if (cleanAuditVer.length > 0) {
-      payload.auditVersion = cleanAuditVer;
-    }
-  }
-  return payload;
-}
-
 function serializeHistoryForFirestore(userId: string, rec: StudyHistoryRecord) {
   return {
     userId,
@@ -380,68 +342,152 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     }
   });
 
+  const [driveBankMeta, setDriveBankMeta] = useState<DriveBankSyncMeta | null>(null);
+  const [driveBankSyncing, setDriveBankSyncing] = useState(false);
+  const [driveBankSyncError, setDriveBankSyncError] = useState<string | null>(null);
+  const driveBankSyncInFlightRef = useRef(false);
+
   const studyStateRef = useRef(studyState);
   studyStateRef.current = studyState;
   const customQuestionsRef = useRef(customQuestions);
   customQuestionsRef.current = customQuestions;
   const historyRef = useRef(history);
   historyRef.current = history;
-  const pendingQuestionIdsRef = useRef<Set<string>>(loadIdSet(PENDING_Q_UPLOADS_KEY));
   const pendingHistoryIdsRef = useRef<Set<string>>(loadIdSet(PENDING_H_UPLOADS_KEY));
   const dirtyStudyStateRef = useRef<boolean>(loadBoolFlag(DIRTY_STUDY_STATE_KEY));
 
-  // Wipe legacy v1 IndexedDB if needed, then hydrate Schema v2 questions from IndexedDB v2
+  const syncBankFromDriveAppsScript = useCallback(async (): Promise<{
+    ok: boolean;
+    addedCount: number;
+    duplicateCount: number;
+    totalLoaded: number;
+    meta: DriveBankSyncMeta | null;
+    errorMessage?: string;
+  }> => {
+    if (driveBankSyncInFlightRef.current) {
+      return {
+        ok: false,
+        addedCount: 0,
+        duplicateCount: 0,
+        totalLoaded: customQuestionsRef.current.length,
+        meta: driveBankMeta,
+        errorMessage: 'Ya hay una sincronización en curso.',
+      };
+    }
+
+    driveBankSyncInFlightRef.current = true;
+    setDriveBankSyncing(true);
+    setDriveBankSyncError(null);
+
+    try {
+      const parsed = await fetchDriveAppsScriptBank(DRIVE_APPS_SCRIPT_BANK_URL);
+      const { merged, addedCount, duplicateCount } = mergeDriveBankQuestions(
+        customQuestionsRef.current,
+        parsed.questions
+      );
+
+      customQuestionsRef.current = merged;
+      setCustomQuestions(merged);
+      setDriveBankMeta(parsed.meta);
+
+      await Promise.all([
+        saveCustomQuestionsToIdb(merged),
+        saveDriveBankMetaToIdb(parsed.meta),
+      ]);
+
+      return {
+        ok: true,
+        addedCount,
+        duplicateCount,
+        totalLoaded: merged.length,
+        meta: parsed.meta,
+      };
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'No se pudo sincronizar el banco desde Google Drive.';
+      setDriveBankSyncError(msg);
+      return {
+        ok: false,
+        addedCount: 0,
+        duplicateCount: 0,
+        totalLoaded: customQuestionsRef.current.length,
+        meta: driveBankMeta,
+        errorMessage: msg,
+      };
+    } finally {
+      driveBankSyncInFlightRef.current = false;
+      setDriveBankSyncing(false);
+    }
+  }, [driveBankMeta]);
+
+  // Hydrate Schema v2 question bank and metadata exclusively from IndexedDB (never Firestore),
+  // migrating any legacy localStorage questions to IndexedDB and auto-fetching from Drive Apps Script
+  // on first launch when IndexedDB is empty.
   useEffect(() => {
     let active = true;
     void (async () => {
       if (boot.migratedFromLegacy) {
         await wipeLegacyStudyBankIdb();
       }
-      const idbList = await loadCustomQuestionsFromIdb();
-      if (!active || idbList.length === 0) return;
+      const [idbList, storedMeta] = await Promise.all([
+        loadCustomQuestionsFromIdb(),
+        loadDriveBankMetaFromIdb(),
+      ]);
+      if (!active) return;
+
+      if (storedMeta) {
+        setDriveBankMeta(storedMeta);
+      }
+
       const deletedIds = loadDeletedCustomQuestionIds();
       const mergedMap = new Map<string, StudyQuestion>();
       for (const q of idbList) {
         if (!deletedIds.has(q.id)) mergedMap.set(q.id, q);
       }
+      let migratedFromLs = false;
       for (const q of customQuestionsRef.current) {
         if (!deletedIds.has(q.id) && !mergedMap.has(q.id)) {
           mergedMap.set(q.id, q);
+          migratedFromLs = true;
         }
       }
+
       const merged = Array.from(mergedMap.values()).sort((a, b) => (b.ts || 0) - (a.ts || 0));
       customQuestionsRef.current = merged;
       setCustomQuestions(merged);
+
+      if (migratedFromLs && merged.length > 0) {
+        await saveCustomQuestionsToIdb(merged);
+      }
+
+      // First launch / empty bank on this device: populate directly from Google Apps Script into IndexedDB
+      if (merged.length === 0 && !storedMeta && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+        await syncBankFromDriveAppsScript();
+      }
     })();
     return () => {
       active = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [boot.migratedFromLegacy]);
 
-  // Local offline mirror (always stamped with schemaVersion = 2)
+  // Local offline mirror for lightweight state & history ONLY —
+  // customQuestions live strictly in IndexedDB so >10,000 questions never overflow localStorage.
   useEffect(() => {
     try {
       const snap: LocalStudySnapshot = {
         schemaVersion: STUDY_SCHEMA_VERSION,
         studyState,
-        customQuestions,
+        customQuestions: [],
         history,
       };
       window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(snap));
     } catch {
-      try {
-        const slimSnap: LocalStudySnapshot = {
-          schemaVersion: STUDY_SCHEMA_VERSION,
-          studyState,
-          customQuestions: customQuestions.slice(0, 150),
-          history,
-        };
-        window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(slimSnap));
-      } catch {
-        // Ignore storage quota
-      }
+      // Ignore storage quota
     }
-  }, [studyState, customQuestions, history]);
+  }, [studyState, history]);
 
   const persistStudyState = useCallback(
     async (next: StudyStateData): Promise<boolean> => {
@@ -473,33 +519,6 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       }
     },
     [user]
-  );
-
-  const uploadQuestionsToFirestore = useCallback(
-    async (uid: string, list: StudyQuestion[]): Promise<boolean> => {
-      if (list.length === 0) return true;
-      if (isFirestoreQuotaPaused()) return false;
-      const colPath = `users/${uid}/studyQuestions`;
-      try {
-        for (let i = 0; i < list.length; i += 400) {
-          const chunk = list.slice(i, i + 400);
-          const batch = writeBatch(db);
-          for (const q of chunk) {
-            const safeId = sanitizeFirestoreDocId(q.id, 'qv2');
-            batch.set(doc(db, colPath, safeId), serializeQuestionForFirestore(uid, q));
-          }
-          await raceWithFirestoreQuotaPause(batch.commit());
-        }
-        list.forEach((q) => pendingQuestionIdsRef.current.delete(q.id));
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        clearFirestoreSyncError();
-        return true;
-      } catch (error) {
-        reportFirestoreError(error, OperationType.WRITE, colPath);
-        return false;
-      }
-    },
-    []
   );
 
   const uploadHistoryToFirestore = useCallback(
@@ -571,41 +590,6 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       }
     );
 
-    const qPath = `users/${user.uid}/studyQuestions`;
-    const unsubQuestions = onSnapshot(
-      query(collection(db, qPath), where('userId', '==', user.uid), limit(2500)),
-      (snap) => {
-        if (snap.metadata.hasPendingWrites) return;
-        if (snap.metadata.fromCache && snap.empty) return;
-        const deletedIds = loadDeletedCustomQuestionIds();
-        const cloudList: StudyQuestion[] = snap.docs
-          .map((d) => {
-            const candidate = { ...d.data(), id: d.id };
-            return isValidStudyQuestionV2(candidate) ? candidate : null;
-          })
-          .filter((q): q is StudyQuestion => q !== null && !deletedIds.has(q.id));
-
-        const { merged, confirmedUploadedIds } = mergeRemoteStudyQuestions({
-          remoteQuestions: cloudList,
-          localQuestions: customQuestionsRef.current,
-          pendingUploadIds: pendingQuestionIdsRef.current,
-          pendingDeleteIds: deletedIds,
-        });
-
-        if (confirmedUploadedIds.length > 0) {
-          confirmedUploadedIds.forEach((id) => pendingQuestionIdsRef.current.delete(id));
-          saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        }
-
-        customQuestionsRef.current = merged;
-        setCustomQuestions(merged);
-        void saveCustomQuestionsToIdb(merged);
-      },
-      (error) => {
-        reportFirestoreError(error, OperationType.LIST, qPath);
-      }
-    );
-
     const hPath = `users/${user.uid}/studyHistory`;
     const unsubHistory = onSnapshot(
       query(collection(db, hPath), where('userId', '==', user.uid), limit(250)),
@@ -640,15 +624,13 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
     return () => {
       unsubState();
-      unsubQuestions();
       unsubHistory();
     };
   }, [authReady, user]);
 
   /**
-   * Forces a true server-side Firestore pull (`getDocFromServer` + `getDocsFromServer`)
-   * for studyState, studyQuestions v2, and studyHistory, uploading only genuinely pending
-   * offline items and replacing stale local caches cleanly across iPhone <-> Tablet.
+   * Syncs studyState and studyHistory with Firestore (question bank is never read from or
+   * written to Firestore — it syncs directly from Google Apps Script into IndexedDB).
    */
   const syncStudyWithCloud = useCallback(async (): Promise<{
     ok: boolean;
@@ -663,7 +645,6 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       };
     }
     const statePath = `users/${user.uid}/studyState/current`;
-    const qPath = `users/${user.uid}/studyQuestions`;
     const hPath = `users/${user.uid}/studyHistory`;
 
     try {
@@ -672,9 +653,8 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         if (!statePushed) return { ok: false, errorMessage: 'No se pudo guardar el estado de estudio.' };
       }
 
-      const [stateSnap, qSnap, hSnap] = await Promise.all([
+      const [stateSnap, hSnap] = await Promise.all([
         getDoc(doc(db, `users/${user.uid}/studyState`, 'current')),
-        getDocs(query(collection(db, qPath), where('userId', '==', user.uid), limit(2500))),
         getDocs(query(collection(db, hPath), where('userId', '==', user.uid), limit(250))),
       ]);
 
@@ -703,35 +683,6 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         saveBackupPrintableSimCounter(nextState.printableSimCounter ?? 0);
         studyStateRef.current = nextState;
         setStudyState(nextState);
-      }
-
-      const deletedIds = loadDeletedCustomQuestionIds();
-      const remoteQuestions: StudyQuestion[] = qSnap.docs
-        .map((d) => {
-          const candidate = { ...d.data(), id: d.id };
-          return isValidStudyQuestionV2(candidate) ? candidate : null;
-        })
-        .filter((q): q is StudyQuestion => q !== null && !deletedIds.has(q.id));
-
-      const qMerge = mergeRemoteStudyQuestions({
-        remoteQuestions,
-        localQuestions: customQuestionsRef.current,
-        pendingUploadIds: pendingQuestionIdsRef.current,
-        pendingDeleteIds: deletedIds,
-      });
-
-      if (qMerge.confirmedUploadedIds.length > 0) {
-        qMerge.confirmedUploadedIds.forEach((id) => pendingQuestionIdsRef.current.delete(id));
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-      }
-
-      customQuestionsRef.current = qMerge.merged;
-      setCustomQuestions(qMerge.merged);
-      await saveCustomQuestionsToIdb(qMerge.merged);
-
-      if (qMerge.toUpload.length > 0) {
-        const uploaded = await uploadQuestionsToFirestore(user.uid, qMerge.toUpload);
-        if (!uploaded) return { ok: false, errorMessage: 'Error subiendo preguntas v2 a Firestore.' };
       }
 
       const remoteHistory: StudyHistoryRecord[] = hSnap.docs
@@ -765,7 +716,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       const alert = reportFirestoreError(error, OperationType.GET, statePath);
       return { ok: false, errorMessage: alert.message };
     }
-  }, [user, persistStudyState, uploadQuestionsToFirestore, uploadHistoryToFirestore]);
+  }, [user, persistStudyState, uploadHistoryToFirestore]);
 
   const mutateStudyState = useCallback(
     (updater: (prev: StudyStateData) => StudyStateData) => {
@@ -988,17 +939,11 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
       customQuestionsRef.current = [q, ...customQuestionsRef.current];
       setCustomQuestions((prev) => [q, ...prev]);
-      pendingQuestionIdsRef.current.add(q.id);
-      saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
       await upsertCustomQuestionsInIdb([q]);
-
-      if (user) {
-        await uploadQuestionsToFirestore(user.uid, [q]);
-      }
 
       return { added: true };
     },
-    [user, uploadQuestionsToFirestore]
+    []
   );
 
   const markDriveFileProcessed = useCallback((fileId: string, addedCount: number) => {
@@ -1041,18 +986,12 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       if (added.length > 0) {
         customQuestionsRef.current = [...added, ...customQuestionsRef.current];
         setCustomQuestions((prev) => [...added, ...prev]);
-        added.forEach((q) => pendingQuestionIdsRef.current.add(q.id));
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
         await upsertCustomQuestionsInIdb(added);
-
-        if (user) {
-          await uploadQuestionsToFirestore(user.uid, added);
-        }
       }
 
       return { added: added.length, duplicates };
     },
-    [user, uploadQuestionsToFirestore]
+    []
   );
 
   const importUniversalText = useCallback(
@@ -1069,13 +1008,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       if (added.length > 0) {
         customQuestionsRef.current = [...added, ...customQuestionsRef.current];
         setCustomQuestions((prev) => [...added, ...prev]);
-        added.forEach((q) => pendingQuestionIdsRef.current.add(q.id));
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
         await upsertCustomQuestionsInIdb(added);
-
-        if (user) {
-          await uploadQuestionsToFirestore(user.uid, added);
-        }
       }
 
       let restoredBackup = false;
@@ -1122,7 +1055,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
       return { added: added.length, duplicates, skipped: parsed.skipped, restoredBackup };
     },
-    [history, mutateStudyState, user, uploadQuestionsToFirestore]
+    [history, mutateStudyState, user]
   );
 
   const deleteQuestion = useCallback(
@@ -1144,25 +1077,10 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
       customQuestionsRef.current = customQuestionsRef.current.filter((q) => q.id !== question.id);
       setCustomQuestions((prev) => prev.filter((q) => q.id !== question.id));
-      pendingQuestionIdsRef.current.delete(question.id);
-      saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
       recordDeletedCustomQuestionId(question.id);
       await deleteCustomQuestionFromIdb(question.id);
-
-      if (user && !isFirestoreQuotaPaused()) {
-        const safeId = sanitizeFirestoreDocId(question.id, 'qv2');
-        const path = `users/${user.uid}/studyQuestions/${safeId}`;
-        try {
-          await raceWithFirestoreQuotaPause(
-            deleteDoc(doc(db, `users/${user.uid}/studyQuestions`, safeId))
-          );
-          clearFirestoreSyncError();
-        } catch (error) {
-          reportFirestoreError(error, OperationType.DELETE, path);
-        }
-      }
     },
-    [mutateStudyState, user]
+    [mutateStudyState]
   );
 
   const clearQuestionBank = useCallback(async (): Promise<{ deletedCount: number }> => {
@@ -1170,8 +1088,8 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
     customQuestionsRef.current = [];
     setCustomQuestions([]);
-    pendingQuestionIdsRef.current.clear();
-    saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
+    setDriveBankMeta(null);
+    setDriveBankSyncError(null);
 
     mutateStudyState((prev) => ({
       ...prev,
@@ -1186,6 +1104,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     try {
       window.localStorage.removeItem(LEGACY_LOCAL_STORAGE_KEY);
       window.localStorage.removeItem(LOCAL_DRIVE_PROCESSED_KEY);
+      window.localStorage.removeItem(PENDING_Q_UPLOADS_KEY);
       setProcessedDriveFiles({});
       const clearedSnap: LocalStudySnapshot = {
         schemaVersion: STUDY_SCHEMA_VERSION,
@@ -1204,28 +1123,8 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       // Ignore storage errors
     }
 
-    if (user && !isFirestoreQuotaPaused()) {
-      const colPath = `users/${user.uid}/studyQuestions`;
-      try {
-        const snap = await getDocs(
-          query(collection(db, colPath), where('userId', '==', user.uid), limit(2500))
-        );
-        const docs = snap.docs;
-        for (let i = 0; i < docs.length; i += 400) {
-          const batch = writeBatch(db);
-          for (const d of docs.slice(i, i + 400)) {
-            batch.delete(d.ref);
-          }
-          await raceWithFirestoreQuotaPause(batch.commit());
-        }
-        clearFirestoreSyncError();
-      } catch (error) {
-        reportFirestoreError(error, OperationType.DELETE, colPath);
-      }
-    }
-
     return { deletedCount: previousCount };
-  }, [history, mutateStudyState, user]);
+  }, [history, mutateStudyState]);
 
   const deleteHistoryRecord = useCallback(
     async (recordId: string) => {
@@ -1283,30 +1182,9 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       setCustomQuestions(finalList);
       await upsertCustomQuestionsInIdb([updated]);
 
-      if (!user || isFirestoreQuotaPaused()) {
-        pendingQuestionIdsRef.current.add(updated.id);
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        return { ok: true, syncedToCloud: false };
-      }
-
-      const safeId = sanitizeFirestoreDocId(updated.id, 'qv2');
-      const path = `users/${user.uid}/studyQuestions/${safeId}`;
-      try {
-        await raceWithFirestoreQuotaPause(
-          setDoc(doc(db, `users/${user.uid}/studyQuestions`, safeId), serializeQuestionForFirestore(user.uid, updated))
-        );
-        pendingQuestionIdsRef.current.delete(updated.id);
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        clearFirestoreSyncError();
-        return { ok: true, syncedToCloud: true };
-      } catch (error) {
-        pendingQuestionIdsRef.current.add(updated.id);
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        const alert = reportFirestoreError(error, OperationType.WRITE, path);
-        return { ok: false, syncedToCloud: false, errorMessage: alert.message };
-      }
+      return { ok: true, syncedToCloud: false };
     },
-    [user]
+    []
   );
 
   const batchUpdateQuestions = useCallback(
@@ -1315,7 +1193,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     ): Promise<{ ok: boolean; updatedCount: number; syncedToCloud: boolean; errorMessage?: string }> => {
       const valid = updates.filter((q) => isValidStudyQuestionV2(q));
       if (valid.length === 0) {
-        return { ok: true, updatedCount: 0, syncedToCloud: true };
+        return { ok: true, updatedCount: 0, syncedToCloud: false };
       }
       const updateMap = new Map<string, StudyQuestion>();
       for (const q of valid) {
@@ -1327,37 +1205,9 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       setCustomQuestions(nextList);
       await saveCustomQuestionsToIdb(nextList);
 
-      if (!user || isFirestoreQuotaPaused()) {
-        updateMap.forEach((_q, id) => pendingQuestionIdsRef.current.add(id));
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        return { ok: true, updatedCount: updateMap.size, syncedToCloud: false };
-      }
-
-      const qPath = `users/${user.uid}/studyQuestions`;
-      const list = Array.from(updateMap.values());
-      try {
-        // Strict chunking of max 450 docs per Firestore writeBatch
-        for (let i = 0; i < list.length; i += 450) {
-          const chunk = list.slice(i, i + 450);
-          const batch = writeBatch(db);
-          for (const q of chunk) {
-            const safeId = sanitizeFirestoreDocId(q.id, 'qv2');
-            batch.set(doc(db, qPath, safeId), serializeQuestionForFirestore(user.uid, q));
-          }
-          await raceWithFirestoreQuotaPause(batch.commit());
-        }
-        updateMap.forEach((_q, id) => pendingQuestionIdsRef.current.delete(id));
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        clearFirestoreSyncError();
-        return { ok: true, updatedCount: updateMap.size, syncedToCloud: true };
-      } catch (error) {
-        updateMap.forEach((_q, id) => pendingQuestionIdsRef.current.add(id));
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        const alert = reportFirestoreError(error, OperationType.WRITE, qPath);
-        return { ok: false, updatedCount: updateMap.size, syncedToCloud: false, errorMessage: alert.message };
-      }
+      return { ok: true, updatedCount: updateMap.size, syncedToCloud: false };
     },
-    [user]
+    []
   );
 
   const applyBankReauditBatch = useCallback(
@@ -1366,7 +1216,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         updates: StudyQuestion[];
         deleteIds: string[];
       },
-      options?: { skipCloudPull?: boolean }
+      _options?: { skipCloudPull?: boolean }
     ): Promise<{
       ok: boolean;
       updatedCount: number;
@@ -1383,7 +1233,6 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         }
       }
 
-      // 1. Update local React state, studyState stats for deleted IDs, IndexedDB & localStorage
       if (deleteIdSet.size > 0) {
         const curState = studyStateRef.current;
         const touchesStudyState = Array.from(deleteIdSet).some(
@@ -1411,7 +1260,6 @@ export function useStudyStore(user: User | null, authReady: boolean) {
           });
         }
         deleteIdSet.forEach((id) => {
-          pendingQuestionIdsRef.current.delete(id);
           recordDeletedCustomQuestionId(id);
         });
       }
@@ -1435,82 +1283,14 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       setCustomQuestions(nextList);
       await saveCustomQuestionsToIdb(nextList);
 
-      // 2. Persist updates & deletes to Firestore in writeBatch chunks of up to 400 ops
-      if (!user || isFirestoreQuotaPaused()) {
-        updateMap.forEach((_q, id) => pendingQuestionIdsRef.current.add(id));
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        return {
-          ok: true,
-          updatedCount: updateMap.size,
-          deletedCount: deleteIdSet.size,
-          syncedToCloud: false,
-        };
-      }
-
-      const qPath = `users/${user.uid}/studyQuestions`;
-      type BatchOp =
-        | { kind: 'set'; question: StudyQuestion }
-        | { kind: 'delete'; id: string };
-      const ops: BatchOp[] = [
-        ...Array.from(updateMap.values()).map((question): BatchOp => ({ kind: 'set', question })),
-        ...Array.from(deleteIdSet).map((id): BatchOp => ({ kind: 'delete', id })),
-      ];
-
-      try {
-        for (let i = 0; i < ops.length; i += 400) {
-          const chunk = ops.slice(i, i + 400);
-          const batch = writeBatch(db);
-          for (const op of chunk) {
-            if (op.kind === 'set') {
-              const safeId = sanitizeFirestoreDocId(op.question.id, 'qv2');
-              batch.set(
-                doc(db, qPath, safeId),
-                serializeQuestionForFirestore(user.uid, op.question)
-              );
-            } else {
-              const safeId = sanitizeFirestoreDocId(op.id, 'qv2');
-              batch.delete(doc(db, qPath, safeId));
-            }
-          }
-          await raceWithFirestoreQuotaPause(batch.commit());
-        }
-
-        updateMap.forEach((_q, id) => pendingQuestionIdsRef.current.delete(id));
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        clearFirestoreSyncError();
-
-        if (options?.skipCloudPull) {
-          return {
-            ok: true,
-            updatedCount: updateMap.size,
-            deletedCount: deleteIdSet.size,
-            syncedToCloud: true,
-          };
-        }
-
-        // Force server pull/sync so cross-device caches stay 100% aligned
-        const syncRes = await syncStudyWithCloud();
-        return {
-          ok: true,
-          updatedCount: updateMap.size,
-          deletedCount: deleteIdSet.size,
-          syncedToCloud: syncRes.ok,
-          errorMessage: syncRes.ok ? undefined : syncRes.errorMessage,
-        };
-      } catch (error) {
-        updateMap.forEach((_q, id) => pendingQuestionIdsRef.current.add(id));
-        saveIdSet(PENDING_Q_UPLOADS_KEY, pendingQuestionIdsRef.current);
-        const alert = reportFirestoreError(error, OperationType.WRITE, qPath);
-        return {
-          ok: false,
-          updatedCount: updateMap.size,
-          deletedCount: deleteIdSet.size,
-          syncedToCloud: false,
-          errorMessage: alert.message,
-        };
-      }
+      return {
+        ok: true,
+        updatedCount: updateMap.size,
+        deletedCount: deleteIdSet.size,
+        syncedToCloud: false,
+      };
     },
-    [mutateStudyState, syncStudyWithCloud, user]
+    [mutateStudyState]
   );
 
   return {
@@ -1519,6 +1299,10 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     customQuestions,
     history,
     processedDriveFiles,
+    driveBankMeta,
+    driveBankSyncing,
+    driveBankSyncError,
+    syncBankFromDriveAppsScript,
     markDriveFileProcessed,
     setCutoff,
     consumeNextPrintableSimNumber,

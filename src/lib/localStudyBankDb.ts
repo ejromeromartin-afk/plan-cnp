@@ -1,16 +1,20 @@
 import type { StudyQuestion } from '../types/study';
+import type { DriveBankSyncMeta } from '../utils/driveAppsScriptBank';
 import { isValidStudyQuestionV2 } from '../utils/studyQuestionV2';
 
 const LEGACY_DB_NAME = 'plan_cnp_study_bank_v1';
 const LEGACY_DELETED_IDS_KEY = 'plan_cnp_deleted_custom_q_ids_v1';
 
 const DB_NAME = 'plan_cnp_study_bank_v2';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const QUESTIONS_STORE = 'custom_questions';
+const META_STORE = 'bank_meta';
+const DRIVE_META_KEY = 'drive_apps_script_meta';
 const DELETED_IDS_KEY = 'plan_cnp_deleted_custom_q_ids_v2';
 
 // In-memory mirror so switching tabs or restricted iframe modes never lose imported questions
 let memoryQuestionsCache: StudyQuestion[] | null = null;
+let memoryDriveMetaCache: DriveBankSyncMeta | null = null;
 
 function openBankDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -24,10 +28,67 @@ function openBankDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(QUESTIONS_STORE)) {
         db.createObjectStore(QUESTIONS_STORE, { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains(META_STORE)) {
+        db.createObjectStore(META_STORE, { keyPath: 'key' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('No se pudo abrir el banco local.'));
   });
+}
+
+export async function loadDriveBankMetaFromIdb(): Promise<DriveBankSyncMeta | null> {
+  try {
+    const db = await openBankDb();
+    if (!db.objectStoreNames.contains(META_STORE)) {
+      db.close();
+      return memoryDriveMetaCache;
+    }
+    const row = await new Promise<{ key: string; value: DriveBankSyncMeta } | undefined>(
+      (resolve, reject) => {
+        const tx = db.transaction(META_STORE, 'readonly');
+        const req = tx.objectStore(META_STORE).get(DRIVE_META_KEY);
+        req.onsuccess = () =>
+          resolve(req.result as { key: string; value: DriveBankSyncMeta } | undefined);
+        req.onerror = () => reject(req.error);
+      }
+    );
+    db.close();
+    if (row && row.value) {
+      memoryDriveMetaCache = row.value;
+      return row.value;
+    }
+    return memoryDriveMetaCache;
+  } catch {
+    return memoryDriveMetaCache;
+  }
+}
+
+export async function saveDriveBankMetaToIdb(meta: DriveBankSyncMeta | null): Promise<boolean> {
+  memoryDriveMetaCache = meta;
+  try {
+    const db = await openBankDb();
+    if (!db.objectStoreNames.contains(META_STORE)) {
+      db.close();
+      return false;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(META_STORE, 'readwrite');
+      const store = tx.objectStore(META_STORE);
+      if (meta === null) {
+        store.delete(DRIVE_META_KEY);
+      } else {
+        store.put({ key: DRIVE_META_KEY, value: meta });
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function wipeLegacyStudyBankIdb(): Promise<void> {
@@ -54,6 +115,7 @@ export async function wipeLegacyStudyBankIdb(): Promise<void> {
 
 export async function clearAllCustomQuestionsFromIdb(): Promise<boolean> {
   memoryQuestionsCache = [];
+  memoryDriveMetaCache = null;
   try {
     if (typeof window !== 'undefined') {
       window.localStorage.removeItem(DELETED_IDS_KEY);
@@ -67,8 +129,14 @@ export async function clearAllCustomQuestionsFromIdb(): Promise<boolean> {
   try {
     const db = await openBankDb();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(QUESTIONS_STORE, 'readwrite');
+      const storeNames = db.objectStoreNames.contains(META_STORE)
+        ? [QUESTIONS_STORE, META_STORE]
+        : [QUESTIONS_STORE];
+      const tx = db.transaction(storeNames, 'readwrite');
       tx.objectStore(QUESTIONS_STORE).clear();
+      if (db.objectStoreNames.contains(META_STORE)) {
+        tx.objectStore(META_STORE).delete(DRIVE_META_KEY);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);

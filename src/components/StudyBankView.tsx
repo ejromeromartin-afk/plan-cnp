@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Database,
   Download,
   FileUp,
   Loader2,
@@ -10,6 +11,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -27,6 +29,10 @@ import {
 } from '../types/study';
 import { countPendingReaudit } from '../utils/bankReauditPipeline';
 import {
+  formatDriveBankUpdatedAt,
+  type DriveBankSyncMeta,
+} from '../utils/driveAppsScriptBank';
+import {
   getBoeBlockForQuestion,
   getCorrectOptionIndex,
   getCorrectOptionLetter,
@@ -42,6 +48,17 @@ import { StudyTypoCleanerModal } from './StudyTypoCleanerModal';
 interface StudyBankViewProps {
   allQuestions: StudyQuestion[];
   customQuestionsCount: number;
+  driveBankMeta?: DriveBankSyncMeta | null;
+  driveBankSyncing?: boolean;
+  driveBankSyncError?: string | null;
+  onSyncDriveBank?: () => Promise<{
+    ok: boolean;
+    addedCount: number;
+    duplicateCount: number;
+    totalLoaded: number;
+    meta: DriveBankSyncMeta | null;
+    errorMessage?: string;
+  }>;
   onAddSingle: (input: AddSingleQuestionInput) => Promise<{ added: boolean; duplicate?: boolean }>;
   onImportUniversal: (
     rawText: string,
@@ -71,6 +88,10 @@ const PAGE_SIZE = 20;
 export const StudyBankView: React.FC<StudyBankViewProps> = ({
   allQuestions,
   customQuestionsCount,
+  driveBankMeta = null,
+  driveBankSyncing = false,
+  driveBankSyncError = null,
+  onSyncDriveBank,
   onAddSingle,
   onImportUniversal,
   onUpdateQuestion,
@@ -98,6 +119,27 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
   // Double-confirm wipe bank
   const [clearStep, setClearStep] = useState<0 | 1 | 2>(0);
   const [clearing, setClearing] = useState(false);
+
+  // Last Drive Apps Script sync summary
+  const [lastDriveSyncSummary, setLastDriveSyncSummary] = useState<string | null>(null);
+
+  const handleSyncDriveBankClick = async () => {
+    if (!onSyncDriveBank) return;
+    setLastDriveSyncSummary(null);
+    const res = await onSyncDriveBank();
+    if (res.ok) {
+      const summary =
+        res.addedCount > 0
+          ? `+${res.addedCount.toLocaleString('es-ES')} nuevas (${res.duplicateCount.toLocaleString('es-ES')} duplicadas omitidas)`
+          : `Al día · 0 nuevas (${res.duplicateCount.toLocaleString('es-ES')} ya presentes)`;
+      setLastDriveSyncSummary(summary);
+      onToast(
+        `Banco sincronizado desde Drive: ${res.totalLoaded.toLocaleString('es-ES')} preguntas cargadas (${summary})`
+      );
+    } else if (res.errorMessage) {
+      onToast(res.errorMessage);
+    }
+  };
 
   // Existing bank batch re-audit modal
   const [showReauditModal, setShowReauditModal] = useState(false);
@@ -260,6 +302,76 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
 
   return (
     <div className="space-y-5">
+      {/* Drive Apps Script Bank Sync Card (IndexedDB offline, zero Firestore reads) */}
+      <section
+        data-testid="drive-apps-script-bank-card"
+        className="rounded-2xl bg-[#111927] border border-emerald-400/35 p-4 sm:p-5 space-y-3"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 flex items-center justify-center shrink-0">
+              <Database className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-lg sm:text-xl font-bold text-white leading-tight">
+                Banco de preguntas desde Drive (Offline IndexedDB)
+              </h2>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-xs text-slate-300">
+                <span
+                  data-testid="drive-bank-loaded-count"
+                  className="font-mono-num font-bold text-emerald-300"
+                >
+                  {allQuestions.length.toLocaleString('es-ES')} preguntas cargadas
+                </span>
+                {driveBankMeta && driveBankMeta.totalArchivos > 0 && (
+                  <span className="text-slate-400 font-mono-num">
+                    · {driveBankMeta.totalArchivos} archivos en Drive
+                  </span>
+                )}
+                <span data-testid="drive-bank-updated-at" className="text-slate-400">
+                  · Actualizado: <strong className="text-slate-200">{formatDriveBankUpdatedAt(driveBankMeta?.updatedAt)}</strong>
+                </span>
+              </div>
+              {lastDriveSyncSummary && (
+                <p
+                  data-testid="drive-bank-sync-summary"
+                  className="text-xs text-emerald-300 mt-1"
+                >
+                  {lastDriveSyncSummary}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {onSyncDriveBank && (
+            <button
+              type="button"
+              disabled={driveBankSyncing}
+              onClick={() => void handleSyncDriveBankClick()}
+              data-testid="sync-drive-bank-btn"
+              className="min-h-[42px] px-4 rounded-xl bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 text-slate-950 font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer transition-colors"
+            >
+              {driveBankSyncing ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <RefreshCw className="w-4 h-4" />
+              )}
+              {driveBankSyncing ? 'Sincronizando...' : 'Sincronizar banco desde Drive'}
+            </button>
+          )}
+        </div>
+
+        {driveBankSyncError && (
+          <div
+            data-testid="drive-bank-sync-error"
+            className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2"
+          >
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{driveBankSyncError}</span>
+          </div>
+        )}
+      </section>
+
       {driveSyncSlot}
       {/* Universal Importer & Backup Controls */}
       <section className="rounded-2xl bg-[#111927] border border-[#223047] p-5 space-y-4">
@@ -557,7 +669,7 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
           >
             <span>
               <strong>Paso 1/2:</strong> ¿Seguro que quieres borrar las{' '}
-              <strong>{allQuestions.length}</strong> preguntas del banco (local y Firebase)?
+              <strong>{allQuestions.length}</strong> preguntas del banco (IndexedDB local)?
             </span>
             <div className="flex items-center gap-2 shrink-0">
               <button

@@ -1815,7 +1815,7 @@ export const ProgressWorkspace: React.FC<ProgressWorkspaceProps> = ({
                 Confirmación 1/2 · Vaciar banco de preguntas
               </strong>
               <span>
-                ¿Seguro que quieres borrar todas las <strong>{studyQuestions.length}</strong> preguntas del banco actual (localStorage, IndexedDB y Firebase)?
+                ¿Seguro que quieres borrar todas las <strong>{studyQuestions.length}</strong> preguntas del banco actual (IndexedDB local)?
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">

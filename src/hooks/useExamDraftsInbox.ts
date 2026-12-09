@@ -1,22 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
-import {
-  db,
-  isFirestoreQuotaPaused,
-  OperationType,
-  raceWithFirestoreQuotaPause,
-  reportFirestoreError,
-} from '../lib/firebase';
-import {
   normalizeExternalExamDraft,
   sortPendingExamDrafts,
   type ExternalExamDraft,
@@ -69,58 +53,19 @@ function updatePreviewDraftStatusInStorage(
 }
 
 /**
- * Subscribes in real time to `users/{uid}/borradores_examenes` filtering documents
- * with `estado === "LISTO_PARA_REVISION"` (written asynchronously by Google Apps Script).
+ * Firestore automatic reads for `borradores_examenes` are intentionally disabled so the app
+ * never consumes Firebase free-tier quota for drafts; the question bank now syncs directly
+ * from the Google Apps Script endpoint into IndexedDB.
  */
-export function useExamDraftsInbox(user: User | null, authReady: boolean) {
+export function useExamDraftsInbox(_user: User | null, authReady: boolean) {
   const [pendingDrafts, setPendingDrafts] = useState<ExternalExamDraft[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading] = useState(false);
   const [updatingDraftId, setUpdatingDraftId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!authReady) return;
-
-    // Offline / signed-out mode: no Firestore subscription (read opt-in local preview key only if present)
-    if (!user) {
-      setPendingDrafts(readPreviewDraftsFromStorage());
-      setLoading(false);
-      return;
-    }
-
-    setLoading(true);
-    const colPath = `users/${user.uid}/borradores_examenes`;
-    const draftsQuery = query(
-      collection(db, 'users', user.uid, 'borradores_examenes'),
-      where('estado', '==', 'LISTO_PARA_REVISION'),
-      limit(50)
-    );
-
-    const unsubscribe = onSnapshot(
-      draftsQuery,
-      (snapshot) => {
-        const list: ExternalExamDraft[] = [];
-        snapshot.forEach((docSnap) => {
-          const normalized = normalizeExternalExamDraft(
-            docSnap.id,
-            docSnap.data() as Record<string, unknown>
-          );
-          if (normalized && normalized.estado === 'LISTO_PARA_REVISION') {
-            list.push(normalized);
-          }
-        });
-        setPendingDrafts(sortPendingExamDrafts(list));
-        setLoading(false);
-      },
-      (error) => {
-        setLoading(false);
-        reportFirestoreError(error, OperationType.LIST, colPath);
-      }
-    );
-
-    return () => {
-      unsubscribe();
-    };
-  }, [user, authReady]);
+    setPendingDrafts(readPreviewDraftsFromStorage());
+  }, [authReady]);
 
   const markDraftStatus = useCallback(
     async (
@@ -130,35 +75,13 @@ export function useExamDraftsInbox(user: User | null, authReady: boolean) {
       if (!draftId) return false;
       setUpdatingDraftId(draftId);
       try {
-        if (!user) {
-          setPendingDrafts(updatePreviewDraftStatusInStorage(draftId, nextStatus));
-          return true;
-        }
-        if (isFirestoreQuotaPaused()) {
-          return false;
-        }
-        await raceWithFirestoreQuotaPause(
-          updateDoc(doc(db, 'users', user.uid, 'borradores_examenes', draftId), {
-            estado: nextStatus,
-          })
-        );
-        // Optimistically remove immediately while onSnapshot syncs
-        setPendingDrafts((prev) => prev.filter((d) => d.id !== draftId));
+        setPendingDrafts(updatePreviewDraftStatusInStorage(draftId, nextStatus));
         return true;
-      } catch (error) {
-        if (user) {
-          reportFirestoreError(
-            error,
-            OperationType.UPDATE,
-            `users/${user.uid}/borradores_examenes/${draftId}`
-          );
-        }
-        return false;
       } finally {
         setUpdatingDraftId(null);
       }
     },
-    [user]
+    []
   );
 
   return {
@@ -168,3 +91,4 @@ export function useExamDraftsInbox(user: User | null, authReady: boolean) {
     markDraftStatus,
   };
 }
+

@@ -1848,6 +1848,10 @@ function PlanCnpApp() {
             driveAccessToken={store.driveAccessToken}
             authLoading={store.authLoading}
             processedDriveFiles={studyStore.processedDriveFiles}
+            driveBankMeta={studyStore.driveBankMeta}
+            driveBankSyncing={studyStore.driveBankSyncing}
+            driveBankSyncError={studyStore.driveBankSyncError}
+            onSyncDriveBank={studyStore.syncBankFromDriveAppsScript}
             onMarkDriveFileProcessed={studyStore.markDriveFileProcessed}
             onConnectGoogleDrive={store.signInWithGoogle}
             onShareTopicRead={handleShareTopicRead}
