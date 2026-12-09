@@ -3,6 +3,7 @@ import {
   buildBankReauditItem,
   buildReauditCommitPlan,
   detectBankDuplicateMap,
+  isNonRetryableReauditConfigError,
   isPendingReaudit,
   REAUDIT_BATCH_SIZE,
   type BankReauditCommitPlan,
@@ -132,8 +133,18 @@ export function isDailyQuotaStopError(httpStatus: number, message: string): bool
 export function shouldStopAutoReauditAfterError(params: {
   consecutiveErrors: number;
   httpStatus?: number;
+  errorCode?: string | null;
   errorMessage?: string;
 }): boolean {
+  if (
+    isNonRetryableReauditConfigError({
+      status: params.httpStatus ?? 0,
+      errorCode: params.errorCode,
+      apiError: params.errorMessage,
+    })
+  ) {
+    return true;
+  }
   if (isDailyQuotaStopError(params.httpStatus ?? 0, params.errorMessage ?? '')) {
     return true;
   }

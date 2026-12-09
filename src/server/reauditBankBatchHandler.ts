@@ -26,6 +26,11 @@ import {
   enforceDependentOptionRule,
   normalizeStudyBlock,
 } from '../utils/studyQuestionV2.ts';
+import {
+  MISSING_GEMINI_KEY_ERROR_CODE,
+  MISSING_GEMINI_KEY_USER_MESSAGE,
+  resolveServerGeminiApiKey,
+} from './geminiServerEnv.ts';
 
 interface InputBankQuestion {
   id: string;
@@ -80,8 +85,8 @@ function sleep(ms: number): Promise<void> {
 }
 
 function createGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const { apiKey } = resolveServerGeminiApiKey();
+  if (!apiKey) {
     return null;
   }
   return new GoogleGenAI({
@@ -270,8 +275,8 @@ export async function handleReauditBankBatch(rawBody: unknown): Promise<ReauditH
         status: 503,
         body: {
           ok: false,
-          error:
-            'No se encontró GEMINI_API_KEY en el servidor. Configúrala en las variables de entorno del despliegue o en Settings > Secrets.',
+          errorCode: MISSING_GEMINI_KEY_ERROR_CODE,
+          error: MISSING_GEMINI_KEY_USER_MESSAGE,
         },
       };
     }

@@ -12,6 +12,7 @@ import {
 import {
   countPendingReaudit,
   formatReauditBatchHttpError,
+  isNonRetryableReauditConfigError,
   REAUDIT_BATCH_SIZE,
   type BankReauditCommitPlan,
   type BankReauditServerItem,
@@ -147,6 +148,7 @@ export function useAutoBankReaudit({
 
         let batchItems: BankReauditServerItem[] | null = null;
         let lastStatus = 0;
+        let lastErrorCode: string | null = null;
         let lastMsg = 'Error de conexión al re-auditar el lote.';
 
         for (let attempt = 0; attempt <= MAX_BATCH_RETRIES; attempt += 1) {
@@ -180,6 +182,7 @@ export function useAutoBankReaudit({
             let json: {
               ok?: boolean;
               error?: string;
+              errorCode?: string;
               data?: { items?: BankReauditServerItem[] };
             } | null = null;
             if (rawBody) {
@@ -187,6 +190,7 @@ export function useAutoBankReaudit({
                 json = JSON.parse(rawBody) as {
                   ok?: boolean;
                   error?: string;
+                  errorCode?: string;
                   data?: { items?: BankReauditServerItem[] };
                 };
               } catch {
@@ -199,6 +203,7 @@ export function useAutoBankReaudit({
               break;
             }
 
+            lastErrorCode = typeof json?.errorCode === 'string' ? json.errorCode : null;
             lastMsg = formatReauditBatchHttpError({
               status: res.status,
               apiError: json?.error,
@@ -210,9 +215,15 @@ export function useAutoBankReaudit({
               res.status === 502 ||
               res.status === 503 ||
               res.status === 504;
+            const isConfigError = isNonRetryableReauditConfigError({
+              status: res.status,
+              errorCode: lastErrorCode,
+              apiError: json?.error,
+            });
 
             if (
               isRetryable &&
+              !isConfigError &&
               !isDailyQuotaStopError(res.status, lastMsg) &&
               attempt < MAX_BATCH_RETRIES
             ) {
@@ -256,6 +267,7 @@ export function useAutoBankReaudit({
             shouldStopAutoReauditAfterError({
               consecutiveErrors,
               httpStatus: lastStatus,
+              errorCode: lastErrorCode,
               errorMessage: lastMsg,
             })
           ) {

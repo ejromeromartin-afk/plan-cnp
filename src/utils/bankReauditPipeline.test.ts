@@ -10,6 +10,7 @@ import {
   countPendingReaudit,
   detectBankDuplicateMap,
   formatReauditBatchHttpError,
+  isNonRetryableReauditConfigError,
   REAUDIT_BATCH_SIZE,
   selectQuestionsForReaudit,
   summarizeBankReaudit,
@@ -386,4 +387,26 @@ test('formatReauditBatchHttpError always includes HTTP status and concrete reaso
     totalBatches: 1,
   });
   assert.match(missingKey503, /\(HTTP 503\):.*GEMINI_API_KEY/);
+});
+
+test('isNonRetryableReauditConfigError fails fast on missing key and auth errors while allowing transient 503 retries', () => {
+  assert.equal(
+    isNonRetryableReauditConfigError({ status: 503, errorCode: 'MISSING_API_KEY' }),
+    true
+  );
+  assert.equal(
+    isNonRetryableReauditConfigError({
+      status: 503,
+      apiError: 'No se encontró GEMINI_API_KEY en el servidor.',
+    }),
+    true
+  );
+  assert.equal(isNonRetryableReauditConfigError({ status: 403 }), true);
+  assert.equal(
+    isNonRetryableReauditConfigError({
+      status: 503,
+      apiError: 'El modelo de Gemini está temporalmente sobrecargado.',
+    }),
+    false
+  );
 });

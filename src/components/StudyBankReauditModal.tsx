@@ -33,6 +33,7 @@ import {
   countPendingReaudit,
   detectBankDuplicateMap,
   formatReauditBatchHttpError,
+  isNonRetryableReauditConfigError,
   REAUDIT_BATCH_DELAY_MS,
   REAUDIT_BATCH_SIZE,
   selectQuestionsForReaudit,
@@ -198,6 +199,7 @@ export const StudyBankReauditModal: React.FC<StudyBankReauditModalProps> = ({
           let json: {
             ok?: boolean;
             error?: string;
+            errorCode?: string;
             data?: { items?: BankReauditServerItem[] };
           } | null = null;
           if (rawBody) {
@@ -205,6 +207,7 @@ export const StudyBankReauditModal: React.FC<StudyBankReauditModalProps> = ({
               json = JSON.parse(rawBody) as {
                 ok?: boolean;
                 error?: string;
+                errorCode?: string;
                 data?: { items?: BankReauditServerItem[] };
               };
             } catch {
@@ -222,8 +225,13 @@ export const StudyBankReauditModal: React.FC<StudyBankReauditModalProps> = ({
             const isDailyQuota =
               typeof json?.error === 'string' &&
               json.error.toLowerCase().includes('límite diario');
+            const isConfigError = isNonRetryableReauditConfigError({
+              status: res.status,
+              errorCode: json?.errorCode,
+              apiError: json?.error,
+            });
 
-            if (isRetryableStatus && !isDailyQuota && attempt < MAX_BATCH_RETRIES) {
+            if (isRetryableStatus && !isDailyQuota && !isConfigError && attempt < MAX_BATCH_RETRIES) {
               const backoffMs = (attempt + 1) * 3000;
               await abortableSleep(backoffMs, controller.signal);
               continue;

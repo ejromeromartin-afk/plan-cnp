@@ -34,6 +34,7 @@ import {
   normalizeStudyBlock,
 } from './src/utils/studyQuestionV2.ts';
 import { handleReauditBankBatch } from './src/server/reauditBankBatchHandler.ts';
+import { resolveServerGeminiApiKey } from './src/server/geminiServerEnv.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -42,8 +43,8 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const { apiKey } = resolveServerGeminiApiKey();
+  if (!apiKey) {
     return null;
   }
   return new GoogleGenAI({

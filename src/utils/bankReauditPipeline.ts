@@ -757,3 +757,25 @@ export function formatReauditBatchHttpError(input: ReauditBatchHttpErrorInput): 
   return `${batchPrefix}la API devolvió una respuesta inesperada. Pulsa «Reintentar».`;
 }
 
+/**
+ * Returns true for permanent server/key configuration errors that should fail fast
+ * instead of wasting retry backoff windows (e.g. missing GEMINI_API_KEY on Vercel/server).
+ */
+export function isNonRetryableReauditConfigError(params: {
+  status: number;
+  errorCode?: string | null;
+  apiError?: string | null;
+}): boolean {
+  if (params.errorCode === 'MISSING_API_KEY') return true;
+  if (params.status === 401 || params.status === 403 || params.status === 404) return true;
+  const lower = (params.apiError || '').toLowerCase();
+  return (
+    lower.includes('gemini_api_key') &&
+    (lower.includes('no se encontró') ||
+      lower.includes('no configurada') ||
+      lower.includes('sin configurar') ||
+      lower.includes('environment variables'))
+  );
+}
+
+

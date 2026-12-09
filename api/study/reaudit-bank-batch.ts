@@ -1,5 +1,7 @@
 import { handleReauditBankBatch } from '../../src/server/reauditBankBatchHandler.ts';
 
+export const maxDuration = 60;
+
 interface ServerlessRequest {
   method?: string;
   body?: unknown;
