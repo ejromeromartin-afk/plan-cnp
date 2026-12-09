@@ -23,12 +23,15 @@ import {
   reportFirestoreError,
 } from '../lib/firebase';
 import {
+  addExcludedQuestionIdToIdb,
   clearAllCustomQuestionsFromIdb,
   deleteCustomQuestionFromIdb,
   loadCustomQuestionsFromIdb,
   loadDeletedCustomQuestionIds,
   loadDriveBankMetaFromIdb,
+  loadExcludedQuestionIdsFromIdb,
   recordDeletedCustomQuestionId,
+  removeExcludedQuestionIdFromIdb,
   saveCustomQuestionsToIdb,
   saveDriveBankMetaToIdb,
   upsertCustomQuestionsInIdb,
@@ -52,6 +55,7 @@ import {
   DRIVE_APPS_SCRIPT_BANK_URL,
   fetchDriveAppsScriptBank,
   mergeDriveBankQuestions,
+  shouldApplyDriveBankUpdate,
   type DriveBankSyncMeta,
 } from '../utils/driveAppsScriptBank';
 import { sanitizeDriveTemarioIndex } from '../utils/driveTemarioSync';
@@ -345,7 +349,17 @@ export function useStudyStore(user: User | null, authReady: boolean) {
   const [driveBankMeta, setDriveBankMeta] = useState<DriveBankSyncMeta | null>(null);
   const [driveBankSyncing, setDriveBankSyncing] = useState(false);
   const [driveBankSyncError, setDriveBankSyncError] = useState<string | null>(null);
+  const [driveBankAutoUpdateNotice, setDriveBankAutoUpdateNotice] = useState<{
+    nonce: number;
+    totalLoaded: number;
+    addedCount: number;
+  } | null>(null);
   const driveBankSyncInFlightRef = useRef(false);
+  const driveBankMutationEpochRef = useRef(0);
+
+  const [excludedQuestionIds, setExcludedQuestionIds] = useState<Set<string>>(() => new Set());
+  const excludedQuestionIdsRef = useRef<Set<string>>(excludedQuestionIds);
+  excludedQuestionIdsRef.current = excludedQuestionIds;
 
   const studyStateRef = useRef(studyState);
   studyStateRef.current = studyState;
@@ -364,27 +378,37 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     meta: DriveBankSyncMeta | null;
     errorMessage?: string;
   }> => {
+    const activeLoadedNow = customQuestionsRef.current.filter(
+      (q) => !excludedQuestionIdsRef.current.has(q.id)
+    ).length;
     if (driveBankSyncInFlightRef.current) {
       return {
         ok: false,
         addedCount: 0,
         duplicateCount: 0,
-        totalLoaded: customQuestionsRef.current.length,
+        totalLoaded: activeLoadedNow,
         meta: driveBankMeta,
         errorMessage: 'Ya hay una sincronización en curso.',
       };
     }
 
     driveBankSyncInFlightRef.current = true;
+    driveBankMutationEpochRef.current += 1;
     setDriveBankSyncing(true);
     setDriveBankSyncError(null);
 
     try {
       const parsed = await fetchDriveAppsScriptBank(DRIVE_APPS_SCRIPT_BANK_URL);
-      const { merged, addedCount, duplicateCount } = mergeDriveBankQuestions(
+      const prevIds = new Set(customQuestionsRef.current.map((q) => q.id));
+      const { merged, duplicateCount } = mergeDriveBankQuestions(
         customQuestionsRef.current,
         parsed.questions
       );
+      const excluded = excludedQuestionIdsRef.current;
+      const activeAddedCount = merged.filter(
+        (q) => !prevIds.has(q.id) && !excluded.has(q.id)
+      ).length;
+      const activeTotalLoaded = merged.filter((q) => !excluded.has(q.id)).length;
 
       customQuestionsRef.current = merged;
       setCustomQuestions(merged);
@@ -397,9 +421,9 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
       return {
         ok: true,
-        addedCount,
+        addedCount: activeAddedCount,
         duplicateCount,
-        totalLoaded: merged.length,
+        totalLoaded: activeTotalLoaded,
         meta: parsed.meta,
       };
     } catch (err) {
@@ -412,7 +436,9 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         ok: false,
         addedCount: 0,
         duplicateCount: 0,
-        totalLoaded: customQuestionsRef.current.length,
+        totalLoaded: customQuestionsRef.current.filter(
+          (q) => !excludedQuestionIdsRef.current.has(q.id)
+        ).length,
         meta: driveBankMeta,
         errorMessage: msg,
       };
@@ -422,20 +448,34 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     }
   }, [driveBankMeta]);
 
-  // Hydrate Schema v2 question bank and metadata exclusively from IndexedDB (never Firestore),
-  // migrating any legacy localStorage questions to IndexedDB and auto-fetching from Drive Apps Script
-  // on first launch when IndexedDB is empty.
+  // 1) Hydrate Schema v2 question bank and metadata immediately from IndexedDB (never blocking UI).
+  // 2) In parallel, run a silent background check against the Google Apps Script URL when online:
+  //    if `updatedAt` or `totalPreguntas` is greater than what IndexedDB stores, merge without
+  //    duplicates, update IndexedDB, and emit a discreet update notice. Any offline/network failure
+  //    is ignored silently so local IndexedDB data keeps working seamlessly.
   useEffect(() => {
     let active = true;
+    const startupEpoch = driveBankMutationEpochRef.current;
+
+    const canCheckRemote =
+      typeof navigator === 'undefined' || navigator.onLine !== false;
+    const backgroundFetchPromise = canCheckRemote
+      ? fetchDriveAppsScriptBank(DRIVE_APPS_SCRIPT_BANK_URL).catch(() => null)
+      : Promise.resolve(null);
+
     void (async () => {
       if (boot.migratedFromLegacy) {
         await wipeLegacyStudyBankIdb();
       }
-      const [idbList, storedMeta] = await Promise.all([
+      const [idbList, storedMeta, storedExcludedIds] = await Promise.all([
         loadCustomQuestionsFromIdb(),
         loadDriveBankMetaFromIdb(),
+        loadExcludedQuestionIdsFromIdb(),
       ]);
       if (!active) return;
+
+      excludedQuestionIdsRef.current = storedExcludedIds;
+      setExcludedQuestionIds(storedExcludedIds);
 
       if (storedMeta) {
         setDriveBankMeta(storedMeta);
@@ -454,18 +494,63 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         }
       }
 
-      const merged = Array.from(mergedMap.values()).sort((a, b) => (b.ts || 0) - (a.ts || 0));
+      const localHydrated = Array.from(mergedMap.values()).sort(
+        (a, b) => (b.ts || 0) - (a.ts || 0)
+      );
+      customQuestionsRef.current = localHydrated;
+      setCustomQuestions(localHydrated);
+
+      if (migratedFromLs && localHydrated.length > 0) {
+        await saveCustomQuestionsToIdb(localHydrated);
+      }
+
+      // Wait for the parallel background Apps Script check without blocking initial render
+      const remoteBank = await backgroundFetchPromise;
+      if (!active || !remoteBank) return;
+      if (
+        driveBankSyncInFlightRef.current ||
+        driveBankMutationEpochRef.current !== startupEpoch
+      ) {
+        return;
+      }
+
+      if (
+        !shouldApplyDriveBankUpdate(
+          storedMeta,
+          remoteBank.meta,
+          customQuestionsRef.current.length
+        )
+      ) {
+        return;
+      }
+
+      const prevIds = new Set(customQuestionsRef.current.map((q) => q.id));
+      const { merged } = mergeDriveBankQuestions(
+        customQuestionsRef.current,
+        remoteBank.questions
+      );
+      if (!active || driveBankMutationEpochRef.current !== startupEpoch) return;
+
       customQuestionsRef.current = merged;
       setCustomQuestions(merged);
+      setDriveBankMeta(remoteBank.meta);
 
-      if (migratedFromLs && merged.length > 0) {
-        await saveCustomQuestionsToIdb(merged);
-      }
+      await Promise.all([
+        saveCustomQuestionsToIdb(merged),
+        saveDriveBankMetaToIdb(remoteBank.meta),
+      ]);
 
-      // First launch / empty bank on this device: populate directly from Google Apps Script into IndexedDB
-      if (merged.length === 0 && !storedMeta && typeof navigator !== 'undefined' && navigator.onLine !== false) {
-        await syncBankFromDriveAppsScript();
-      }
+      if (!active) return;
+      const excludedNow = excludedQuestionIdsRef.current;
+      const activeTotalLoaded = merged.filter((q) => !excludedNow.has(q.id)).length;
+      const activeAddedCount = merged.filter(
+        (q) => !prevIds.has(q.id) && !excludedNow.has(q.id)
+      ).length;
+      setDriveBankAutoUpdateNotice({
+        nonce: Date.now(),
+        totalLoaded: activeTotalLoaded,
+        addedCount: activeAddedCount,
+      });
     })();
     return () => {
       active = false;
@@ -730,10 +815,16 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     [persistStudyState]
   );
 
-  // Embedded BASE_QUESTIONS is intentionally empty; the bank starts strictly at 0
+  // Embedded BASE_QUESTIONS is intentionally empty; active bank always honors excludedQuestionIds
   const allQuestions = useMemo<StudyQuestion[]>(() => {
-    return customQuestions;
-  }, [customQuestions]);
+    if (excludedQuestionIds.size === 0) return customQuestions;
+    return customQuestions.filter((q) => !excludedQuestionIds.has(q.id));
+  }, [customQuestions, excludedQuestionIds]);
+
+  const excludedQuestions = useMemo<StudyQuestion[]>(() => {
+    if (excludedQuestionIds.size === 0) return [];
+    return customQuestions.filter((q) => excludedQuestionIds.has(q.id));
+  }, [customQuestions, excludedQuestionIds]);
 
   const setCutoff = useCallback(
     (val: number) => {
@@ -1058,6 +1149,48 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     [history, mutateStudyState, user]
   );
 
+  const excludeDefectiveQuestion = useCallback(
+    async (question: StudyQuestion) => {
+      const cleanId = question.id.trim();
+      if (!cleanId) return;
+
+      const nextSet = new Set(excludedQuestionIdsRef.current);
+      nextSet.add(cleanId);
+      excludedQuestionIdsRef.current = nextSet;
+      setExcludedQuestionIds(nextSet);
+
+      const cur = studyStateRef.current;
+      if (cur.wrongMap[cleanId] || cur.favMap[cleanId]) {
+        mutateStudyState((prev) => {
+          const nextWrong = { ...prev.wrongMap };
+          const nextFav = { ...prev.favMap };
+          delete nextWrong[cleanId];
+          delete nextFav[cleanId];
+          return {
+            ...prev,
+            wrongMap: nextWrong,
+            favMap: nextFav,
+          };
+        });
+      }
+
+      await addExcludedQuestionIdToIdb(cleanId);
+    },
+    [mutateStudyState]
+  );
+
+  const restoreExcludedQuestion = useCallback(async (questionId: string) => {
+    const cleanId = questionId.trim();
+    if (!cleanId) return;
+
+    const nextSet = new Set(excludedQuestionIdsRef.current);
+    nextSet.delete(cleanId);
+    excludedQuestionIdsRef.current = nextSet;
+    setExcludedQuestionIds(nextSet);
+
+    await removeExcludedQuestionIdFromIdb(cleanId);
+  }, []);
+
   const deleteQuestion = useCallback(
     async (question: StudyQuestion) => {
       mutateStudyState((prev) => {
@@ -1084,6 +1217,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
   );
 
   const clearQuestionBank = useCallback(async (): Promise<{ deletedCount: number }> => {
+    driveBankMutationEpochRef.current += 1;
     const previousCount = customQuestionsRef.current.length;
 
     customQuestionsRef.current = [];
@@ -1297,11 +1431,14 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     studyState,
     allQuestions,
     customQuestions,
+    excludedQuestions,
+    excludedQuestionIds,
     history,
     processedDriveFiles,
     driveBankMeta,
     driveBankSyncing,
     driveBankSyncError,
+    driveBankAutoUpdateNotice,
     syncBankFromDriveAppsScript,
     markDriveFileProcessed,
     setCutoff,
@@ -1320,6 +1457,8 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     importUniversalText,
     updateSingleQuestion,
     batchUpdateQuestions,
+    excludeDefectiveQuestion,
+    restoreExcludedQuestion,
     deleteQuestion,
     clearQuestionBank,
     applyBankReauditBatch,

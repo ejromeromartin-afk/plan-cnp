@@ -14,7 +14,8 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import type { StudyQuestion, StudyStateData } from '../types/study';
+import type { StudyQuestion, StudySourceFilter, StudyStateData } from '../types/study';
+import { isDriveSourceQuestion } from '../utils/driveAppsScriptBank';
 import {
   finalizePaperSimulacroPack,
   isEligibleTeoriaQuestion,
@@ -74,6 +75,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
   onToast,
 }) => {
   const [scope, setScope] = useState<PaperSimulacroScope>('oficial');
+  const [sourceFilter, setSourceFilter] = useState<StudySourceFilter>('all');
   const [modelo, setModelo] = useState<'A' | 'B'>('A');
   const [autoAlternateModel, setAutoAlternateModel] = useState<boolean>(loadAutoAlternatePref);
   const [phase, setPhase] = useState<GenerationPhase>('idle');
@@ -95,9 +97,14 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
     () => allQuestions.filter(isEligibleTeoriaQuestion),
     [allQuestions]
   );
+  const driveTeoriaQuestions = useMemo(
+    () => teoriaQuestions.filter((q) => isDriveSourceQuestion(q)),
+    [teoriaQuestions]
+  );
+  const activeTeoriaPool = sourceFilter === 'drive' ? driveTeoriaQuestions : teoriaQuestions;
   const wrongCount = useMemo(
-    () => teoriaQuestions.filter((q) => Boolean(studyState.wrongMap[q.id])).length,
-    [teoriaQuestions, studyState.wrongMap]
+    () => activeTeoriaPool.filter((q) => Boolean(studyState.wrongMap[q.id])).length,
+    [activeTeoriaPool, studyState.wrongMap]
   );
   const distributionPreview = useMemo(
     () =>
@@ -105,10 +112,11 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
         ? previewPaperSimulacroDistribution(allQuestions, studyState, {
             count: 100,
             scope,
+            sourceFilter,
             modelo: effectiveUpcomingModel,
           })
         : null,
-    [allQuestions, studyState, scope, effectiveUpcomingModel]
+    [allQuestions, studyState, scope, sourceFilter, effectiveUpcomingModel]
   );
   const generating = phase !== 'idle';
 
@@ -161,9 +169,11 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
   };
 
   const handleGenerate = async () => {
-    if (teoriaQuestions.length === 0) {
+    if (activeTeoriaPool.length === 0) {
       onToast(
-        'No hay preguntas de Teoría (Temas 1–45) en el banco. Importa preguntas de Teoría antes de generar el PDF.'
+        sourceFilter === 'drive'
+          ? 'No hay preguntas de Teoría sincronizadas desde Drive. Sincroniza el banco desde Drive o cambia el origen a "Todo el banco".'
+          : 'No hay preguntas de Teoría (Temas 1–45) en el banco. Importa preguntas de Teoría antes de generar el PDF.'
       );
       return;
     }
@@ -176,6 +186,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
       const selection = selectPaperSimulacroCandidates(allQuestions, studyState, {
         count: 100,
         scope,
+        sourceFilter,
         modelo: effectiveUpcomingModel,
         cutoff: studyState.cutoff,
       });
@@ -292,6 +303,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
         {
           count: 100,
           scope,
+          sourceFilter,
           modelo: assignedModelo,
           simNumber: assignedSimNumber,
           cutoff: studyState.cutoff,
@@ -342,14 +354,14 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
       className="rounded-2xl bg-[#111927] border border-sky-400/35 p-5 space-y-4"
     >
       <div className="space-y-1">
-        <div className="flex items-center justify-between gap-2">
-          <div className="inline-flex items-center gap-1.5 text-sky-400 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+          <div className="inline-flex items-center gap-1.5 text-sky-400">
             <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span className="text-[11px] font-bold uppercase tracking-wider whitespace-nowrap">
               Simulacro en papel
             </span>
           </div>
-          <span className="text-[11px] font-mono-num text-slate-400 whitespace-nowrap shrink-0">
+          <span className="text-[11px] font-mono-num text-slate-400 whitespace-nowrap">
             Escala Básica · 100 preg.
           </span>
         </div>
@@ -471,7 +483,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
             <option value="oficial">Simulacro Oficial CNP (60/20/20 · T1–T45)</option>
             {customQuestionsCount > 0 && (
               <option value="custom">
-                Banco completo aleatorio ({teoriaQuestions.length} Teoría · sin cuotas 60/20/20)
+                Banco completo aleatorio ({activeTeoriaPool.length} Teoría · sin cuotas 60/20/20)
               </option>
             )}
             {wrongCount > 0 && (
@@ -481,6 +493,47 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
             <option value="bloqueB">Bloque B · Sociales (T27–T37)</option>
             <option value="bloqueC">Bloque C · Técnico-Científicas (T38–T45)</option>
           </select>
+        </div>
+
+        {/* Source / Origin filter (Todo el banco vs Solo archivos reales de Drive) */}
+        <div className="space-y-1">
+          <span className="block text-[11px] font-semibold text-slate-400">
+            Origen de preguntas
+          </span>
+          <div
+            role="radiogroup"
+            aria-label="Origen de preguntas para el simulacro en papel"
+            className="grid grid-cols-2 gap-1.5"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={sourceFilter === 'all'}
+              data-testid="paper-source-filter-all"
+              onClick={() => setSourceFilter('all')}
+              className={`min-h-[36px] px-2.5 rounded-xl border text-[11px] font-bold transition-colors cursor-pointer ${
+                sourceFilter === 'all'
+                  ? 'bg-sky-400/15 border-sky-400 text-sky-200'
+                  : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-white'
+              }`}
+            >
+              Todo el banco ({teoriaQuestions.length})
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={sourceFilter === 'drive'}
+              data-testid="paper-source-filter-drive"
+              onClick={() => setSourceFilter('drive')}
+              className={`min-h-[36px] px-2.5 rounded-xl border text-[11px] font-bold transition-colors cursor-pointer ${
+                sourceFilter === 'drive'
+                  ? 'bg-emerald-400/15 border-emerald-400 text-emerald-200'
+                  : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-white'
+              }`}
+            >
+              Solo Drive ({driveTeoriaQuestions.length})
+            </button>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">

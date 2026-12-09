@@ -6,15 +6,17 @@ const LEGACY_DB_NAME = 'plan_cnp_study_bank_v1';
 const LEGACY_DELETED_IDS_KEY = 'plan_cnp_deleted_custom_q_ids_v1';
 
 const DB_NAME = 'plan_cnp_study_bank_v2';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const QUESTIONS_STORE = 'custom_questions';
 const META_STORE = 'bank_meta';
+const EXCLUDED_IDS_STORE = 'excludedQuestionIds';
 const DRIVE_META_KEY = 'drive_apps_script_meta';
 const DELETED_IDS_KEY = 'plan_cnp_deleted_custom_q_ids_v2';
 
 // In-memory mirror so switching tabs or restricted iframe modes never lose imported questions
 let memoryQuestionsCache: StudyQuestion[] | null = null;
 let memoryDriveMetaCache: DriveBankSyncMeta | null = null;
+let memoryExcludedIdsCache: Set<string> | null = null;
 
 function openBankDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -30,6 +32,9 @@ function openBankDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(META_STORE)) {
         db.createObjectStore(META_STORE, { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains(EXCLUDED_IDS_STORE)) {
+        db.createObjectStore(EXCLUDED_IDS_STORE, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -279,3 +284,112 @@ export async function deleteCustomQuestionFromIdb(questionId: string): Promise<b
     return false;
   }
 }
+
+export async function loadExcludedQuestionIdsFromIdb(): Promise<Set<string>> {
+  try {
+    const db = await openBankDb();
+    if (!db.objectStoreNames.contains(EXCLUDED_IDS_STORE)) {
+      db.close();
+      return memoryExcludedIdsCache ? new Set(memoryExcludedIdsCache) : new Set();
+    }
+    const rows = await new Promise<Array<{ id?: string; excludedAt?: number }>>(
+      (resolve, reject) => {
+        const tx = db.transaction(EXCLUDED_IDS_STORE, 'readonly');
+        const req = tx.objectStore(EXCLUDED_IDS_STORE).getAll();
+        req.onsuccess = () =>
+          resolve((req.result as Array<{ id?: string; excludedAt?: number }>) || []);
+        req.onerror = () => reject(req.error);
+      }
+    );
+    db.close();
+    const out = new Set<string>();
+    for (const row of rows) {
+      if (row && typeof row.id === 'string' && row.id.trim().length > 0) {
+        out.add(row.id.trim());
+      }
+    }
+    memoryExcludedIdsCache = new Set(out);
+    return out;
+  } catch {
+    return memoryExcludedIdsCache ? new Set(memoryExcludedIdsCache) : new Set();
+  }
+}
+
+export async function addExcludedQuestionIdToIdb(questionId: string): Promise<boolean> {
+  const cleanId = questionId.trim();
+  if (!cleanId) return false;
+  if (!memoryExcludedIdsCache) {
+    memoryExcludedIdsCache = new Set();
+  }
+  memoryExcludedIdsCache.add(cleanId);
+  void requestPersistentBrowserStorage();
+
+  try {
+    const db = await openBankDb();
+    if (!db.objectStoreNames.contains(EXCLUDED_IDS_STORE)) {
+      db.close();
+      return false;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(EXCLUDED_IDS_STORE, 'readwrite');
+      tx.objectStore(EXCLUDED_IDS_STORE).put({ id: cleanId, excludedAt: Date.now() });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function removeExcludedQuestionIdFromIdb(questionId: string): Promise<boolean> {
+  const cleanId = questionId.trim();
+  if (!cleanId) return false;
+  if (memoryExcludedIdsCache) {
+    memoryExcludedIdsCache.delete(cleanId);
+  }
+
+  try {
+    const db = await openBankDb();
+    if (!db.objectStoreNames.contains(EXCLUDED_IDS_STORE)) {
+      db.close();
+      return false;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(EXCLUDED_IDS_STORE, 'readwrite');
+      tx.objectStore(EXCLUDED_IDS_STORE).delete(cleanId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function clearExcludedQuestionIdsFromIdb(): Promise<boolean> {
+  memoryExcludedIdsCache = new Set();
+  try {
+    const db = await openBankDb();
+    if (!db.objectStoreNames.contains(EXCLUDED_IDS_STORE)) {
+      db.close();
+      return false;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(EXCLUDED_IDS_STORE, 'readwrite');
+      tx.objectStore(EXCLUDED_IDS_STORE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+

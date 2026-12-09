@@ -1,6 +1,7 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
 import type { PaperSimulacroPack } from '../utils/paperSimulacroBuilder';
+import { FormattedQuestionText } from './FormattedQuestionText';
 
 interface OfficialSimulacroCoverSheetProps {
   examCode: string;
@@ -255,20 +256,20 @@ export const PrintableSimulacroDocument: React.FC<PrintableSimulacroDocumentProp
             >
               <div className="font-normal text-black mb-1">
                 <span className="font-semibold mr-1.5">{q.number}.</span>
-                {q.enunciado}
+                <FormattedQuestionText text={q.enunciado} />
               </div>
               <div className="pl-5 space-y-0.5 text-[10.5pt]">
                 <div>
                   <span className="mr-1.5">a)</span>
-                  {q.opciones[0].texto}
+                  <FormattedQuestionText text={q.opciones[0].texto} />
                 </div>
                 <div>
                   <span className="mr-1.5">b)</span>
-                  {q.opciones[1].texto}
+                  <FormattedQuestionText text={q.opciones[1].texto} />
                 </div>
                 <div>
                   <span className="mr-1.5">c)</span>
-                  {q.opciones[2].texto}
+                  <FormattedQuestionText text={q.opciones[2].texto} />
                 </div>
               </div>
             </li>

@@ -9,6 +9,18 @@ import type {
   StudyQuizConfig,
   StudyStateData,
 } from '../types/study';
+import { isDriveSourceQuestion } from './driveAppsScriptBank';
+import {
+  OFFICIAL_MAX_PER_TOPIC,
+  pickBalancedByTopic,
+} from './paperSimulacroBuilder';
+import { isPendingVisualFormatQuestion } from './questionInlineFormat';
+import { normalizeForComparison } from './simulacroQualityFilter';
+import {
+  createSubconceptTracker,
+  hasSubconceptConflict,
+  registerSelectedSubconcept,
+} from './simulacroSubconcept';
 import { classifyStudyExamType } from './studyStats';
 import {
   getBoeBlockForQuestion,
@@ -63,66 +75,123 @@ export function buildStudyQuizQuestions(
   config: StudyQuizConfig,
   state: Pick<StudyStateData, 'wrongMap' | 'favMap' | 'qStats'>
 ): { questions: StudyQuestion[]; label: string } {
+  // Always exclude visual-format-dependent questions missing inline markup,
+  // and optionally restrict strictly to real Drive-synced files.
+  const sourceFilter = config.sourceFilter ?? 'all';
+  const eligibleBase = allQuestions.filter((q) => {
+    if (isPendingVisualFormatQuestion(q)) return false;
+    if (sourceFilter === 'drive' && !isDriveSourceQuestion(q)) return false;
+    return true;
+  });
+
+  const driveSuffix = sourceFilter === 'drive' ? ' · Drive' : '';
   let pool: StudyQuestion[] = [];
-  let label = 'Simulacro General CNP';
+  let label = `Simulacro General CNP${driveSuffix}`;
 
   if (config.scope === 'general') {
     const desired =
-      config.count === 0 ? allQuestions.length : Math.min(config.count, allQuestions.length);
-    const aPool = shuffleArray(
-      allQuestions.filter((q) => getBoeBlockForQuestion(q) === 'A')
-    );
-    const bPool = shuffleArray(
-      allQuestions.filter((q) => getBoeBlockForQuestion(q) === 'B')
-    );
-    const cPool = shuffleArray(
-      allQuestions.filter((q) => getBoeBlockForQuestion(q) === 'C')
-    );
+      config.count === 0 ? eligibleBase.length : Math.min(config.count, eligibleBase.length);
+
+    const aPool = eligibleBase.filter((q) => getBoeBlockForQuestion(q) === 'A');
+    const bPool = eligibleBase.filter((q) => getBoeBlockForQuestion(q) === 'B');
+    const cPool = eligibleBase.filter((q) => getBoeBlockForQuestion(q) === 'C');
 
     const targetA = Math.round(desired * 0.6);
     const targetB = Math.round(desired * 0.2);
     const targetC = Math.max(0, desired - targetA - targetB);
 
-    const chosen: StudyQuestion[] = [
-      ...aPool.slice(0, targetA),
-      ...bPool.slice(0, targetB),
-      ...cPool.slice(0, targetC),
-    ];
+    const rng = () => Math.random();
+    const sharedUsedStems = new Set<string>();
+    const subconceptTracker = createSubconceptTracker();
 
+    // Pass 1: Official 60/20/20 proportions with max 3 per topic and anti-overlap (legal ref + lexical)
+    const chosenA = pickBalancedByTopic(aPool, targetA, rng, {
+      softCapPerTopic: OFFICIAL_MAX_PER_TOPIC,
+      allowRelaxation: false,
+      usedStems: sharedUsedStems,
+      subconceptTracker,
+    });
+    const chosenB = pickBalancedByTopic(bPool, targetB, rng, {
+      softCapPerTopic: OFFICIAL_MAX_PER_TOPIC,
+      allowRelaxation: false,
+      usedStems: sharedUsedStems,
+      subconceptTracker,
+    });
+    const chosenC = pickBalancedByTopic(cPool, targetC, rng, {
+      softCapPerTopic: OFFICIAL_MAX_PER_TOPIC,
+      allowRelaxation: false,
+      usedStems: sharedUsedStems,
+      subconceptTracker,
+    });
+
+    const chosen: StudyQuestion[] = [...chosenA, ...chosenB, ...chosenC];
+
+    // Pass 2: If any block fell short, relax cap to 4 per topic while strictly avoiding legal/concept overlap
+    if (chosen.length < desired) {
+      const existingCounts: Record<number, number> = {};
+      const usedIds = new Set<string>();
+      for (const q of chosen) {
+        usedIds.add(q.id);
+        if (typeof q.tema === 'number') {
+          existingCounts[q.tema] = (existingCounts[q.tema] || 0) + 1;
+        }
+      }
+      const extraTeoria = pickBalancedByTopic(eligibleBase, desired - chosen.length, rng, {
+        softCapPerTopic: 4,
+        allowRelaxation: false,
+        existingCounts,
+        usedIds,
+        usedStems: sharedUsedStems,
+        subconceptTracker,
+      });
+      chosen.push(...extraTeoria);
+    }
+
+    // Pass 3: Fallback for non-TEORIA entries (if user has INGLES/PSICOTECNICOS and asked for all)
     if (chosen.length < desired) {
       const chosenIds = new Set(chosen.map((q) => q.id));
-      const remaining = shuffleArray(allQuestions.filter((q) => !chosenIds.has(q.id)));
-      chosen.push(...remaining.slice(0, desired - chosen.length));
+      const remaining = shuffleArray(eligibleBase.filter((q) => !chosenIds.has(q.id)));
+      for (const cand of remaining) {
+        if (chosen.length >= desired) break;
+        const normStem = normalizeForComparison(cand.enunciado);
+        if (normStem.length > 0 && sharedUsedStems.has(normStem)) continue;
+        if (!hasSubconceptConflict(cand, subconceptTracker)) {
+          chosen.push(cand);
+          chosenIds.add(cand.id);
+          if (normStem.length > 0) sharedUsedStems.add(normStem);
+          registerSelectedSubconcept(subconceptTracker, cand);
+        }
+      }
     }
 
     return {
       questions: shuffleArray(chosen).map((q) => shuffleQuestionOptionsSafe(q)),
-      label: `Simulacro General (${chosen.length} preg.)`,
+      label: `Simulacro General (${chosen.length} preg.${driveSuffix})`,
     };
   }
 
   if (config.scope === 'bloque') {
-    pool = allQuestions.filter((q) => getBoeBlockForQuestion(q) === config.bloque);
-    label = `Bloque ${config.bloque}`;
+    pool = eligibleBase.filter((q) => getBoeBlockForQuestion(q) === config.bloque);
+    label = `Bloque ${config.bloque}${driveSuffix}`;
   } else if (config.scope === 'temas') {
     const selectedSet = new Set(config.temas);
-    pool = allQuestions.filter((q) => q.tema !== null && selectedSet.has(q.tema));
+    pool = eligibleBase.filter((q) => q.tema !== null && selectedSet.has(q.tema));
     label =
       config.temas.length === 1
-        ? `Tema ${config.temas[0]}`
+        ? `Tema ${config.temas[0]}${driveSuffix}`
         : `${config.temas.length} temas (${config.temas
             .slice(0, 3)
             .map((t) => `T${t}`)
-            .join(', ')}${config.temas.length > 3 ? '...' : ''})`;
+            .join(', ')}${config.temas.length > 3 ? '...' : ''})${driveSuffix}`;
   } else if (config.scope === 'fallos') {
-    pool = allQuestions.filter((q) => Boolean(state.wrongMap[q.id]));
-    label = 'Repaso de Fallos';
+    pool = eligibleBase.filter((q) => Boolean(state.wrongMap[q.id]));
+    label = `Repaso de Fallos${driveSuffix}`;
   } else if (config.scope === 'favs') {
-    pool = allQuestions.filter((q) => Boolean(state.favMap[q.id]));
-    label = 'Preguntas Favoritas';
+    pool = eligibleBase.filter((q) => Boolean(state.favMap[q.id]));
+    label = `Preguntas Favoritas${driveSuffix}`;
   } else if (config.scope === 'novistas') {
-    pool = allQuestions.filter((q) => !(state.qStats[q.id]?.seen > 0));
-    label = 'Preguntas No Vistas';
+    pool = eligibleBase.filter((q) => !(state.qStats[q.id]?.seen > 0));
+    label = `Preguntas No Vistas${driveSuffix}`;
   }
 
   const shuffled = shuffleArray(pool);

@@ -87,7 +87,10 @@ import {
   filterTemarioPdfs,
   type DrivePdfFile,
 } from '../utils/driveTopicMatcher';
-import type { DriveBankSyncMeta } from '../utils/driveAppsScriptBank';
+import {
+  isDriveSourceQuestion,
+  type DriveBankSyncMeta,
+} from '../utils/driveAppsScriptBank';
 import type { AutoBankReauditController } from '../hooks/useAutoBankReaudit';
 import type { AddSingleQuestionInput } from '../hooks/useStudyStore';
 import {
@@ -130,6 +133,7 @@ interface StudyWorkspaceProps {
   studyState: StudyStateData;
   allQuestions: StudyQuestion[];
   customQuestions: StudyQuestion[];
+  excludedQuestions?: StudyQuestion[];
   history: StudyHistoryRecord[];
   weeklySchedule: WeeklyScheduleData;
   customTopics: Partial<Record<DayKey, number>>;
@@ -169,6 +173,8 @@ interface StudyWorkspaceProps {
   onBatchUpdateQuestions: (
     updates: StudyQuestion[]
   ) => Promise<{ ok: boolean; updatedCount: number; syncedToCloud: boolean; errorMessage?: string }>;
+  onExcludeQuestion?: (q: StudyQuestion) => Promise<void>;
+  onRestoreExcludedQuestion?: (questionId: string) => Promise<void>;
   onDeleteQuestion: (q: StudyQuestion) => Promise<void>;
   onClearQuestionBank: () => Promise<{ deletedCount: number }>;
   onApplyBankReaudit: (plan: {
@@ -217,6 +223,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   studyState,
   allQuestions,
   customQuestions,
+  excludedQuestions = [],
   history,
   weeklySchedule,
   customTopics,
@@ -237,6 +244,8 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   onImportUniversalText,
   onUpdateQuestion,
   onBatchUpdateQuestions,
+  onExcludeQuestion,
+  onRestoreExcludedQuestion,
   onDeleteQuestion,
   onClearQuestionBank,
   onApplyBankReaudit,
@@ -372,7 +381,12 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
     mode: 'simulacro',
     timerMode: 'oficial',
     customMins: 30,
+    sourceFilter: 'all',
   });
+  const driveSourceCount = useMemo(
+    () => allQuestions.filter((q) => isDriveSourceQuestion(q)).length,
+    [allQuestions]
+  );
   const [customCountMode, setCustomCountMode] = useState(false);
   const [customCountInput, setCustomCountInput] = useState('15');
   const [customCountError, setCustomCountError] = useState<string | null>(null);
@@ -1774,7 +1788,11 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
           }}
           onEditQuestion={(q) => setEditingQuizQuestion(q)}
           onReportInvalidQuestion={async (question) => {
-            await onDeleteQuestion(question);
+            if (onExcludeQuestion) {
+              await onExcludeQuestion(question);
+            } else {
+              await onDeleteQuestion(question);
+            }
             setActiveQuiz((prev) => {
               if (!prev) return null;
               const updated = removeQuestionFromActiveQuiz(prev, question.id);
@@ -1794,7 +1812,11 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               }
               return updated;
             });
-            onToast('Pregunta reportada como inválida y eliminada de la app y del banco');
+            onToast(
+              onExcludeQuestion
+                ? 'Pregunta descartada como defectuosa (no volverá a salir en tests ni PDFs)'
+                : 'Pregunta reportada como inválida y eliminada de la app y del banco'
+            );
           }}
           onRetryFailed={() => {
             if (!activeQuiz) return;
@@ -2271,6 +2293,55 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               </div>
             )}
 
+            {/* Origin / Source filter (All bank vs Drive real files) */}
+            <div className="space-y-2 pt-2 border-t border-[#223047]">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                Origen de preguntas
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="Origen de preguntas para el simulacro interactivo"
+                className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={(config.sourceFilter ?? 'all') === 'all'}
+                  data-testid="quiz-source-filter-all"
+                  onClick={() => setConfig((c) => ({ ...c, sourceFilter: 'all' }))}
+                  className={`rounded-xl border p-3 text-left transition-colors cursor-pointer ${
+                    (config.sourceFilter ?? 'all') === 'all'
+                      ? 'bg-sky-400/15 border-sky-400 text-white'
+                      : 'bg-[#090e17] border-[#223047] text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <div className="text-xs font-bold">Todo el banco ({allQuestions.length})</div>
+                  <div className="text-[11px] text-slate-400">
+                    Incluye todas las preguntas activas disponibles
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={config.sourceFilter === 'drive'}
+                  data-testid="quiz-source-filter-drive"
+                  onClick={() => setConfig((c) => ({ ...c, sourceFilter: 'drive' }))}
+                  className={`rounded-xl border p-3 text-left transition-colors cursor-pointer ${
+                    config.sourceFilter === 'drive'
+                      ? 'bg-emerald-400/15 border-emerald-400 text-white'
+                      : 'bg-[#090e17] border-[#223047] text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <div className="text-xs font-bold">
+                    Solo archivos reales de Drive ({driveSourceCount})
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Simulacro estricto solo con bancos sincronizados de academia
+                  </div>
+                </button>
+              </div>
+            </div>
+
             {/* Step 2: Mode + Count + Timer */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[#223047]">
               <div className="space-y-2">
@@ -2620,6 +2691,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
 
           <StudyBankView
             allQuestions={allQuestions}
+            excludedQuestions={excludedQuestions}
             customQuestionsCount={customQuestions.length}
             driveBankMeta={driveBankMeta}
             driveBankSyncing={driveBankSyncing}
@@ -2629,6 +2701,8 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             onImportUniversal={onImportUniversalText}
             onUpdateQuestion={onUpdateQuestion}
             onBatchUpdateQuestions={onBatchUpdateQuestions}
+            onExcludeQuestion={onExcludeQuestion}
+            onRestoreExcludedQuestion={onRestoreExcludedQuestion}
             onDeleteQuestion={onDeleteQuestion}
             onClearQuestionBank={onClearQuestionBank}
             onApplyBankReaudit={onApplyBankReaudit}

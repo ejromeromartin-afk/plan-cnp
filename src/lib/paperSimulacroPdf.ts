@@ -24,6 +24,7 @@ import {
   getA9Zona1BubblePosition,
   sanitizePdfWinAnsiText,
 } from '../utils/officialA9Layout';
+import { parseInlineFormattedRuns } from '../utils/questionInlineFormat';
 
 export interface GeneratedPaperSimulacroPdf {
   pdfBytes: Uint8Array;
@@ -161,55 +162,253 @@ export function normalizeInlineBlanksForPdf(input: string): string {
     .trim();
 }
 
-/** Word-wraps a single paragraph using exact font glyph widths (inline blanks preserved, no overflow). */
-function wrapTextLines(
+export interface StyledPdfFontSet {
+  regular: PDFFont;
+  bold: PDFFont;
+  italic: PDFFont;
+  boldItalic: PDFFont;
+}
+
+export interface StyledPdfSegment {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+}
+
+export type StyledPdfLine = StyledPdfSegment[];
+
+function normalizeFontSet(bodyFont: PDFFont | StyledPdfFontSet): StyledPdfFontSet {
+  if ('regular' in bodyFont && 'bold' in bodyFont && 'italic' in bodyFont && 'boldItalic' in bodyFont) {
+    return bodyFont;
+  }
+  return {
+    regular: bodyFont,
+    bold: bodyFont,
+    italic: bodyFont,
+    boldItalic: bodyFont,
+  };
+}
+
+function resolveSegmentFont(seg: StyledPdfSegment, fonts: StyledPdfFontSet): PDFFont {
+  if (seg.bold && seg.italic) return fonts.boldItalic;
+  if (seg.bold) return fonts.bold;
+  if (seg.italic) return fonts.italic;
+  return fonts.regular;
+}
+
+function sameSegmentStyle(a: StyledPdfSegment, b: StyledPdfSegment): boolean {
+  return Boolean(a.bold) === Boolean(b.bold) &&
+    Boolean(a.italic) === Boolean(b.italic) &&
+    Boolean(a.underline) === Boolean(b.underline);
+}
+
+function mergeAdjacentSegments(line: StyledPdfLine): StyledPdfLine {
+  const out: StyledPdfLine = [];
+  for (const seg of line) {
+    if (!seg.text) continue;
+    const prev = out[out.length - 1];
+    if (prev && sameSegmentStyle(prev, seg)) {
+      prev.text += seg.text;
+    } else {
+      out.push({ ...seg });
+    }
+  }
+  return out;
+}
+
+function normalizeRunPreservingBoundarySpaces(input: string): string {
+  if (!input) return '';
+  const hasLeading = /^\s/.test(input);
+  const hasTrailing = /\s$/.test(input);
+  const clean = normalizeInlineBlanksForPdf(input);
+  if (!clean) {
+    return hasLeading || hasTrailing ? ' ' : '';
+  }
+  return `${hasLeading ? ' ' : ''}${clean}${hasTrailing ? ' ' : ''}`;
+}
+
+interface StyledWordCluster {
+  leadingSpace?: StyledPdfSegment;
+  parts: StyledPdfSegment[];
+}
+
+function measureSegmentsWidth(
+  segs: StyledPdfSegment[],
+  fonts: StyledPdfFontSet,
+  fontSize: number
+): number {
+  let w = 0;
+  for (const s of segs) {
+    if (!s.text) continue;
+    w += resolveSegmentFont(s, fonts).widthOfTextAtSize(s.text, fontSize);
+  }
+  return w;
+}
+
+/**
+ * Word-wraps a single paragraph with safe inline formatting (`<u>`, `<b>`, `<i>`, `**...**`, `__...__`)
+ * using exact glyph widths per font variant so styled text never overflows or loses punctuation spacing.
+ */
+export function wrapStyledTextLines(
   text: string,
-  font: PDFFont,
+  fontsInput: PDFFont | StyledPdfFontSet,
   fontSize: number,
   maxWidth: number,
   firstLineMaxWidth: number = maxWidth
-): string[] {
-  const clean = normalizeInlineBlanksForPdf(text);
-  if (!clean) return [''];
-  const words = clean.split(' ');
-  const lines: string[] = [];
-  let current = '';
+): StyledPdfLine[] {
+  const fonts = normalizeFontSet(fontsInput);
+  const parsedRuns = parseInlineFormattedRuns(text);
+  const clusters: StyledWordCluster[] = [];
+  let pendingSpace: StyledPdfSegment | undefined;
+  let currentCluster: StyledWordCluster | null = null;
+
+  for (const run of parsedRuns) {
+    const norm = normalizeRunPreservingBoundarySpaces(run.text);
+    if (!norm) continue;
+    const style = {
+      bold: run.bold || undefined,
+      italic: run.italic || undefined,
+      underline: run.underline || undefined,
+    };
+
+    const tokens = norm.split(/(\s+)/);
+    for (const tok of tokens) {
+      if (!tok) continue;
+      if (/^\s+$/.test(tok)) {
+        if (currentCluster) {
+          clusters.push(currentCluster);
+          currentCluster = null;
+        }
+        // Keep underline on intra-phrase space if the surrounding underlined span included it
+        if (!pendingSpace) {
+          pendingSpace = { text: ' ', ...style };
+        } else if (!style.underline) {
+          pendingSpace = { text: ' ' };
+        }
+      } else {
+        if (!currentCluster) {
+          currentCluster = {
+            leadingSpace: clusters.length > 0 ? pendingSpace : undefined,
+            parts: [{ text: tok, ...style }],
+          };
+          pendingSpace = undefined;
+        } else {
+          currentCluster.parts.push({ text: tok, ...style });
+        }
+      }
+    }
+  }
+  if (currentCluster) {
+    clusters.push(currentCluster);
+  }
+
+  if (clusters.length === 0) return [[{ text: '' }]];
+
+  const lines: StyledPdfLine[] = [];
+  let currentLine: StyledPdfLine = [];
+  let currentWidth = 0;
 
   const limitForLine = (lineIdx: number) => (lineIdx === 0 ? firstLineMaxWidth : maxWidth);
 
-  for (const word of words) {
+  const flushLine = () => {
+    if (currentLine.length > 0) {
+      lines.push(mergeAdjacentSegments(currentLine));
+      currentLine = [];
+      currentWidth = 0;
+    }
+  };
+
+  for (const cluster of clusters) {
     const limit = limitForLine(lines.length);
-    const candidate = current ? `${current} ${word}` : word;
-    if (font.widthOfTextAtSize(candidate, fontSize) <= limit) {
-      current = candidate;
+    const spaceSeg = currentLine.length > 0 ? cluster.leadingSpace ?? { text: ' ' } : undefined;
+    const spaceW = spaceSeg
+      ? resolveSegmentFont(spaceSeg, fonts).widthOfTextAtSize(spaceSeg.text, fontSize)
+      : 0;
+    const clusterW = measureSegmentsWidth(cluster.parts, fonts, fontSize);
+
+    if (currentWidth + spaceW + clusterW <= limit) {
+      if (spaceSeg) {
+        currentLine.push(spaceSeg);
+        currentWidth += spaceW;
+      }
+      for (const p of cluster.parts) currentLine.push(p);
+      currentWidth += clusterW;
       continue;
     }
 
-    if (current) {
-      lines.push(current);
-      current = '';
+    if (currentLine.length > 0) {
+      flushLine();
     }
 
-    // Handle an unusually long unbroken token (URL / law code) by breaking characters cleanly
     const nextLimit = limitForLine(lines.length);
-    if (font.widthOfTextAtSize(word, fontSize) <= nextLimit) {
-      current = word;
-    } else {
+    if (clusterW <= nextLimit) {
+      for (const p of cluster.parts) currentLine.push(p);
+      currentWidth = clusterW;
+      continue;
+    }
+
+    // Break an unusually long unbroken token cleanly character-by-character while preserving inline styles
+    for (const part of cluster.parts) {
+      const partFont = resolveSegmentFont(part, fonts);
       let chunk = '';
-      for (const ch of word) {
-        if (font.widthOfTextAtSize(chunk + ch, fontSize) <= nextLimit) {
+      for (const ch of part.text) {
+        const chW = partFont.widthOfTextAtSize(chunk + ch, fontSize);
+        if (currentWidth + chW <= limitForLine(lines.length)) {
           chunk += ch;
         } else {
-          if (chunk) lines.push(chunk);
+          if (chunk) {
+            currentLine.push({ ...part, text: chunk });
+            flushLine();
+          } else if (currentLine.length > 0) {
+            flushLine();
+          }
           chunk = ch;
         }
       }
-      current = chunk;
+      if (chunk) {
+        const chunkW = partFont.widthOfTextAtSize(chunk, fontSize);
+        currentLine.push({ ...part, text: chunk });
+        currentWidth += chunkW;
+      }
     }
   }
 
-  if (current) lines.push(current);
-  return lines.length > 0 ? lines : [''];
+  flushLine();
+  return lines.length > 0 ? lines : [[{ text: '' }]];
+}
+
+function drawStyledLine(
+  page: PDFPage,
+  line: StyledPdfLine,
+  x: number,
+  y: number,
+  fontSize: number,
+  fonts: StyledPdfFontSet,
+  color: ReturnType<typeof rgb>
+): void {
+  let cursorX = x;
+  for (const seg of line) {
+    if (!seg.text) continue;
+    const font = resolveSegmentFont(seg, fonts);
+    const segW = font.widthOfTextAtSize(seg.text, fontSize);
+    page.drawText(seg.text, {
+      x: cursorX,
+      y,
+      size: fontSize,
+      font,
+      color,
+    });
+    if (seg.underline && segW > 0) {
+      page.drawLine({
+        start: { x: cursorX, y: y - 1.5 },
+        end: { x: cursorX + segW, y: y - 1.5 },
+        thickness: 0.65,
+        color,
+      });
+    }
+    cursorX += segW;
+  }
 }
 
 /** Draws a smooth rounded rectangle using an SVG path (used for the official navy A9 model badge). */
@@ -312,8 +511,8 @@ interface MeasuredQuestion {
   question: PaperSimulacroQuestion;
   numLabel: string;
   stemFirstLineX: number;
-  stemLines: string[];
-  optionLines: [string[], string[], string[]];
+  stemLines: StyledPdfLine[];
+  optionLines: [StyledPdfLine[], StyledPdfLine[], StyledPdfLine[]];
   totalHeight: number;
 }
 
@@ -336,25 +535,26 @@ const QUESTION_BOTTOM_MIN_Y = 72;
 
 export function measureQuestions(
   questions: PaperSimulacroQuestion[],
-  bodyFont: PDFFont
+  bodyFont: PDFFont | StyledPdfFontSet
 ): MeasuredQuestion[] {
+  const fonts = normalizeFontSet(bodyFont);
   return questions.map((q) => {
     const numLabel = `${q.number}.`;
-    const numWidth = bodyFont.widthOfTextAtSize(numLabel, QUESTION_FONT_SIZE);
+    const numWidth = fonts.regular.widthOfTextAtSize(numLabel, QUESTION_FONT_SIZE);
     const stemFirstLineX = QUESTION_LEFT_X + numWidth + 5.2;
     const firstLineMaxW = QUESTION_RIGHT_X - stemFirstLineX;
 
-    const stemLines = wrapTextLines(
+    const stemLines = wrapStyledTextLines(
       q.enunciado,
-      bodyFont,
+      fonts,
       QUESTION_FONT_SIZE,
       QUESTION_MAX_W,
       firstLineMaxW
     );
 
-    const optA = wrapTextLines(q.opciones[0].texto, bodyFont, QUESTION_FONT_SIZE, OPTION_MAX_W);
-    const optB = wrapTextLines(q.opciones[1].texto, bodyFont, QUESTION_FONT_SIZE, OPTION_MAX_W);
-    const optC = wrapTextLines(q.opciones[2].texto, bodyFont, QUESTION_FONT_SIZE, OPTION_MAX_W);
+    const optA = wrapStyledTextLines(q.opciones[0].texto, fonts, QUESTION_FONT_SIZE, OPTION_MAX_W);
+    const optB = wrapStyledTextLines(q.opciones[1].texto, fonts, QUESTION_FONT_SIZE, OPTION_MAX_W);
+    const optC = wrapStyledTextLines(q.opciones[2].texto, fonts, QUESTION_FONT_SIZE, OPTION_MAX_W);
 
     const stemHeight = stemLines.length * STEM_LINE_HEIGHT;
     const optsHeight =
@@ -564,12 +764,20 @@ function drawQuestionBookletPage(
   fonts: {
     helv: PDFFont;
     helvBold: PDFFont;
+    helvItalic: PDFFont;
+    helvBoldItalic: PDFFont;
     timesBold: PDFFont;
   }
 ): void {
   const black = rgb(0, 0, 0);
   const dark = rgb(0.08, 0.08, 0.08);
   const muted = rgb(0.42, 0.42, 0.42);
+  const bodyFontSet: StyledPdfFontSet = {
+    regular: fonts.helv,
+    bold: fonts.helvBold,
+    italic: fonts.helvItalic,
+    boldItalic: fonts.helvBoldItalic,
+  };
 
   // Top-left compact model letter box
   const smBoxX = 50.8;
@@ -622,15 +830,17 @@ function drawQuestionBookletPage(
       color: dark,
     });
 
-    // Stem lines
+    // Stem lines (with safe inline bold, italic & underline support)
     for (let li = 0; li < item.stemLines.length; li++) {
-      page.drawText(item.stemLines[li], {
-        x: li === 0 ? item.stemFirstLineX : QUESTION_LEFT_X,
+      drawStyledLine(
+        page,
+        item.stemLines[li],
+        li === 0 ? item.stemFirstLineX : QUESTION_LEFT_X,
         y,
-        size: QUESTION_FONT_SIZE,
-        font: fonts.helv,
-        color: dark,
-      });
+        QUESTION_FONT_SIZE,
+        bodyFontSet,
+        dark
+      );
       y -= STEM_LINE_HEIGHT;
     }
 
@@ -648,13 +858,7 @@ function drawQuestionBookletPage(
       });
 
       for (const line of optLines) {
-        page.drawText(line, {
-          x: OPTION_TEXT_X,
-          y,
-          size: QUESTION_FONT_SIZE,
-          font: fonts.helv,
-          color: dark,
-        });
+        drawStyledLine(page, line, OPTION_TEXT_X, y, QUESTION_FONT_SIZE, bodyFontSet, dark);
         y -= OPTION_LINE_HEIGHT;
       }
 
@@ -836,9 +1040,18 @@ export async function generatePaperSimulacroPdf(
 
   const helv = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const helvBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const helvItalic = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
+  const helvBoldItalic = await pdfDoc.embedFont(StandardFonts.HelveticaBoldOblique);
   const timesBold = await pdfDoc.embedFont(StandardFonts.TimesRomanBold);
   const timesItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanItalic);
   const timesBoldItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanBoldItalic);
+
+  const bookletFontSet: StyledPdfFontSet = {
+    regular: helv,
+    bold: helvBold,
+    italic: helvItalic,
+    boldItalic: helvBoldItalic,
+  };
 
   // Embed the official A9 vector sheet ONCE
   let embeddedA9: Awaited<ReturnType<PDFDocument['embedPdf']>>[number] | null = null;
@@ -853,7 +1066,7 @@ export async function generatePaperSimulacroPdf(
   const usedVectorFallbackA9 = !embeddedA9;
 
   // Pre-paginate all questions
-  const measured = measureQuestions(pack.questions, helv);
+  const measured = measureQuestions(pack.questions, bookletFontSet);
   const questionPages = paginateMeasuredQuestions(measured);
   const questionPagesCount = questionPages.length;
 
@@ -876,7 +1089,7 @@ export async function generatePaperSimulacroPdf(
       i === questionPages.length - 1,
       pack.modelo,
       pack.examCode,
-      { helv, helvBold, timesBold }
+      { helv, helvBold, helvItalic, helvBoldItalic, timesBold }
     );
   }
 

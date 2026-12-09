@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import {
-  AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Ban,
   Check,
   CheckCircle2,
   Clock,
@@ -12,17 +12,18 @@ import {
   RotateCcw,
   Sparkles,
   Star,
-  Trash2,
   X,
 } from 'lucide-react';
 import { BLOQUE_INFO } from '../data/studyData';
 import type { ActiveStudyQuiz, StudyBlockId, StudyQuestion } from '../types/study';
+import { stripInlineFormatTags } from '../utils/questionInlineFormat';
 import { getTemaInfo } from '../utils/studyEngine';
 import {
   getBoeBlockForQuestion,
   getCorrectOptionIndex,
   getCorrectOptionLetter,
 } from '../utils/studyQuestionV2';
+import { FormattedQuestionText } from './FormattedQuestionText';
 
 interface StudyQuizViewProps {
   quiz: ActiveStudyQuiz;
@@ -333,19 +334,22 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                       )}
                       <button
                         type="button"
+                        data-testid="review-exclude-defective-btn"
                         onClick={() => setConfirmInvalidId(confirmInvalidId === q.id ? null : q.id)}
-                        aria-label={`Reportar pregunta ${i + 1} como inválida y quitarla del banco`}
-                        title="Reportar pregunta como inválida y eliminarla del banco"
-                        className="min-h-[30px] px-2 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        aria-label={`Descartar pregunta ${i + 1} como defectuosa`}
+                        title="Descartar pregunta defectuosa (no volverá a salir en tests ni PDFs)"
+                        className="min-h-[30px] px-2 rounded-lg border border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                       >
-                        <AlertTriangle className="w-3 h-3" /> Inválida
+                        <Ban className="w-3 h-3" /> Descartar defectuosa
                       </button>
                     </div>
                   </div>
 
                   {confirmInvalidId === q.id && (
-                    <div className="rounded-lg bg-rose-500/12 border border-rose-500/45 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-100">
-                      <span>¿Reportar esta pregunta como inválida y eliminarla del banco?</span>
+                    <div className="rounded-lg bg-amber-500/12 border border-amber-500/45 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100">
+                      <span>
+                        ¿Marcar esta pregunta como <strong>defectuosa</strong>? No volverá a salir en tests ni PDFs y podrás restaurarla en Banco → Descartadas.
+                      </span>
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
@@ -356,19 +360,22 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                         </button>
                         <button
                           type="button"
+                          data-testid="review-confirm-exclude-btn"
                           onClick={() => {
                             setConfirmInvalidId(null);
                             void onReportInvalidQuestion(q);
                           }}
-                          className="px-2.5 py-1 rounded-md bg-rose-500 hover:bg-rose-400 text-white font-bold inline-flex items-center gap-1 cursor-pointer"
+                          className="px-2.5 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold inline-flex items-center gap-1 cursor-pointer"
                         >
-                          <Trash2 className="w-3 h-3" /> Quitar del banco
+                          <Ban className="w-3 h-3" /> Sí, descartar
                         </button>
                       </div>
                     </div>
                   )}
 
-                  <p className="text-sm font-semibold text-white leading-relaxed">{q.enunciado}</p>
+                  <p className="text-sm font-semibold text-white leading-relaxed">
+                    <FormattedQuestionText text={q.enunciado} />
+                  </p>
 
                   <div className="space-y-1.5">
                     {q.opciones.map((opt, optIdx) => {
@@ -386,7 +393,7 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                           }`}
                         >
                           <strong className="mr-2">{['A', 'B', 'C'][optIdx]})</strong>
-                          {opt.texto}
+                          <FormattedQuestionText text={opt.texto} />
                         </div>
                       );
                     })}
@@ -588,17 +595,18 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
               </button>
               <button
                 type="button"
+                data-testid="quiz-exclude-defective-btn"
                 onClick={() => setConfirmInvalidId(confirmInvalidId === q.id ? null : q.id)}
-                aria-label="Reportar pregunta como inválida y eliminarla del banco"
-                title="Reportar pregunta como inválida y quitarla de la app"
+                aria-label="Descartar pregunta defectuosa"
+                title="Descartar pregunta defectuosa (no volverá a salir en tests ni PDFs)"
                 className={`min-h-[34px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
                   confirmInvalidId === q.id
-                    ? 'bg-rose-500 border-rose-400 text-white'
-                    : 'bg-rose-500/10 border-rose-500/40 text-rose-300 hover:bg-rose-500/20 hover:text-rose-200'
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
+                    : 'bg-amber-500/10 border-amber-500/40 text-amber-200 hover:bg-amber-500/20'
                 }`}
               >
-                <AlertTriangle className="w-3.5 h-3.5" />
-                <span>Reportar inválida</span>
+                <Ban className="w-3.5 h-3.5" />
+                <span>Descartar defectuosa</span>
               </button>
             </div>
           </div>
@@ -606,10 +614,10 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
           {confirmInvalidId === q.id && (
             <div
               role="alert"
-              className="rounded-xl bg-rose-500/12 border border-rose-500/45 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-100"
+              className="rounded-xl bg-amber-500/12 border border-amber-500/45 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100"
             >
               <span>
-                ¿Reportar esta pregunta como <strong>inválida</strong> y eliminarla de esta prueba y del banco de preguntas?
+                ¿Marcar esta pregunta como <strong>defectuosa</strong>? No volverá a salir en tests ni PDFs (puedes restaurarla en Banco → Descartadas).
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -621,20 +629,21 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-testid="quiz-confirm-exclude-btn"
                   onClick={() => {
                     setConfirmInvalidId(null);
                     void onReportInvalidQuestion(q);
                   }}
-                  className="px-3 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Trash2 className="w-3.5 h-3.5" /> Sí, quitar de la app
+                  <Ban className="w-3.5 h-3.5" /> Sí, descartar
                 </button>
               </div>
             </div>
           )}
 
           <h2 className="text-base sm:text-lg font-bold text-white leading-relaxed">
-            {q.enunciado}
+            <FormattedQuestionText text={q.enunciado} />
           </h2>
 
           <div className="space-y-2.5">
@@ -661,7 +670,7 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                   key={optIdx}
                   type="button"
                   disabled={showStudyFeedback}
-                  aria-label={`Opción ${['A', 'B', 'C'][optIdx]}: ${opt.texto}`}
+                  aria-label={`Opción ${['A', 'B', 'C'][optIdx]}: ${stripInlineFormatTags(opt.texto)}`}
                   onClick={() => onSelectOption(optIdx)}
                   className={`w-full rounded-xl border p-3.5 flex items-start gap-3 text-left transition-colors cursor-pointer disabled:cursor-default ${cardClass}`}
                 >
@@ -670,7 +679,9 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                   >
                     {['A', 'B', 'C'][optIdx]}
                   </span>
-                  <span className="text-sm leading-snug pt-0.5">{opt.texto}</span>
+                  <span className="text-sm leading-snug pt-0.5">
+                    <FormattedQuestionText text={opt.texto} />
+                  </span>
                 </button>
               );
             })}

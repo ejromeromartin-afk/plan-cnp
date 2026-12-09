@@ -7,6 +7,8 @@ import {
   formatDriveBankUpdatedAt,
   mergeDriveBankQuestions,
   parseDriveAppsScriptBankPayload,
+  shouldApplyDriveBankUpdate,
+  type DriveBankSyncMeta,
 } from './driveAppsScriptBank.ts';
 
 test('parseDriveAppsScriptBankPayload converts Apps Script format to Schema v2 cleanly', () => {
@@ -174,4 +176,53 @@ test('fetchDriveAppsScriptBank performs a simple GET with redirect follow and no
   assert.equal(res.questions.length, 1);
   assert.equal(res.meta.totalArchivos, 1);
   assert.notEqual(formatDriveBankUpdatedAt(res.meta.updatedAt), 'Sin sincronizar');
+});
+
+test('shouldApplyDriveBankUpdate triggers only when remote bank is newer, larger, or local store is uninitialized', () => {
+  const baseMeta: DriveBankSyncMeta = {
+    version: 2,
+    updatedAt: '2026-12-09T12:00:00.000Z',
+    totalArchivos: 20,
+    totalPreguntas: 1954,
+    lastSyncedAt: '2026-12-09T12:05:00.000Z',
+  };
+
+  // First launch (no stored meta)
+  assert.equal(shouldApplyDriveBankUpdate(null, baseMeta, 0), true);
+
+  // Identical updatedAt and totalPreguntas -> skip
+  assert.equal(shouldApplyDriveBankUpdate(baseMeta, { ...baseMeta }, 1954), false);
+
+  // Older updatedAt and lower count -> skip
+  assert.equal(
+    shouldApplyDriveBankUpdate(
+      baseMeta,
+      { ...baseMeta, updatedAt: '2026-12-08T10:00:00.000Z', totalPreguntas: 1900 },
+      1954
+    ),
+    false
+  );
+
+  // Newer updatedAt -> update
+  assert.equal(
+    shouldApplyDriveBankUpdate(
+      baseMeta,
+      { ...baseMeta, updatedAt: '2026-12-09T14:30:00.000Z' },
+      1954
+    ),
+    true
+  );
+
+  // Higher totalPreguntas even with same updatedAt -> update
+  assert.equal(
+    shouldApplyDriveBankUpdate(
+      baseMeta,
+      { ...baseMeta, totalPreguntas: 2010 },
+      1954
+    ),
+    true
+  );
+
+  // Empty local bank with remote questions available -> update
+  assert.equal(shouldApplyDriveBankUpdate(baseMeta, { ...baseMeta }, 0), true);
 });

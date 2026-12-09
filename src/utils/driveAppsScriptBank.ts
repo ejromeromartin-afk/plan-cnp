@@ -121,6 +121,7 @@ export function mapRawDriveQuestionToV2(
       exp,
       fuente: fuente || 'Drive Apps Script',
       origen: fuente || 'Drive Apps Script',
+      syncSource: 'drive_apps_script',
       actualizadaBOE: true,
       notaActualizacion: motivo || undefined,
       auditVersion,
@@ -133,6 +134,42 @@ export function mapRawDriveQuestionToV2(
       ts: parsedTs,
     }
   );
+}
+
+const NON_DRIVE_PLACEHOLDER_SOURCE_REGEX =
+  /^(?:manual|plantilla(?:\s+v\d+)?|importaci[oó]n(?:\s+ia)?|academia|local|test(?:\s+mock)?|borrador|demo|ejemplo|ia(?:\s*·.*)?|generad[ao]s?(?:\s+ia)?|pdf\s*·.*|drive\s+pdf\s*·.*|skewed\s+mock|armas\s+mock|ciber\s+bank|extranjeria\s+bank|english\s+bank|psico\s+bank)$/i;
+
+const KNOWN_REAL_DRIVE_SOURCE_REGEX =
+  /(?:\.pdf|\.docx?|\.txt)$|\b(?:ofipol|depol|juripol|jurispol|acpol|edupol|simu\d*|sim\s*\d+|sim\s+control|img_\d+|retro\s+|cuestionario|hoja\s+de\s+respuestas|drive\s+apps\s+script)\b/i;
+
+/**
+ * Returns true if a question comes from a real file synced from Google Drive
+ * (via Apps Script `fuente` / `syncSource`), excluding manual, template, or synthetic entries.
+ */
+export function isDriveSourceQuestion(
+  q: Pick<StudyQuestion, 'id' | 'origen' | 'fuente' | 'syncSource'>
+): boolean {
+  if (!q) return false;
+  const rawSource = String(q.fuente || q.origen || '').trim();
+  if (!rawSource) return false;
+
+  if (q.syncSource === 'drive_apps_script') {
+    return !NON_DRIVE_PLACEHOLDER_SOURCE_REGEX.test(rawSource);
+  }
+
+  if (q.fuente && q.fuente.trim().length > 0) {
+    return !NON_DRIVE_PLACEHOLDER_SOURCE_REGEX.test(q.fuente.trim());
+  }
+
+  if (NON_DRIVE_PLACEHOLDER_SOURCE_REGEX.test(rawSource)) {
+    return false;
+  }
+
+  if (q.id.startsWith('drv_') || KNOWN_REAL_DRIVE_SOURCE_REGEX.test(rawSource)) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -203,14 +240,15 @@ export function mergeDriveBankQuestions(
   existing: readonly StudyQuestion[],
   incoming: readonly StudyQuestion[]
 ): MergeDriveBankResult {
-  const seenIds = new Set<string>();
-  const seenStems = new Set<string>();
+  const seenIds = new Map<string, number>();
+  const seenStems = new Map<string, number>();
   const merged: StudyQuestion[] = [];
 
   for (const q of existing) {
-    seenIds.add(q.id);
+    const idx = merged.length;
+    seenIds.set(q.id, idx);
     const stemKey = normalizeQuestionStemKey(q.enunciado);
-    if (stemKey) seenStems.add(stemKey);
+    if (stemKey && !seenStems.has(stemKey)) seenStems.set(stemKey, idx);
     merged.push(q);
   }
 
@@ -219,12 +257,31 @@ export function mergeDriveBankQuestions(
 
   for (const q of incoming) {
     const stemKey = normalizeQuestionStemKey(q.enunciado);
-    if (seenIds.has(q.id) || (stemKey && seenStems.has(stemKey))) {
+    const existingIdx =
+      seenIds.get(q.id) ?? (stemKey ? seenStems.get(stemKey) : undefined);
+
+    if (existingIdx !== undefined) {
+      // Preserve existing text/edits while enriching missing Drive source metadata (`fuente`, `ref`, `syncSource`)
+      const current = merged[existingIdx];
+      if (
+        (!current.fuente && q.fuente) ||
+        (!current.ref && q.ref) ||
+        (!current.syncSource && q.syncSource)
+      ) {
+        merged[existingIdx] = {
+          ...current,
+          ...(current.fuente ? {} : q.fuente ? { fuente: q.fuente } : {}),
+          ...(current.ref ? {} : q.ref ? { ref: q.ref } : {}),
+          ...(current.syncSource ? {} : q.syncSource ? { syncSource: q.syncSource } : {}),
+        };
+      }
       duplicateCount += 1;
       continue;
     }
-    seenIds.add(q.id);
-    if (stemKey) seenStems.add(stemKey);
+
+    const idx = merged.length;
+    seenIds.set(q.id, idx);
+    if (stemKey) seenStems.set(stemKey, idx);
     merged.push(q);
     addedCount += 1;
   }
@@ -255,6 +312,49 @@ export async function fetchDriveAppsScriptBank(
   }
   const data: unknown = await response.json();
   return parseDriveAppsScriptBankPayload(data);
+}
+
+function parseTimestampMs(iso?: string | null): number | null {
+  if (!iso || typeof iso !== 'string') return null;
+  const trimmed = iso.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Determines whether an incoming Drive Apps Script payload is newer or larger
+ * than the metadata currently stored in IndexedDB.
+ */
+export function shouldApplyDriveBankUpdate(
+  storedMeta: DriveBankSyncMeta | null,
+  incomingMeta: DriveBankSyncMeta,
+  currentLocalCount?: number
+): boolean {
+  if (!storedMeta) return true;
+  if (typeof currentLocalCount === 'number' && currentLocalCount === 0 && incomingMeta.totalPreguntas > 0) {
+    return true;
+  }
+
+  if (incomingMeta.totalPreguntas > storedMeta.totalPreguntas) {
+    return true;
+  }
+
+  const incomingMs = parseTimestampMs(incomingMeta.updatedAt);
+  const storedMs = parseTimestampMs(storedMeta.updatedAt);
+  if (incomingMs !== null && storedMs !== null) {
+    if (incomingMs > storedMs) return true;
+  } else if (incomingMeta.updatedAt && !storedMeta.updatedAt) {
+    return true;
+  } else if (
+    incomingMeta.updatedAt &&
+    storedMeta.updatedAt &&
+    incomingMeta.updatedAt > storedMeta.updatedAt
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 /**

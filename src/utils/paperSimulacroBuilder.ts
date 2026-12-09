@@ -3,8 +3,10 @@ import type {
   StudyQuestion,
   StudyQuestionBlock,
   StudyQuestionOption,
+  StudySourceFilter,
   StudyStateData,
 } from '../types/study';
+import { isDriveSourceQuestion } from './driveAppsScriptBank';
 import {
   deduplicateQuestionsByStem,
   filterAndSanitizeQuestions,
@@ -18,6 +20,7 @@ import {
   getCorrectOptionIndex,
   getCorrectOptionLetter,
   hasDependentOptionPhrase,
+  shouldLockOptionsOrder,
   shuffleQuestionOptionsSafe,
 } from './studyQuestionV2';
 import { getA9Zona1BubblePosition } from './officialA9Layout';
@@ -46,6 +49,7 @@ export const ARMAS_BALISTICA_HARD_MAX = 4;
 export interface PaperSimulacroOptions {
   count?: number;
   scope?: PaperSimulacroScope;
+  sourceFilter?: StudySourceFilter;
   shuffleOptions?: boolean;
   modelo?: 'A' | 'B';
   simNumber?: number;
@@ -240,7 +244,7 @@ export function summarizeTopicDistribution(
  *   at <= 4 and avoiding subconcept collisions first; only falls back to colliding questions
  *   if the bank has fewer distinct-subconcept questions than `targetCount`.
  */
-function pickBalancedByTopic(
+export function pickBalancedByTopic(
   pool: StudyQuestion[],
   targetCount: number,
   rng: () => number,
@@ -537,9 +541,15 @@ export function selectPaperSimulacroCandidates(
   const rng = createRng(options.seed);
   const targetCount = Math.max(10, Math.min(150, Math.round(options.count ?? 100)));
   const scope: PaperSimulacroScope = options.scope ?? 'oficial';
+  const sourceFilter: StudySourceFilter = options.sourceFilter ?? 'all';
   const modelo: 'A' | 'B' = options.modelo ?? 'A';
 
-  const filterResult = filterAndSanitizeQuestions(allQuestions);
+  const sourceScopedQuestions =
+    sourceFilter === 'drive'
+      ? allQuestions.filter((q) => isDriveSourceQuestion(q))
+      : allQuestions;
+
+  const filterResult = filterAndSanitizeQuestions(sourceScopedQuestions);
   const cleanAllRaw = filterResult.cleanQuestions;
 
   // Strict TEORIA-only filter: NEVER allow INGLES or PSICOTECNICOS in Conocimientos simulacros
@@ -839,7 +849,8 @@ export function finalizePaperSimulacroPack(
           return {
             ...q,
             opciones: enforced.opciones,
-            permitirBarajado: enforced.permitirBarajado,
+            permitirBarajado:
+              enforced.permitirBarajado && !shouldLockOptionsOrder(enforced.opciones),
           };
         })();
 

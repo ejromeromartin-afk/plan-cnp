@@ -35,8 +35,13 @@ export interface StudyQuestion {
   notaActualizacion?: string;
   auditVersion?: string;
   origen: string;
+  fuente?: string;
+  ref?: string;
+  syncSource?: 'drive_apps_script';
   ts?: number;
 }
+
+export type StudySourceFilter = 'all' | 'drive';
 
 export interface QuestionStat {
   seen: number;
@@ -113,6 +118,7 @@ export interface StudyQuizConfig {
   mode: StudyMode;
   timerMode: StudyTimerMode;
   customMins: number;
+  sourceFilter?: StudySourceFilter;
 }
 
 export interface ActiveStudyQuiz {

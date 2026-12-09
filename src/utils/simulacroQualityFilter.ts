@@ -2,8 +2,12 @@ import type { StudyQuestion, StudyQuestionOption } from '../types/study';
 import {
   enforceDependentOptionRule,
   getCorrectOptionIndex,
-  hasDependentOptionPhrase,
+  shouldLockOptionsOrder,
 } from './studyQuestionV2';
+import {
+  isPendingVisualFormatQuestion,
+  stripInlineFormatTags,
+} from './questionInlineFormat';
 import { isOrthographyOrGrammarQuestion } from './importAuditPipeline';
 import {
   createSubconceptTracker,
@@ -72,7 +76,7 @@ const CORRUPTED_ARTIFACT_REGEX =
  * - removes accents/diacritics, punctuation, and extra whitespace, lowercased
  */
 export function normalizeForComparison(text: string): string {
-  const cleaned = (text || '')
+  const cleaned = stripInlineFormatTags(text || '')
     .replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, '')
     .replace(/\u00A0/g, ' ')
     .replace(STEM_NUMBER_PREFIX_REGEX, '')
@@ -139,9 +143,7 @@ export function sanitizeOptionText(raw: string): string {
 export function hasPositionalOptionReference(
   opciones: readonly (string | StudyQuestionOption)[]
 ): boolean {
-  return opciones.some((opt) =>
-    hasDependentOptionPhrase(typeof opt === 'string' ? opt : opt?.texto || '')
-  );
+  return shouldLockOptionsOrder(opciones);
 }
 
 /**
@@ -236,6 +238,16 @@ export function filterAndSanitizeQuestions(
       continue;
     }
 
+    if (isPendingVisualFormatQuestion({ enunciado: cleanStem, opciones: cleanOptObjs })) {
+      rejectedCount += 1;
+      issues.push({
+        questionId: q.id,
+        severity: 'rejected',
+        reason: 'Formato visual pendiente (menciona subrayado/negrita/cursiva sin etiquetas de formato).',
+      });
+      continue;
+    }
+
     const normOpts = cleanOptObjs.map((o) =>
       o.texto
         .trim()
@@ -266,13 +278,15 @@ export function filterAndSanitizeQuestions(
     seenStems.add(normStem);
 
     const enforced = enforceDependentOptionRule(cleanOptObjs, q.permitirBarajado);
+    const finalPermitirBarajado =
+      enforced.permitirBarajado && !shouldLockOptionsOrder(enforced.opciones);
 
     const wasSanitized =
       cleanStem !== q.enunciado.trim() ||
       enforced.opciones[0].texto !== q.opciones[0].texto.trim() ||
       enforced.opciones[1].texto !== q.opciones[1].texto.trim() ||
       enforced.opciones[2].texto !== q.opciones[2].texto.trim() ||
-      enforced.permitirBarajado !== q.permitirBarajado;
+      finalPermitirBarajado !== q.permitirBarajado;
 
     if (wasSanitized) {
       autoSanitizedCount += 1;
@@ -287,7 +301,7 @@ export function filterAndSanitizeQuestions(
       ...q,
       enunciado: cleanStem,
       opciones: enforced.opciones,
-      permitirBarajado: enforced.permitirBarajado,
+      permitirBarajado: finalPermitirBarajado,
     });
   }
 

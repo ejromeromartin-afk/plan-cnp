@@ -278,6 +278,14 @@ function PlanCnpApp() {
     }, 2600);
   }, []);
 
+  useEffect(() => {
+    const notice = studyStore.driveBankAutoUpdateNotice;
+    if (!notice) return;
+    showToast(
+      `Banco actualizado: ${notice.totalLoaded.toLocaleString('es-ES')} preguntas disponibles`
+    );
+  }, [studyStore.driveBankAutoUpdateNotice, showToast]);
+
   const autoReaudit = useAutoBankReaudit({
     allQuestions: studyStore.allQuestions,
     applyBankReauditBatch: studyStore.applyBankReauditBatch,
@@ -1819,6 +1827,7 @@ function PlanCnpApp() {
             studyState={studyStore.studyState}
             allQuestions={studyStore.allQuestions}
             customQuestions={studyStore.customQuestions}
+            excludedQuestions={studyStore.excludedQuestions}
             history={studyStore.history}
             weeklySchedule={scheduleStore.schedule}
             customTopics={customTopics}
@@ -1839,6 +1848,8 @@ function PlanCnpApp() {
             onImportUniversalText={studyStore.importUniversalText}
             onUpdateQuestion={studyStore.updateSingleQuestion}
             onBatchUpdateQuestions={studyStore.batchUpdateQuestions}
+            onExcludeQuestion={studyStore.excludeDefectiveQuestion}
+            onRestoreExcludedQuestion={studyStore.restoreExcludedQuestion}
             onDeleteQuestion={studyStore.deleteQuestion}
             onClearQuestionBank={studyStore.clearQuestionBank}
             onApplyBankReaudit={studyStore.applyBankReauditBatch}

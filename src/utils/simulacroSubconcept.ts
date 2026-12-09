@@ -1,4 +1,5 @@
 import type { StudyQuestion } from '../types/study';
+import { stripInlineFormatTags } from './questionInlineFormat';
 import { getCorrectOptionIndex } from './studyQuestionV2';
 
 /**
@@ -112,8 +113,18 @@ const CANONICAL_SUBCONCEPT_PATTERNS: CanonicalSubconceptPattern[] = [
   { tag: 'len:tilde_diacritica', pattern: /\btilde\s+diacr[ií]tica\b/i },
 ];
 
-const ARTICLE_LAW_RE =
-  /\bart(?:[ií]culo|\.)?\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:de\s+la\s+|del\s+|de\s+)?(ce|constituci[oó]n(?:\s+espa[ñn]ola)?|cp|c[oó]digo\s+penal|lecrim|rgc|reglamento\s+general\s+de\s+circulaci[oó]n|lo\s*\d+\/\d{4}|ley\s+org[aá]nica\s*\d+\/\d{4}|ley\s*\d+\/\d{4}|rd\s*\d+\/\d{4}|real\s+decreto\s*\d+\/\d{4}|trebep)\b/gi;
+const LAW_PATTERN_SOURCE =
+  '(?:ce|constituci[oó]n(?:\\s+espa[ñn]ola)?|cp|c[oó]digo\\s+penal|cc|c[oó]digo\\s+civil|lecrim|rgc|reglamento\\s+general\\s+de\\s+circulaci[oó]n|lo\\s*\\d+\\/\\d{4}|ley\\s+org[aá]nica\\s*\\d+\\/\\d{4}|ley\\s*\\d+\\/\\d{4}|rd\\s*\\d+\\/\\d{4}|real\\s+decreto\\s*\\d+\\/\\d{4}|trebep|lopdgdd|rgpd)';
+
+const ARTICLE_LAW_RE = new RegExp(
+  `\\bart(?:[ií]culo|\\.)?\\s*(\\d{1,3}(?:\\.\\d{1,2})?)\\s*(?:de\\s+la\\s+|del\\s+|de\\s+|,\\s*)?(${LAW_PATTERN_SOURCE})\\b`,
+  'gi'
+);
+
+const LAW_ARTICLE_RE = new RegExp(
+  `\\b(${LAW_PATTERN_SOURCE})\\b\\s*(?:,|\\s|-|·)?\\s*art(?:[ií]culo|\\.)?\\s*(\\d{1,3}(?:\\.\\d{1,2})?)\\b`,
+  'gi'
+);
 
 function normalizeLawCode(rawLaw: string): string {
   const s = rawLaw
@@ -124,9 +135,12 @@ function normalizeLawCode(rawLaw: string): string {
     .trim();
   if (s === 'ce' || s.startsWith('constitucion')) return 'ce';
   if (s === 'cp' || s === 'codigo penal') return 'cp';
+  if (s === 'cc' || s === 'codigo civil') return 'cc';
   if (s === 'lecrim') return 'lecrim';
   if (s === 'rgc' || s.includes('circulacion')) return 'rgc';
   if (s === 'trebep') return 'trebep';
+  if (s === 'lopdgdd') return 'lopdgdd';
+  if (s === 'rgpd') return 'rgpd';
   const loMatch = s.match(/(?:ley organica|lo)\s*(\d+\/\d{4})/);
   if (loMatch) return `lo_${loMatch[1].replace('/', '_')}`;
   const rdMatch = s.match(/(?:real decreto|rd)\s*(\d+\/\d{4})/);
@@ -230,22 +244,106 @@ const DOMAIN_STOPWORDS = new Set<string>([
   'ocupa',
   'varias',
   'lineas',
+  'dentro',
+  'desde',
+  'hasta',
+  'contra',
+  'durante',
+  'mediante',
+  'cualquier',
+  'alguno',
+  'alguna',
+  'algunos',
+  'algunas',
+  'mismo',
+  'misma',
+  'otros',
+  'otras',
+  'tanto',
+  'siendo',
+  'forma',
+  'parte',
+  'aplica',
+  'aplicable',
+  'apartado',
+  'apartados',
+  'titulo',
+  'capitulo',
+  'seccion',
+  'disposicion',
+  'dispuesto',
+  'previsto',
+  'prevista',
+  'previstos',
+  'previstas',
+  'recogido',
+  'recogida',
+  'contemplado',
+  'contemplada',
+  'senala',
+  'indica',
+  'afirma',
+  'establecen',
+  'regulan',
+  'determina',
+  'requiere',
+  'criterio',
+  'temario',
 ]);
 
 function getFocusText(q: StudyQuestion): string {
   let correctText = '';
   try {
     const idx = getCorrectOptionIndex(q.opciones);
-    correctText = q.opciones[idx]?.texto || '';
+    correctText = stripInlineFormatTags(q.opciones[idx]?.texto || '');
   } catch {
     correctText = '';
   }
-  return `${q.enunciado || ''} ${correctText}`.trim();
+  return `${stripInlineFormatTags(q.enunciado || '')} ${correctText}`.trim();
+}
+
+function getLegalRefSourceText(q: StudyQuestion): string {
+  let explicitRef = typeof q.ref === 'string' ? q.ref.trim() : '';
+  if (!explicitRef && typeof q.retroalimentacion === 'string') {
+    const sepIdx = q.retroalimentacion.indexOf(' · ');
+    if (sepIdx > 0 && sepIdx <= 120) {
+      explicitRef = q.retroalimentacion.slice(0, sepIdx).trim();
+    }
+  }
+  const parts = [getFocusText(q), explicitRef].filter(Boolean);
+  return parts.join(' ');
+}
+
+function extractArticleLawTagsFromText(
+  sourceText: string,
+  matched: Set<string>,
+  tags: string[]
+): void {
+  const addTag = (lawRaw: string, artRaw: string) => {
+    const lawCode = normalizeLawCode(lawRaw);
+    const baseArt = artRaw.split('.')[0];
+    const tag = `law:${lawCode}:art_${baseArt}`;
+    if (!matched.has(tag)) {
+      matched.add(tag);
+      tags.push(tag);
+    }
+  };
+
+  ARTICLE_LAW_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ARTICLE_LAW_RE.exec(sourceText)) !== null) {
+    addTag(m[2], m[1]);
+  }
+
+  LAW_ARTICLE_RE.lastIndex = 0;
+  while ((m = LAW_ARTICLE_RE.exec(sourceText)) !== null) {
+    addTag(m[1], m[2]);
+  }
 }
 
 /**
- * Extracts canonical subconcept tags (domain terms + exact article-law citations)
- * from a question's stem and correct answer.
+ * Extracts canonical subconcept tags (domain terms + exact law+article citations
+ * from stem, correct answer, `ref`, and `retroalimentacion`).
  */
 export function extractCanonicalSubconcepts(q: StudyQuestion): string[] {
   const focus = getFocusText(q);
@@ -262,24 +360,15 @@ export function extractCanonicalSubconcepts(q: StudyQuestion): string[] {
     }
   }
 
-  ARTICLE_LAW_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = ARTICLE_LAW_RE.exec(focus)) !== null) {
-    const artNum = m[1];
-    const lawCode = normalizeLawCode(m[2]);
-    const tag = `law:${lawCode}:art_${artNum}`;
-    if (!matched.has(tag)) {
-      matched.add(tag);
-      tags.push(tag);
-    }
-  }
+  const legalSource = getLegalRefSourceText(q);
+  extractArticleLawTagsFromText(legalSource, matched, tags);
 
   return tags;
 }
 
 /**
  * Extracts normalized high-signal domain tokens (length >= 5, excluding boilerplate)
- * for same-topic conceptual overlap checks on subconcepts not in the canonical dictionary.
+ * for conceptual overlap checks on `enunciado + correct answer`.
  */
 export function extractDomainTokens(q: StudyQuestion): Set<string> {
   const focus = getFocusText(q)
@@ -301,12 +390,14 @@ export function extractDomainTokens(q: StudyQuestion): Set<string> {
 export interface SubconceptTracker {
   usedCanonicalTags: Set<string>;
   selectedByTopic: Map<number, Array<{ id: string; tokens: Set<string> }>>;
+  allSelectedTokens: Array<{ id: string; tema: number | null; tokens: Set<string> }>;
 }
 
 export function createSubconceptTracker(initialQuestions: readonly StudyQuestion[] = []): SubconceptTracker {
   const tracker: SubconceptTracker = {
     usedCanonicalTags: new Set<string>(),
     selectedByTopic: new Map<number, Array<{ id: string; tokens: Set<string> }>>(),
+    allSelectedTokens: [],
   };
   for (const q of initialQuestions) {
     registerSelectedSubconcept(tracker, q);
@@ -319,8 +410,11 @@ export function registerSelectedSubconcept(tracker: SubconceptTracker, q: StudyQ
   for (const tag of tags) {
     tracker.usedCanonicalTags.add(tag);
   }
+  const tokens = extractDomainTokens(q);
+  if (tokens.size >= 2) {
+    tracker.allSelectedTokens.push({ id: q.id, tema: q.tema, tokens });
+  }
   if (typeof q.tema === 'number') {
-    const tokens = extractDomainTokens(q);
     const list = tracker.selectedByTopic.get(q.tema);
     if (list) list.push({ id: q.id, tokens });
     else tracker.selectedByTopic.set(q.tema, [{ id: q.id, tokens }]);
@@ -328,9 +422,9 @@ export function registerSelectedSubconcept(tracker: SubconceptTracker, q: StudyQ
 }
 
 /**
- * Returns true if `candidate` evaluates the same subconcept as any already-selected
- * question in `tracker` (either sharing a canonical subconcept/article tag OR having
- * high domain-token overlap within the same official topic).
+ * Returns true if `candidate` evaluates the same subconcept or legal article as any
+ * already-selected question in `tracker`, or has high lexical similarity in
+ * `enunciado + correct answer`.
  */
 export function hasSubconceptConflict(
   candidate: StudyQuestion,
@@ -343,24 +437,44 @@ export function hasSubconceptConflict(
     }
   }
 
+  const candTokens = extractDomainTokens(candidate);
+  if (candTokens.size < 2) return false;
+
   if (typeof candidate.tema === 'number') {
     const siblings = tracker.selectedByTopic.get(candidate.tema);
     if (siblings && siblings.length > 0) {
-      const candTokens = extractDomainTokens(candidate);
-      if (candTokens.size >= 2) {
-        for (const sib of siblings) {
-          if (sib.tokens.size < 2) continue;
-          let shared = 0;
-          for (const tok of candTokens) {
-            if (sib.tokens.has(tok)) shared += 1;
-          }
-          if (shared < 2) continue;
-          const union = candTokens.size + sib.tokens.size - shared;
-          const jaccard = union > 0 ? shared / union : 0;
-          if ((shared >= 2 && jaccard >= 0.45) || (shared >= 3 && jaccard >= 0.35)) {
-            return true;
-          }
+      for (const sib of siblings) {
+        if (sib.tokens.size < 2) continue;
+        let shared = 0;
+        for (const tok of candTokens) {
+          if (sib.tokens.has(tok)) shared += 1;
         }
+        if (shared < 2) continue;
+        const union = candTokens.size + sib.tokens.size - shared;
+        const jaccard = union > 0 ? shared / union : 0;
+        if ((shared >= 2 && jaccard >= 0.45) || (shared >= 3 && jaccard >= 0.35)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // Cross-topic guard for strongly overlapping stem + correct answer pairs
+  if (candTokens.size >= 4) {
+    for (const prev of tracker.allSelectedTokens) {
+      if (prev.tema === candidate.tema) continue;
+      if (prev.tokens.size < 4) continue;
+      let shared = 0;
+      for (const tok of candTokens) {
+        if (prev.tokens.has(tok)) shared += 1;
+      }
+      if (shared < 4) continue;
+      const union = candTokens.size + prev.tokens.size - shared;
+      const jaccard = union > 0 ? shared / union : 0;
+      const minSize = Math.min(candTokens.size, prev.tokens.size);
+      const overlapCoeff = minSize > 0 ? shared / minSize : 0;
+      if (jaccard >= 0.55 || overlapCoeff >= 0.75) {
+        return true;
       }
     }
   }

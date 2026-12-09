@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   CheckCircle2,
   Database,
   Download,
@@ -12,6 +13,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -38,6 +40,8 @@ import {
   getCorrectOptionLetter,
   hasDependentOptionPhrase,
 } from '../utils/studyQuestionV2';
+import { isPendingVisualFormatQuestion } from '../utils/questionInlineFormat';
+import { FormattedQuestionText } from './FormattedQuestionText';
 import {
   StudyBankReauditModal,
   type ReauditCommitResult,
@@ -47,6 +51,7 @@ import { StudyTypoCleanerModal } from './StudyTypoCleanerModal';
 
 interface StudyBankViewProps {
   allQuestions: StudyQuestion[];
+  excludedQuestions?: StudyQuestion[];
   customQuestionsCount: number;
   driveBankMeta?: DriveBankSyncMeta | null;
   driveBankSyncing?: boolean;
@@ -70,6 +75,8 @@ interface StudyBankViewProps {
   onBatchUpdateQuestions: (
     updates: StudyQuestion[]
   ) => Promise<{ ok: boolean; updatedCount: number; syncedToCloud: boolean; errorMessage?: string }>;
+  onExcludeQuestion?: (q: StudyQuestion) => Promise<void>;
+  onRestoreExcludedQuestion?: (questionId: string) => Promise<void>;
   onDeleteQuestion: (q: StudyQuestion) => Promise<void>;
   onClearQuestionBank: () => Promise<{ deletedCount: number }>;
   onApplyBankReaudit: (plan: {
@@ -87,6 +94,7 @@ const PAGE_SIZE = 20;
 
 export const StudyBankView: React.FC<StudyBankViewProps> = ({
   allQuestions,
+  excludedQuestions = [],
   customQuestionsCount,
   driveBankMeta = null,
   driveBankSyncing = false,
@@ -96,6 +104,8 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
   onImportUniversal,
   onUpdateQuestion,
   onBatchUpdateQuestions,
+  onExcludeQuestion,
+  onRestoreExcludedQuestion,
   onDeleteQuestion,
   onClearQuestionBank,
   onApplyBankReaudit,
@@ -109,6 +119,7 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
   const [search, setSearch] = useState('');
   const [temaFilter, setTemaFilter] = useState<string>('all');
   const [bloqueFilter, setBloqueFilter] = useState<'ALL' | StudyQuestionBlock>('ALL');
+  const [viewFilter, setViewFilter] = useState<'active' | 'pending_format' | 'excluded'>('active');
   const [page, setPage] = useState(0);
 
   // Importer panel
@@ -166,20 +177,31 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
     hasDependentOptionPhrase(mB) ||
     hasDependentOptionPhrase(mC);
 
+  const pendingVisualFormatCount = useMemo(
+    () => allQuestions.filter((q) => isPendingVisualFormatQuestion(q)).length,
+    [allQuestions]
+  );
+
   const filtered = useMemo(() => {
     const qLower = search.trim().toLowerCase();
-    return allQuestions.filter((q) => {
+    const baseList =
+      viewFilter === 'excluded'
+        ? excludedQuestions
+        : viewFilter === 'pending_format'
+        ? allQuestions.filter((q) => isPendingVisualFormatQuestion(q))
+        : allQuestions;
+    return baseList.filter((q) => {
       if (bloqueFilter !== 'ALL' && q.bloque !== bloqueFilter) return false;
       if (temaFilter !== 'all' && q.tema !== Number(temaFilter)) return false;
       if (qLower) {
-        const hay = `${q.enunciado} ${q.retroalimentacion} ${q.origen} ${q.opciones
+        const hay = `${q.enunciado} ${q.retroalimentacion} ${q.origen} ${q.fuente ?? ''} ${q.opciones
           .map((o) => o.texto)
           .join(' ')}`.toLowerCase();
         if (!hay.includes(qLower)) return false;
       }
       return true;
     });
-  }, [allQuestions, search, temaFilter, bloqueFilter]);
+  }, [allQuestions, excludedQuestions, viewFilter, search, temaFilter, bloqueFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages - 1);
@@ -858,7 +880,11 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
             <h3 className="font-display text-xl font-bold text-white">
-              Banco activo ({filtered.length} preguntas)
+              {viewFilter === 'excluded'
+                ? `Preguntas descartadas (${filtered.length})`
+                : viewFilter === 'pending_format'
+                ? `Formato pendiente (${filtered.length})`
+                : `Banco activo (${filtered.length} preguntas)`}
             </h3>
             <button
               type="button"
@@ -922,10 +948,73 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
           </div>
         </div>
 
+        {/* Status view filter: Active / Formato pendiente / Descartadas */}
+        <div
+          role="tablist"
+          aria-label="Estado de preguntas del banco"
+          className="flex flex-wrap items-center gap-1.5 pt-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewFilter === 'active'}
+            data-testid="bank-filter-active"
+            onClick={() => {
+              setViewFilter('active');
+              setPage(0);
+            }}
+            className={`min-h-[34px] px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+              viewFilter === 'active'
+                ? 'bg-sky-400/15 border-sky-400 text-sky-200'
+                : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-white'
+            }`}
+          >
+            Activas ({allQuestions.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewFilter === 'pending_format'}
+            data-testid="bank-filter-pending-format"
+            onClick={() => {
+              setViewFilter('pending_format');
+              setPage(0);
+            }}
+            className={`min-h-[34px] px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+              viewFilter === 'pending_format'
+                ? 'bg-amber-400/15 border-amber-400 text-amber-200'
+                : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-amber-200'
+            }`}
+          >
+            Formato pendiente ({pendingVisualFormatCount})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewFilter === 'excluded'}
+            data-testid="bank-filter-excluded"
+            onClick={() => {
+              setViewFilter('excluded');
+              setPage(0);
+            }}
+            className={`min-h-[34px] px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+              viewFilter === 'excluded'
+                ? 'bg-rose-500/15 border-rose-400 text-rose-200'
+                : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-rose-200'
+            }`}
+          >
+            Descartadas ({excludedQuestions.length})
+          </button>
+        </div>
+
         <div className="divide-y divide-[#223047]">
           {pageItems.length === 0 ? (
             <p className="text-xs text-slate-400 py-6 text-center">
-              {allQuestions.length === 0
+              {viewFilter === 'excluded'
+                ? 'No hay preguntas descartadas como defectuosas.'
+                : viewFilter === 'pending_format'
+                ? 'No hay preguntas con formato visual pendiente (subrayado/negrita/cursiva).'
+                : allQuestions.length === 0
                 ? 'Tu banco está vacío (0 preguntas). Sube PDFs de tests o añade preguntas arriba.'
                 : 'No hay preguntas que coincidan con ese filtro.'}
             </p>
@@ -934,8 +1023,13 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
               const corrIdx = getCorrectOptionIndex(q.opciones);
               const corrLetter = getCorrectOptionLetter(q.opciones);
               const boeBlock = getBoeBlockForQuestion(q);
+              const isPendingFormat = isPendingVisualFormatQuestion(q);
               return (
-                <article key={q.id} className="py-3.5 flex items-start justify-between gap-3">
+                <article
+                  key={q.id}
+                  data-testid="bank-question-row"
+                  className="py-3.5 flex items-start justify-between gap-3"
+                >
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-[11px]">
                       <span className="font-bold text-sky-400">
@@ -944,12 +1038,24 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
                           : q.bloque}
                       </span>
                       <span className="text-slate-500">·</span>
-                      <span className="text-slate-400">{q.origen}</span>
+                      <span className="text-slate-400">{q.fuente || q.origen}</span>
                       {!q.permitirBarajado && (
                         <>
                           <span className="text-slate-500">·</span>
                           <span className="text-amber-300 inline-flex items-center gap-1">
                             <Lock className="w-3 h-3" /> Orden fijo
+                          </span>
+                        </>
+                      )}
+                      {isPendingFormat && (
+                        <>
+                          <span className="text-slate-500">·</span>
+                          <span
+                            data-testid="pending-format-badge"
+                            title="Menciona texto subrayado, negrita o cursiva pero carece de formato explícito; excluida de simulacros y PDFs"
+                            className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-amber-300 font-semibold"
+                          >
+                            Formato pendiente
                           </span>
                         </>
                       )}
@@ -969,10 +1075,10 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
                       )}
                     </div>
                     <p className="text-xs sm:text-sm font-semibold text-white leading-snug">
-                      {q.enunciado}
+                      <FormattedQuestionText text={q.enunciado} />
                     </p>
                     <p className="text-[11px] text-emerald-400">
-                      Correcta ({corrLetter}): {q.opciones[corrIdx].texto}
+                      Correcta ({corrLetter}): <FormattedQuestionText text={q.opciones[corrIdx].texto} />
                     </p>
                     {q.retroalimentacion && (
                       <p className="text-[11px] text-slate-400 line-clamp-2">
@@ -981,27 +1087,64 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
                     )}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setEditingQuestion(q)}
-                      aria-label={`Editar pregunta ${q.tema !== null ? `de tema ${q.tema}` : q.bloque}`}
-                      title="Editar pregunta"
-                      className="min-h-[34px] px-2.5 rounded-lg bg-[#090e17] border border-[#223047] text-sky-300 hover:border-sky-400 hover:text-sky-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span className="hidden sm:inline">Editar</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void onDeleteQuestion(q);
-                        onToast('Pregunta eliminada');
-                      }}
-                      aria-label={`Eliminar pregunta ${q.tema !== null ? `de tema ${q.tema}` : q.bloque}`}
-                      className="p-2 rounded-lg bg-[#090e17] border border-[#223047] text-slate-500 hover:text-rose-400 shrink-0 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {viewFilter === 'excluded' ? (
+                      onRestoreExcludedQuestion && (
+                        <button
+                          type="button"
+                          data-testid="bank-restore-question-btn"
+                          onClick={() => {
+                            void onRestoreExcludedQuestion(q.id);
+                            onToast('Pregunta restaurada al banco activo');
+                          }}
+                          aria-label={`Restaurar pregunta ${q.tema !== null ? `de tema ${q.tema}` : q.bloque}`}
+                          title="Restaurar esta pregunta al banco activo"
+                          className="min-h-[34px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-400/45 text-emerald-300 hover:bg-emerald-500/25 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Restaurar</span>
+                        </button>
+                      )
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setEditingQuestion(q)}
+                          aria-label={`Editar pregunta ${q.tema !== null ? `de tema ${q.tema}` : q.bloque}`}
+                          title="Editar pregunta"
+                          className="min-h-[34px] px-2.5 rounded-lg bg-[#090e17] border border-[#223047] text-sky-300 hover:border-sky-400 hover:text-sky-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span className="hidden sm:inline">Editar</span>
+                        </button>
+                        {onExcludeQuestion && (
+                          <button
+                            type="button"
+                            data-testid="bank-exclude-question-btn"
+                            onClick={() => {
+                              void onExcludeQuestion(q);
+                              onToast('Pregunta descartada como defectuosa');
+                            }}
+                            aria-label={`Descartar pregunta defectuosa ${q.tema !== null ? `de tema ${q.tema}` : q.bloque}`}
+                            title="Descartar pregunta defectuosa (excluir de tests y PDFs)"
+                            className="min-h-[34px] px-2.5 rounded-lg bg-[#090e17] border border-[#223047] text-amber-300/90 hover:border-amber-400/60 hover:text-amber-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Ban className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span className="hidden sm:inline">Descartar</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void onDeleteQuestion(q);
+                            onToast('Pregunta eliminada');
+                          }}
+                          aria-label={`Eliminar pregunta ${q.tema !== null ? `de tema ${q.tema}` : q.bloque}`}
+                          className="p-2 rounded-lg bg-[#090e17] border border-[#223047] text-slate-500 hover:text-rose-400 shrink-0 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </article>
               );

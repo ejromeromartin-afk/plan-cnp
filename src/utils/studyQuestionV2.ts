@@ -37,20 +37,39 @@ export function normalizeStudyBlock(
 }
 
 /**
- * Mandatory dependent-option trigger patterns.
- * Any option matching one of these phrases references other option positions
- * ("ambas", "ambos", "a y b", "a) y b)", "ayb", "anteriores", "ninguna",
- * "todas son", "las dos") and MUST:
- * 1) force permitirBarajado = false, and
- * 2) be pinned to position c) (index 2) without losing its esCorrecta flag.
+ * Mandatory dependent-option trigger patterns that belong in position c) (index 2).
  */
 export const DEPENDENT_OPTION_REGEX =
-  /\b(?:ambas|ambos|ayb|anteriores|ninguna|todas\s+son|las\s+dos)\b|\ba\s*\)?\s*y\s*b\s*\)?(?=$|[\s.,;:!?])/i;
+  /\b(?:ambas|ambos|ayb|anteriores|ninguna|ninguna\s+de\s+las|todas\s+son|las\s+dos)\b|\ba\s*\)?\s*y\s*b\s*\)?(?=$|[\s.,;:!?])|\b(?:nada|ninguna|todo)\s+de\s+lo\s+anterior\b/i;
+
+/**
+ * Broad positional reference detector checked BEFORE shuffling options (a/b/c).
+ * Matches case- and accent-insensitively: "anterior", "anteriores", "todas son",
+ * "ninguna de las", "a y b", "b y c", "a y c", "ambas", "ambos", "ayb", "ninguna", "las dos".
+ * Whenever ANY option matches this pattern, option shuffling MUST be disabled
+ * so positional options preserve their logical order.
+ */
+export const POSITIONAL_OPTION_LOCK_REGEX =
+  /\b(?:anterior|anteriores|todas\s+son|ninguna\s+de\s+las|ninguna|ambas|ambos|ayb|las\s+dos)\b|(?:\ba\s*\)?\s*y\s*[bc]\s*\)?|\bb\s*\)?\s*y\s*c\s*\)?)(?=$|[\s.,;:!?])/i;
 
 export function hasDependentOptionPhrase(optionText: string): boolean {
   const normalized = normalizeMatchText(optionText);
   if (!normalized) return false;
   return DEPENDENT_OPTION_REGEX.test(normalized);
+}
+
+export function hasPositionalShuffleLockPhrase(optionText: string): boolean {
+  const normalized = normalizeMatchText(optionText);
+  if (!normalized) return false;
+  return POSITIONAL_OPTION_LOCK_REGEX.test(normalized);
+}
+
+export function shouldLockOptionsOrder(
+  opciones: readonly (string | StudyQuestionOption)[]
+): boolean {
+  return opciones.some((opt) =>
+    hasPositionalShuffleLockPhrase(typeof opt === 'string' ? opt : opt?.texto || '')
+  );
 }
 
 export function findDependentOptionIndex(
@@ -179,7 +198,9 @@ export function shuffleQuestionOptionsSafe(
     question.permitirBarajado
   );
 
-  if (!enforced.permitirBarajado) {
+  // Never shuffle if any option contains positional references ("anterior", "anteriores",
+  // "todas son", "ninguna de las", "a y b", "b y c", "a y c", "ambas", etc.)
+  if (!enforced.permitirBarajado || shouldLockOptionsOrder(enforced.opciones)) {
     return {
       ...question,
       opciones: enforced.opciones,
@@ -267,6 +288,9 @@ export function isValidStudyQuestionV2(value: unknown): value is StudyQuestion {
     return false;
   }
   if (typeof q.origen !== 'string' || q.origen.trim().length === 0) return false;
+  if (q.fuente !== undefined && typeof q.fuente !== 'string') return false;
+  if (q.ref !== undefined && typeof q.ref !== 'string') return false;
+  if (q.syncSource !== undefined && q.syncSource !== 'drive_apps_script') return false;
 
   return true;
 }
@@ -290,6 +314,7 @@ export interface StudyQuestionNormalizeInput {
   auditVersion?: string;
   origen?: string;
   fuente?: string;
+  syncSource?: 'drive_apps_script';
   ts?: number;
 }
 
@@ -370,6 +395,8 @@ export function normalizeStudyQuestionV2(
     opcionesObj,
     raw.permitirBarajado !== undefined ? Boolean(raw.permitirBarajado) : true
   );
+  const finalPermitirBarajado =
+    enforced.permitirBarajado && !shouldLockOptionsOrder(enforced.opciones);
 
   const explicitRetro = String(raw.retroalimentacion || '').trim();
   const legacyRef = String(raw.ref || '').trim();
@@ -378,6 +405,11 @@ export function normalizeStudyQuestionV2(
     explicitRetro ||
     [legacyRef, legacyExp].filter(Boolean).join(' — ') ||
     '';
+
+  const fuenteClean =
+    typeof raw.fuente === 'string' && raw.fuente.trim().length > 0
+      ? raw.fuente.trim().slice(0, 160)
+      : undefined;
 
   const origen =
     String(raw.origen || raw.fuente || defaults?.defaultOrigen || 'Manual')
@@ -408,7 +440,7 @@ export function normalizeStudyQuestionV2(
     tema,
     enunciado,
     opciones: enforced.opciones,
-    permitirBarajado: enforced.permitirBarajado,
+    permitirBarajado: finalPermitirBarajado,
     retroalimentacion: combinedRetro.slice(0, 1500),
     actualizadaBOE:
       typeof raw.actualizadaBOE === 'boolean'
@@ -420,6 +452,16 @@ export function normalizeStudyQuestionV2(
         ? raw.ts
         : defaults?.ts ?? Date.now(),
   };
+
+  if (fuenteClean) {
+    result.fuente = fuenteClean;
+  }
+  if (legacyRef) {
+    result.ref = legacyRef.slice(0, 240);
+  }
+  if (raw.syncSource === 'drive_apps_script') {
+    result.syncSource = 'drive_apps_script';
+  }
 
   const auditVersion =
     typeof raw.auditVersion === 'string' && raw.auditVersion.trim().length > 0
