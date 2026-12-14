@@ -89,10 +89,11 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
       }
 
       // 2. Parse ALL pages of the weekly PDF visually with Gemini multimodal JSON (schedule + daily training detail)
+      // Keep direct PDF <= 3 MB raw (~4.0 MB base64) so it stays safely under Vercel's 4.5 MB request body limit.
       setLoadingStatus('Analizando todas las páginas del PDF con IA (horario + entreno)...');
       const multimodal = await preparePdfForMultimodalAi(stored.blob, {
-        maxPdfBytes: 10 * 1024 * 1024,
-        maxPages: 16,
+        maxPdfBytes: 3 * 1024 * 1024,
+        maxPages: 12,
       });
 
       if (multimodal.mode === 'images' && multimodal.pageImages.length === 0) {
@@ -100,20 +101,10 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
         return;
       }
 
-      const resp = await fetch('/api/parse-schedule-pdf', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          pdfBase64: multimodal.pdfBase64,
-          pageImages: multimodal.pageImages,
-          fileName: stored.name,
-          extractedTextHint: needsVisualOcr ? '' : extractedText.slice(0, 14000),
-        }),
-      });
-
-      const json = (await resp.json().catch(() => ({}))) as {
+      type ParseApiResponse = {
         ok?: boolean;
         error?: string;
+        errorCode?: string;
         data?: {
           schedule?: unknown;
           days?: Record<DayKey, ScheduleBlock[]>;
@@ -127,10 +118,71 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
         };
       };
 
+      const callParseEndpoint = async (
+        payload:
+          | { pdfBase64: string; pageImages?: undefined }
+          | { pdfBase64?: undefined; pageImages: string[] }
+      ): Promise<{ resp: Response; json: ParseApiResponse }> => {
+        const resp = await fetch('/api/parse-schedule-pdf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...payload,
+            fileName: stored.name,
+            extractedTextHint: needsVisualOcr ? '' : extractedText.slice(0, 14000),
+          }),
+        });
+        const json = (await resp.json().catch(() => ({}))) as ParseApiResponse;
+        return { resp, json };
+      };
+
+      let { resp, json } = await callParseEndpoint(
+        multimodal.mode === 'pdf'
+          ? { pdfBase64: multimodal.pdfBase64 }
+          : { pageImages: multimodal.pageImages }
+      );
+
+      // Automatic fallback: if raw PDF upload failed (e.g. non-standard PDF structure or 413 payload limit),
+      // render non-blank pages to JPEG images locally and retry once seamlessly.
+      const shouldRetryAsImages =
+        multimodal.mode === 'pdf' &&
+        (!resp.ok || !json.ok || !json.data) &&
+        resp.status !== 401 &&
+        resp.status !== 402 &&
+        resp.status !== 403 &&
+        resp.status !== 404 &&
+        resp.status !== 429 &&
+        resp.status !== 503;
+
+      if (shouldRetryAsImages) {
+        try {
+          setLoadingStatus('Reintentando lectura visual página a página...');
+          const imgMultimodal = await preparePdfForMultimodalAi(stored.blob, {
+            preferImages: true,
+            maxPages: 10,
+          });
+          if (imgMultimodal.mode === 'images' && imgMultimodal.pageImages.length > 0) {
+            const retryRes = await callParseEndpoint({
+              pageImages: imgMultimodal.pageImages,
+            });
+            resp = retryRes.resp;
+            json = retryRes.json;
+          }
+        } catch {
+          // Keep original response error if image rendering fails
+        }
+      }
+
       if (!resp.ok || !json.ok || !json.data) {
-        throw new Error(
-          json.error || 'No se pudo analizar visualmente el horario PDF con IA.'
-        );
+        const fallbackMsg =
+          resp.status === 404
+            ? 'No se encontró el endpoint /api/parse-schedule-pdf en el servidor (HTTP 404). Espera a que termine el despliegue y recarga la app.'
+            : resp.status === 413
+            ? 'El archivo PDF supera el tamaño máximo admitido por el servidor (HTTP 413). Prueba a comprimirlo o subir solo las páginas del horario.'
+            : resp.status === 504 || resp.status === 502
+            ? `El análisis con IA tardó más de lo previsto (HTTP ${resp.status}). Pulsa «Re-sincronizar» para reintentarlo.`
+            : `No se pudo analizar visualmente el horario PDF con IA (HTTP ${resp.status}).`;
+        throw new Error(json.error || fallbackMsg);
       }
 
       // Re-normalize defensively on client so category & chronological sort invariants are guaranteed

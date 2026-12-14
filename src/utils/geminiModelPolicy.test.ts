@@ -9,18 +9,17 @@ import {
   shouldFallbackToNextModel,
 } from './geminiModelPolicy';
 
-test('PRIMARY_GEMINI_MODEL is gemini-4-hydrogen with stable fallbacks', () => {
+test('PRIMARY_GEMINI_MODEL is gemini-4-hydrogen with active lite fallback', () => {
   assert.equal(PRIMARY_GEMINI_MODEL, 'gemini-4-hydrogen');
-  assert.ok(FALLBACK_GEMINI_MODELS.includes('gemini-3.1-flash-lite'));
-  assert.ok(FALLBACK_GEMINI_MODELS.includes('gemini-2.5-flash'));
+  assert.ok(FALLBACK_GEMINI_MODELS.includes('gemini-3.5-flash-lite'));
 });
 
 test('buildModelFallbackChain deduplicates and preserves priority order', () => {
   const defaultChain = buildModelFallbackChain();
-  assert.deepEqual(defaultChain, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash']);
+  assert.deepEqual(defaultChain, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
 
   const explicitChain = buildModelFallbackChain('gemini-4-hydrogen');
-  assert.deepEqual(explicitChain, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash']);
+  assert.deepEqual(explicitChain, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
 
   const customChain = buildModelFallbackChain('custom-fast-model');
   assert.equal(customChain[0], 'custom-fast-model');
@@ -47,28 +46,24 @@ test('buildAvailableModelChain skips models in cooldown and recovers automatical
   const now = 1_700_000_000_000;
   const cooldowns = new Map<string, number>([['gemini-4-hydrogen', now + 69173 * 1000]]);
 
-  // Immediately routes to gemini-3.1-flash-lite without hitting exhausted gemini-4-hydrogen again
+  // Immediately routes to gemini-3.5-flash-lite without hitting exhausted gemini-4-hydrogen again
   assert.deepEqual(buildAvailableModelChain(undefined, cooldowns, now), [
-    'gemini-3.1-flash-lite',
-    'gemini-2.5-flash',
+    'gemini-3.5-flash-lite',
   ]);
 
   // Once cooldown expires, gemini-4-hydrogen automatically returns to primary position
   assert.deepEqual(buildAvailableModelChain(undefined, cooldowns, now + 70000 * 1000), [
     'gemini-4-hydrogen',
-    'gemini-3.1-flash-lite',
-    'gemini-2.5-flash',
+    'gemini-3.5-flash-lite',
   ]);
 
   // Safety net: if all models are cooling down, order by soonest-expiring cooldown
   const allCooling = new Map<string, number>([
     ['gemini-4-hydrogen', now + 60_000_000],
-    ['gemini-3.1-flash-lite', now + 30_000],
-    ['gemini-2.5-flash', now + 10_000],
+    ['gemini-3.5-flash-lite', now + 10_000],
   ]);
   assert.deepEqual(buildAvailableModelChain(undefined, allCooling, now), [
-    'gemini-2.5-flash',
-    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash-lite',
     'gemini-4-hydrogen',
   ]);
 });

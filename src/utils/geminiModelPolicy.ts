@@ -4,7 +4,7 @@ import {
 } from './geminiErrorUtils.ts';
 
 export const PRIMARY_GEMINI_MODEL = 'gemini-4-hydrogen';
-export const FALLBACK_GEMINI_MODELS = ['gemini-3.1-flash-lite', 'gemini-2.5-flash'] as const;
+export const FALLBACK_GEMINI_MODELS = ['gemini-3.5-flash-lite'] as const;
 
 export function buildModelFallbackChain(explicitModel?: string): string[] {
   const ordered = explicitModel
