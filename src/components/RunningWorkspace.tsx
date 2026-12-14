@@ -39,6 +39,7 @@ import {
   vibratePulse,
   type WakeLockController,
 } from '../utils/audioAndWakeLock';
+import { parseApiJsonSafely } from '../utils/workoutScreenshotParser';
 import { formatShortRest } from '../utils/planUtils';
 import {
   buildRunGuidedSteps,
@@ -697,8 +698,60 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const analyzeShotPayload = async (
+    base64: string,
+    mime: string,
+    fileName?: string
+  ) => {
+    setParsingShot(true);
+    setParseError(null);
+    try {
+      const resp = await fetch('/api/parse-apple-run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: base64,
+          mimeType: mime,
+          fileName: fileName || 'captura.jpg',
+          note: shotNote,
+          todayIso: getTodayISO(),
+        }),
+      });
+      const rawText = await resp.text();
+      const parsedResp = parseApiJsonSafely<{
+        ok?: boolean;
+        data?: ParsedAppleRun;
+        error?: string;
+      }>(rawText, resp.status, 'No se pudo analizar la captura.');
+
+      if (!parsedResp.ok || !parsedResp.data?.ok || !parsedResp.data.data) {
+        throw new Error(
+          parsedResp.error ||
+            parsedResp.data?.error ||
+            'No se pudo analizar la captura del entrenamiento.'
+        );
+      }
+
+      const data = parsedResp.data.data;
+      setParsedRun({
+        ...data,
+        date: data.date && /^\d{4}-\d{2}-\d{2}$/.test(data.date) ? data.date : getTodayISO(),
+      });
+      onToast('Captura leída correctamente');
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message && !/expected pattern/i.test(err.message)
+          ? err.message
+          : 'Error analizando la captura. Pulsa Reintentar o prueba con otra imagen.';
+      setParseError(msg);
+    } finally {
+      setParsingShot(false);
+    }
+  };
+
   const handleSelectScreenshot = async (ev: React.ChangeEvent<HTMLInputElement>) => {
     const file = ev.target.files?.[0];
+    ev.target.value = '';
     if (!file) return;
     setParseError(null);
     setParsedRun(null);
@@ -707,39 +760,19 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
       setShotPreview(compressed.dataUrl);
       setShotBase64(compressed.base64);
       setShotMime(compressed.mimeType);
+      await analyzeShotPayload(compressed.base64, compressed.mimeType, file.name);
     } catch (err) {
-      setParseError(err instanceof Error ? err.message : 'No se pudo cargar la captura.');
+      const msg =
+        err instanceof Error && err.message && !/expected pattern/i.test(err.message)
+          ? err.message
+          : 'No se pudo cargar la captura.';
+      setParseError(msg);
     }
   };
 
   const handleAnalyzeScreenshot = async () => {
     if (!shotBase64 || parsingShot) return;
-    setParsingShot(true);
-    setParseError(null);
-    try {
-      const resp = await fetch('/api/parse-apple-run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: shotBase64,
-          mimeType: shotMime,
-          note: shotNote,
-        }),
-      });
-      const json = (await resp.json()) as { ok?: boolean; data?: ParsedAppleRun; error?: string };
-      if (!resp.ok || !json.ok || !json.data) {
-        throw new Error(json.error || 'No se pudo analizar la captura de Apple Entreno.');
-      }
-      setParsedRun({
-        ...json.data,
-        date: json.data.date && /^\d{4}-\d{2}-\d{2}$/.test(json.data.date) ? json.data.date : getTodayISO(),
-      });
-      onToast('Captura de Apple Entreno leída');
-    } catch (err) {
-      setParseError(err instanceof Error ? err.message : 'Error analizando la captura.');
-    } finally {
-      setParsingShot(false);
-    }
+    await analyzeShotPayload(shotBase64, shotMime);
   };
 
   const handleSaveParsedRun = () => {
@@ -1152,10 +1185,10 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/*,.heic,.heif,.png,.jpg,.jpeg,.webp"
                 onChange={handleSelectScreenshot}
                 className="hidden"
-                aria-label="Seleccionar captura de Apple Entreno"
+                aria-label="Seleccionar captura de entrenamiento"
               />
 
               {!shotPreview ? (

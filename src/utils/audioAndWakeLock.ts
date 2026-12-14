@@ -1,3 +1,8 @@
+import {
+  inferSafeImageMimeType,
+  normalizeBase64ImagePayload,
+} from './workoutScreenshotParser';
+
 let sharedAudioCtx: AudioContext | null = null;
 
 export function unlockAudio(enabled: boolean): void {
@@ -74,61 +79,135 @@ export async function requestScreenWakeLock(): Promise<WakeLockController | null
   }
 }
 
-export function compressScreenshotFile(
-  file: File,
-  maxSide = 1200,
-  quality = 0.82
-): Promise<{ dataUrl: string; base64: string; mimeType: string }> {
+function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('No se pudo leer la imagen seleccionada.'));
     reader.onload = (ev) => {
       const result = ev.target?.result;
-      if (typeof result !== 'string') {
-        reject(new Error('Formato de imagen no compatible.'));
+      if (typeof result !== 'string' || !result) {
+        reject(new Error('No se pudo leer la captura seleccionada.'));
         return;
       }
-      const img = new Image();
-      img.onerror = () => reject(new Error('No se pudo decodificar la captura.'));
-      img.onload = () => {
-        try {
-          let w = img.naturalWidth || img.width;
-          let h = img.naturalHeight || img.height;
-          if (!w || !h) {
-            reject(new Error('Dimensiones de imagen inválidas.'));
-            return;
-          }
-          if (w > maxSide || h > maxSide) {
-            if (w >= h) {
-              h = Math.round((h * maxSide) / w);
-              w = maxSide;
-            } else {
-              w = Math.round((w * maxSide) / h);
-              h = maxSide;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = w;
-          canvas.height = h;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            reject(new Error('Canvas no disponible en este navegador.'));
-            return;
-          }
-          ctx.drawImage(img, 0, 0, w, h);
-          const dataUrl = canvas.toDataURL('image/jpeg', quality);
-          const base64 = dataUrl.split(',')[1];
-          if (!base64) {
-            reject(new Error('Error comprimiendo la captura a JPEG.'));
-            return;
-          }
-          resolve({ dataUrl, base64, mimeType: 'image/jpeg' });
-        } catch (err) {
-          reject(err instanceof Error ? err : new Error('Error al comprimir la imagen.'));
-        }
-      };
-      img.src = result;
+      resolve(result);
     };
     reader.readAsDataURL(file);
   });
+}
+
+function drawCanvasJpeg(
+  source: CanvasImageSource,
+  rawWidth: number,
+  rawHeight: number,
+  maxSide: number,
+  quality: number
+): { dataUrl: string; base64: string; mimeType: string } | null {
+  if (!rawWidth || !rawHeight) return null;
+  let w = rawWidth;
+  let h = rawHeight;
+  if (w > maxSide || h > maxSide) {
+    if (w >= h) {
+      h = Math.max(1, Math.round((h * maxSide) / w));
+      w = maxSide;
+    } else {
+      w = Math.max(1, Math.round((w * maxSide) / h));
+      h = maxSide;
+    }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.fillStyle = '#090e17';
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(source, 0, 0, w, h);
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  const base64 = normalizeBase64ImagePayload(dataUrl);
+  if (!base64) return null;
+  return { dataUrl, base64, mimeType: 'image/jpeg' };
+}
+
+function decodeViaHtmlImage(
+  src: string,
+  maxSide: number,
+  quality: number
+): Promise<{ dataUrl: string; base64: string; mimeType: string } | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onerror = () => resolve(null);
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        resolve(drawCanvasJpeg(img, w, h, maxSide, quality));
+      } catch {
+        resolve(null);
+      }
+    };
+    img.src = src;
+  });
+}
+
+/**
+ * Prepares ANY workout screenshot (JPEG, PNG, WebP, HEIC/HEIF, mobile gallery photos)
+ * for fast Gemini Vision upload. Compresses to JPEG via Canvas when supported, and falls
+ * back safely to the raw image bytes if the browser cannot canvas-decode (e.g. HEIC on desktop/Android).
+ */
+export async function compressScreenshotFile(
+  file: File,
+  maxSide = 1400,
+  quality = 0.82
+): Promise<{ dataUrl: string; base64: string; mimeType: string }> {
+  const inferredMime = inferSafeImageMimeType(file.name, file.type);
+
+  // Fast path 1: createImageBitmap (handles EXIF orientation on modern iOS/Android)
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      try {
+        const compressed = drawCanvasJpeg(bitmap, bitmap.width, bitmap.height, maxSide, quality);
+        if (compressed) {
+          return compressed;
+        }
+      } finally {
+        bitmap.close?.();
+      }
+    } catch {
+      // Fall through to HTML Image / FileReader path
+    }
+  }
+
+  // Fast path 2: HTML Image from Object URL (low memory on mobile Safari)
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const objUrl = URL.createObjectURL(file);
+    try {
+      const compressed = await decodeViaHtmlImage(objUrl, maxSide, quality);
+      if (compressed) {
+        return compressed;
+      }
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  // Path 3: FileReader DataURL -> try Canvas compression, otherwise send raw base64 directly to Gemini Vision
+  const rawDataUrl = await readFileAsDataUrl(file);
+  const compressed = await decodeViaHtmlImage(rawDataUrl, maxSide, quality);
+  if (compressed) {
+    return compressed;
+  }
+
+  const rawBase64 = normalizeBase64ImagePayload(rawDataUrl);
+  if (!rawBase64) {
+    throw new Error('La captura seleccionada está vacía o dañada.');
+  }
+
+  return {
+    dataUrl: rawDataUrl.startsWith('data:')
+      ? rawDataUrl
+      : `data:${inferredMime};base64,${rawBase64}`,
+    base64: rawBase64,
+    mimeType: inferredMime,
+  };
 }

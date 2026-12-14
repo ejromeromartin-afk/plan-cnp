@@ -34,6 +34,10 @@ import {
 import { handleReauditBankBatch } from './src/server/reauditBankBatchHandler.ts';
 import { handleParseSchedulePdf } from './src/server/parseSchedulePdfHandler.ts';
 import { handleAiSchedule } from './src/server/aiScheduleHandler.ts';
+import {
+  handleParseAppleRun,
+  handleParseWorkoutScreenshot,
+} from './src/server/parseWorkoutScreenshotHandler.ts';
 import { resolveServerGeminiApiKey } from './src/server/geminiServerEnv.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -188,6 +192,33 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
+  // Ensure JSON parse errors or oversized payloads on /api/* always return clean JSON (never HTML)
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (err && req.path.startsWith('/api')) {
+        const errObj = err as { status?: number; type?: string };
+        if (errObj.status === 413 || errObj.type === 'entity.too.large') {
+          res.status(413).json({
+            ok: false,
+            error: 'La imagen es demasiado grande. Comprímela o recórtala un poco antes de subirla.',
+          });
+          return;
+        }
+        res.status(400).json({
+          ok: false,
+          error: 'No se pudo leer el cuerpo de la petición enviada.',
+        });
+        return;
+      }
+      next(err);
+    }
+  );
+
   // Prevent Safari iOS / tablet browsers from caching dynamic API responses
   app.use('/api', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -240,134 +271,16 @@ async function startServer() {
     res.json(base);
   });
 
-  // Free-tier Gemini Vision extraction for Apple Watch / Apple Fitness running screenshots
+  // Universal Gemini Vision extraction for ANY workout app screenshot (Apple, Strava, Garmin, Samsung, Hevy, etc.)
+  app.post('/api/parse-workout-screenshot', async (req, res) => {
+    const result = await handleParseWorkoutScreenshot(req.body);
+    res.status(result.status).json(result.body);
+  });
+
+  // Backwards-compatible Gemini Vision extraction for running screenshots
   app.post('/api/parse-apple-run', async (req, res) => {
-    try {
-      const { imageBase64, mimeType, note } = req.body ?? {};
-      if (!imageBase64 || typeof imageBase64 !== 'string') {
-        res.status(400).json({ error: 'Falta la imagen en formato base64.' });
-        return;
-      }
-      if (imageBase64.length > 8_000_000) {
-        res.status(413).json({ error: 'La imagen es demasiado grande. Comprímela antes de enviar.' });
-        return;
-      }
-
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error: 'No se encontró GEMINI_API_KEY en el servidor. Configúrala en Settings > Secrets.',
-        });
-        return;
-      }
-
-      const allowedMimes = ['image/jpeg', 'image/png', 'image/webp', 'image/heic'];
-      const safeMime =
-        typeof mimeType === 'string' && allowedMimes.includes(mimeType)
-          ? mimeType
-          : 'image/jpeg';
-
-      const safeNote = typeof note === 'string' ? note.trim().slice(0, 300) : '';
-
-      const prompt = [
-        'Eres un analizador de capturas de pantalla de entrenamiento de carrera (Apple Fitness / Apple Entreno / Apple Watch / Strava).',
-        'Extrae exactamente los datos visibles en la captura del entrenamiento de carrera.',
-        'Si un dato no aparece en la captura, devuelve 0 para campos numéricos o array vacío para parciales.',
-        'Para la fecha usa formato YYYY-MM-DD (si no se ve el año, asume 2026; si no se ve la fecha, devuelve cadena vacía).',
-        'Para splits devuelve cada parcial por kilómetro en formato corto como "5\'30\\"".',
-        safeNote ? `Nota adicional del atleta: "${safeNote}".` : '',
-      ]
-        .filter(Boolean)
-        .join(' ');
-
-      const response = await generateContentWithRetry(ai, {
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: safeMime,
-                data: imageBase64,
-              },
-            },
-            { text: prompt },
-          ],
-        },
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              date: {
-                type: Type.STRING,
-                description: 'Fecha en formato YYYY-MM-DD o cadena vacía si no aparece.',
-              },
-              title: {
-                type: Type.STRING,
-                description: 'Título corto descriptivo de la carrera en español (ej. Rodaje Turia 7 km).',
-              },
-              distanceKm: {
-                type: Type.NUMBER,
-                description: 'Distancia total en kilómetros (ej. 7.02).',
-              },
-              durationSec: {
-                type: Type.INTEGER,
-                description: 'Tiempo total de la sesión en segundos.',
-              },
-              avgPaceSecPerKm: {
-                type: Type.INTEGER,
-                description: 'Ritmo medio en segundos por kilómetro (ej. 5:30/km = 330).',
-              },
-              cadenceSpm: {
-                type: Type.INTEGER,
-                description: 'Cadencia media en pasos por minuto (ppm) o 0 si no aparece.',
-              },
-              avgHr: {
-                type: Type.INTEGER,
-                description: 'Frecuencia cardíaca media (lpm) o 0 si no aparece.',
-              },
-              activeKcal: {
-                type: Type.INTEGER,
-                description: 'Calorías activas mostradas por Apple Watch o 0 si no aparece.',
-              },
-              splits: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: 'Lista de parciales por km en formato M\'SS".',
-              },
-              summaryNote: {
-                type: Type.STRING,
-                description: 'Resumen técnico breve en 1 frase en español sobre la progresión de ritmos.',
-              },
-            },
-            required: [
-              'date',
-              'title',
-              'distanceKm',
-              'durationSec',
-              'avgPaceSecPerKm',
-              'cadenceSpm',
-              'avgHr',
-              'activeKcal',
-              'splits',
-              'summaryNote',
-            ],
-          },
-        },
-      });
-
-      const raw = (response.text ?? '').trim();
-      if (!raw) {
-        res.status(502).json({ error: 'Gemini no devolvió datos legibles de la captura.' });
-        return;
-      }
-
-      const parsed = JSON.parse(raw);
-      res.json({ ok: true, data: parsed });
-    } catch (err: unknown) {
-      const friendly = extractFriendlyGeminiError(err, 'Error al procesar la captura.');
-      console.error('Error in /api/parse-apple-run:', err instanceof Error ? err.message : err);
-      res.status(friendly.status).json({ error: friendly.message });
-    }
+    const result = await handleParseAppleRun(req.body);
+    res.status(result.status).json(result.body);
   });
 
   // Free-tier Gemini Vision analysis for Nutrition Plate Scanner (Plan Déficit 2.150 kcal)

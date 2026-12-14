@@ -42,6 +42,7 @@ import { ScheduleWorkspace } from './components/ScheduleWorkspace';
 import { StrengthWorkspace } from './components/StrengthWorkspace';
 import { StudyWorkspace } from './components/StudyWorkspace';
 import { TodayTrainingBanner } from './components/TodayTrainingBanner';
+import { UniversalWorkoutScreenshotCard } from './components/UniversalWorkoutScreenshotCard';
 import { TrainingHistoryCard } from './components/TrainingHistoryCard';
 import { WeekOverview } from './components/WeekOverview';
 import { WeeklyTrainingDayEditorModal } from './components/WeeklyTrainingDayEditorModal';
@@ -1676,6 +1677,27 @@ function PlanCnpApp() {
                 }
                 showToast('Recuperación registrada y sincronizada');
               }}
+            />
+
+            {/* Universal 1-Step Workout Screenshot Importer (Any App · Any Modality) */}
+            <UniversalWorkoutScreenshotCard
+              currentWeightKg={store.profile.currentWeightKg}
+              fallbackLocation={selectedWeeklyDay.ubicacion || undefined}
+              onAutoSaveWorkout={async (payload) => {
+                const saved = await store.addWorkoutLog(payload);
+                if (coachSync.autoWhatsAppPrompt) {
+                  setWhatsappPayload(
+                    formatWorkoutWhatsAppMessage(
+                      store.profile.displayName,
+                      payload,
+                      coachSync.coachUrl
+                    )
+                  );
+                }
+                return saved;
+              }}
+              onDeleteWorkout={store.deleteWorkoutLog}
+              onToast={showToast}
             />
 
             {/* Dynamic 7-Day Weekly Training Selector (Lun - Dom synced from PDF + edits) */}
