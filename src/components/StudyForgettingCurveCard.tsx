@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
   Brain,
+  CalendarDays,
   CheckCircle2,
   Clock,
+  Layers,
   Play,
   PlusCircle,
   RotateCcw,
@@ -11,16 +13,25 @@ import {
 import { TEMARIO } from '../data/studyData';
 import {
   buildDecayCurveSamples,
+  previewHistoricalRetention,
   RETENTION_REVIEW_THRESHOLD,
   type ForgettingCurveDataset,
   type TopicRetentionPoint,
 } from '../utils/forgettingCurve';
+import { addDaysIso } from '../utils/scheduleMetrics';
+import { getTodayISO } from '../utils/trainingMath';
 
 interface StudyForgettingCurveCardProps {
   dataset: ForgettingCurveDataset;
   todayTopicNum: number;
+  todayIso?: string;
   onPracticeTopic: (temaNum: number) => void;
   onMarkTopicReviewed: (temaNum: number) => void;
+  onRegisterHistoricalTopics?: (params: {
+    topicNums: number[];
+    studiedDateIso: string;
+    reviewsCount: number;
+  }) => void;
   onResetToZero?: () => void;
 }
 
@@ -73,12 +84,19 @@ function formatNextReviewEs(point: TopicRetentionPoint): string {
 export const StudyForgettingCurveCard: React.FC<StudyForgettingCurveCardProps> = ({
   dataset,
   todayTopicNum,
+  todayIso,
   onPracticeTopic,
   onMarkTopicReviewed,
+  onRegisterHistoricalTopics,
   onResetToZero,
 }) => {
+  const resolvedTodayIso = todayIso || getTodayISO();
   const [selectedTema, setSelectedTema] = useState<number | null>(null);
   const [manualTema, setManualTema] = useState<number>(todayTopicNum);
+  const [multiMode, setMultiMode] = useState<boolean>(false);
+  const [selectedMultiTemas, setSelectedMultiTemas] = useState<number[]>([]);
+  const [studiedDateIso, setStudiedDateIso] = useState<string>(resolvedTodayIso);
+  const [reviewsCount, setReviewsCount] = useState<number>(1);
 
   const selectedPoint = useMemo(() => {
     if (dataset.topics.length === 0) return null;
@@ -88,6 +106,53 @@ export const StudyForgettingCurveCard: React.FC<StudyForgettingCurveCardProps> =
     }
     return dataset.topics[0];
   }, [dataset.topics, selectedTema]);
+
+  const historicalPreview = useMemo(
+    () =>
+      previewHistoricalRetention({
+        studiedDateIso,
+        reviewsCount,
+        accuracy: 0.85,
+      }),
+    [studiedDateIso, reviewsCount]
+  );
+
+  const quickDatePresets = useMemo(
+    () => [
+      { label: 'Hoy', iso: resolvedTodayIso },
+      { label: 'Ayer', iso: addDaysIso(resolvedTodayIso, -1) },
+      { label: 'Hace 3 d', iso: addDaysIso(resolvedTodayIso, -3) },
+      { label: 'Hace 7 d', iso: addDaysIso(resolvedTodayIso, -7) },
+      { label: 'Hace 14 d', iso: addDaysIso(resolvedTodayIso, -14) },
+    ],
+    [resolvedTodayIso]
+  );
+
+  const toggleMultiTema = (num: number) => {
+    setSelectedMultiTemas((prev) =>
+      prev.includes(num) ? prev.filter((n) => n !== num) : [...prev, num].sort((a, b) => a - b)
+    );
+  };
+
+  const handleSubmitHistoricalStudy = () => {
+    const targetTopics = multiMode ? selectedMultiTemas : [manualTema];
+    if (targetTopics.length === 0) return;
+
+    if (onRegisterHistoricalTopics) {
+      onRegisterHistoricalTopics({
+        topicNums: targetTopics,
+        studiedDateIso: studiedDateIso || resolvedTodayIso,
+        reviewsCount,
+      });
+    } else {
+      targetTopics.forEach((n) => onMarkTopicReviewed(n));
+    }
+
+    setSelectedTema(targetTopics[0]);
+    if (multiMode) {
+      setSelectedMultiTemas([]);
+    }
+  };
 
   // SVG chart coordinates (responsive 640x210 viewBox)
   const W = 640;
@@ -486,45 +551,202 @@ export const StudyForgettingCurveCard: React.FC<StudyForgettingCurveCardProps> =
           )}
         </div>
 
-        {/* Manual Study Touch Box */}
-        <div className="lg:col-span-4 rounded-xl bg-[#090e17] border border-[#223047] p-4 space-y-3">
-          <div className="space-y-0.5">
-            <div className="text-xs font-bold text-white flex items-center gap-1.5">
-              <PlusCircle className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-              Registrar tema estudiado hoy
+        {/* Historical & Today Topic Study Logger */}
+        <div
+          data-testid="forgetting-historical-form"
+          className="lg:col-span-4 rounded-xl bg-[#090e17] border border-[#223047] p-4 space-y-3"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                <PlusCircle className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                Registrar temas estudiados
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Añade temas estudiados hoy o en días anteriores para que entren en la curva con su desgaste real.
+              </p>
             </div>
-            <p className="text-[11px] text-slate-400 leading-relaxed">
-              ¿Has leído apuntes en papel o subrayado un tema? Regístralo aquí para sumarlo a la curva.
-            </p>
           </div>
 
-          <label htmlFor="forgetting-manual-tema" className="sr-only">
-            Elegir tema estudiado hoy
-          </label>
-          <select
-            id="forgetting-manual-tema"
-            value={manualTema}
-            onChange={(e) => setManualTema(Number(e.target.value))}
-            className="w-full min-h-[40px] rounded-xl bg-[#111927] border border-[#223047] px-3 text-xs font-semibold text-white outline-none focus:border-emerald-400 cursor-pointer"
+          {/* Single vs Multi-topic Mode Toggle */}
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#111927] border border-[#223047]">
+            <button
+              type="button"
+              onClick={() => setMultiMode(false)}
+              className={`min-h-[32px] rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                !multiMode
+                  ? 'bg-sky-400 text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              1 tema
+            </button>
+            <button
+              type="button"
+              onClick={() => setMultiMode(true)}
+              className={`min-h-[32px] rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                multiMode
+                  ? 'bg-sky-400 text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Layers className="w-3 h-3" aria-hidden="true" />
+              Varios ({selectedMultiTemas.length})
+            </button>
+          </div>
+
+          {!multiMode ? (
+            <div className="space-y-1">
+              <label htmlFor="forgetting-manual-tema" className="block text-[11px] font-semibold text-slate-300">
+                Tema
+              </label>
+              <select
+                id="forgetting-manual-tema"
+                value={manualTema}
+                onChange={(e) => setManualTema(Number(e.target.value))}
+                className="w-full min-h-[38px] rounded-xl bg-[#111927] border border-[#223047] px-3 text-xs font-semibold text-white outline-none focus:border-emerald-400 cursor-pointer"
+              >
+                {TEMARIO.map((t) => (
+                  <option key={t.num} value={t.num}>
+                    T{t.num} · {t.titulo.slice(0, 34)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-slate-300">
+                  Elige temas ({selectedMultiTemas.length} seleccionados)
+                </span>
+                {selectedMultiTemas.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedMultiTemas([])}
+                    className="text-rose-300 hover:text-rose-200 font-semibold cursor-pointer"
+                  >
+                    Limpiar
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-5 sm:grid-cols-9 lg:grid-cols-5 gap-1 max-h-36 overflow-y-auto pr-1">
+                {TEMARIO.map((t) => {
+                  const picked = selectedMultiTemas.includes(t.num);
+                  return (
+                    <button
+                      key={t.num}
+                      type="button"
+                      aria-pressed={picked}
+                      title={`Tema ${t.num} · ${t.titulo}`}
+                      onClick={() => toggleMultiTema(t.num)}
+                      className={`min-h-[30px] rounded-lg border font-mono-num text-[11px] font-bold transition-colors cursor-pointer ${
+                        picked
+                          ? 'bg-emerald-400 border-emerald-300 text-slate-950'
+                          : 'bg-[#111927] border-[#223047] text-slate-300 hover:border-sky-400/60'
+                      }`}
+                    >
+                      T{t.num}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Study Date Picker + Quick Past Presets */}
+          <div className="space-y-1.5">
+            <label
+              htmlFor="forgetting-studied-date"
+              className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5"
+            >
+              <CalendarDays className="w-3.5 h-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+              ¿Cuándo lo estudiaste?
+            </label>
+            <input
+              id="forgetting-studied-date"
+              data-testid="forgetting-studied-date"
+              type="date"
+              max={resolvedTodayIso}
+              value={studiedDateIso}
+              onChange={(e) => setStudiedDateIso(e.target.value || resolvedTodayIso)}
+              className="w-full min-h-[38px] rounded-xl bg-[#111927] border border-[#223047] px-3 text-xs font-mono-num font-semibold text-white outline-none focus:border-sky-400"
+            />
+            <div className="flex flex-wrap gap-1">
+              {quickDatePresets.map((preset) => {
+                const active = studiedDateIso === preset.iso;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => setStudiedDateIso(preset.iso)}
+                    className={`px-2 py-1 rounded-lg border text-[10px] font-bold transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                        : 'bg-[#111927] border-[#223047] text-slate-400 hover:text-slate-200 hover:border-slate-500'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Review Pass Count Selector */}
+          <div className="space-y-1">
+            <div className="text-[11px] font-semibold text-slate-300">
+              Vueltas / repasos acumulados
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {[
+                { count: 1, label: '1ª vuelta' },
+                { count: 2, label: '2 vueltas' },
+                { count: 3, label: '3+ vueltas' },
+              ].map((opt) => (
+                <button
+                  key={opt.count}
+                  type="button"
+                  onClick={() => setReviewsCount(opt.count)}
+                  className={`min-h-[32px] rounded-lg border text-[11px] font-bold transition-colors cursor-pointer ${
+                    reviewsCount === opt.count
+                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                      : 'bg-[#111927] border-[#223047] text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Live Retention Preview */}
+          <div
+            data-testid="forgetting-historical-preview"
+            className="rounded-lg bg-[#111927] border border-[#223047] px-3 py-2 flex items-center justify-between gap-2 text-[11px]"
           >
-            {TEMARIO.map((t) => (
-              <option key={t.num} value={t.num}>
-                T{t.num} · {t.titulo.slice(0, 34)}
-              </option>
-            ))}
-          </select>
+            <span className="text-slate-400">
+              Entrará ({formatDaysAgoEs(historicalPreview.daysElapsed)}):
+            </span>
+            <span className={`font-mono-num font-bold ${STATUS_STYLE[historicalPreview.status].textClass}`}>
+              {historicalPreview.retentionPct}% · {STATUS_STYLE[historicalPreview.status].label}
+            </span>
+          </div>
 
           <button
             type="button"
-            onClick={() => {
-              onMarkTopicReviewed(manualTema);
-              setSelectedTema(manualTema);
-            }}
+            disabled={multiMode && selectedMultiTemas.length === 0}
+            onClick={handleSubmitHistoricalStudy}
             data-testid="forgetting-log-topic-btn"
-            className="w-full min-h-[40px] px-3 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+            className="w-full min-h-[40px] px-3 rounded-xl bg-emerald-400 hover:bg-emerald-300 disabled:opacity-45 disabled:cursor-not-allowed text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
           >
             <CheckCircle2 className="w-4 h-4" />
-            Marcar T{manualTema} estudiado hoy
+            {multiMode
+              ? selectedMultiTemas.length > 0
+                ? `Guardar ${selectedMultiTemas.length} tema(s) en la curva`
+                : 'Selecciona al menos 1 tema'
+              : studiedDateIso === resolvedTodayIso
+              ? `Registrar T${manualTema} estudiado hoy`
+              : `Registrar T${manualTema} (${studiedDateIso})`}
           </button>
         </div>
       </div>

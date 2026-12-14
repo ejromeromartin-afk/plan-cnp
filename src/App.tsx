@@ -56,7 +56,7 @@ import { useScheduleStore } from './hooks/useScheduleStore';
 import { useStudyStore } from './hooks/useStudyStore';
 import { useTrainingStore } from './hooks/useTrainingStore';
 import type { ExternalExamDraft } from './utils/examDraftInbox';
-import type { StudyHistoryRecord } from './types/study';
+import type { StudyHistoryRecord, StudyQuestion } from './types/study';
 import type {
   DayKey,
   RunDayId,
@@ -69,6 +69,7 @@ import {
   applyTopicTouches,
   mergeTopicTouchMaps,
   reconcileTopicTouchMapWithReadTopics,
+  registerHistoricalTopicStudy,
   sanitizeTopicTouchMap,
   type TopicTouchMap,
   type TopicTouchSource,
@@ -416,6 +417,32 @@ function PlanCnpApp() {
       }
 
       return nextRead;
+    },
+    [studyStore]
+  );
+
+  const handleRegisterHistoricalTopics = useCallback(
+    (params: { topicNums: number[]; studiedDateIso: string; reviewsCount: number }) => {
+      if (params.topicNums.length === 0) return;
+      const next = registerHistoricalTopicStudy({
+        prev: topicTouchMapRef.current,
+        topicNums: params.topicNums,
+        studiedDateIso: params.studiedDateIso,
+        reviewsCount: params.reviewsCount,
+        accuracy: 0.85,
+        source: 'tema_leido',
+      });
+      const nextJson = JSON.stringify(next);
+      topicTouchMapRef.current = next;
+      lastSavedTouchesJsonRef.current = nextJson;
+      setTopicTouchMap(next);
+      try {
+        window.localStorage.setItem(TOPIC_TOUCHES_STORAGE_KEY, nextJson);
+      } catch {
+        // Ignore storage quota errors
+      }
+      const readPatch = Object.fromEntries(params.topicNums.map((n) => [String(n), true]));
+      studyStore.saveTopicTouches(next, readPatch);
     },
     [studyStore]
   );
@@ -1018,11 +1045,33 @@ function PlanCnpApp() {
     handleOpenTrainingDay(day);
   };
 
+  const pendingRaulTopicRef = useRef<number | null>(null);
+  const [pendingRaulTopicNum, setPendingRaulTopicNum] = useState<number | null>(null);
+  const [raulTopicSentEvent, setRaulTopicSentEvent] = useState<{
+    temaNum: number;
+    nonce: number;
+  } | null>(null);
+
+  const settlePendingRaulTopicShare = useCallback(() => {
+    const settledTema = pendingRaulTopicRef.current;
+    if (settledTema === null) return;
+    pendingRaulTopicRef.current = null;
+    setPendingRaulTopicNum(null);
+    setRaulTopicSentEvent((prev) => ({
+      temaNum: settledTema,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+  }, []);
+
   const handleRecordQuizWithWhatsApp = useCallback(
     async (params: {
       record: StudyHistoryRecord;
       wrongIds: string[];
       correctIds: string[];
+      wrongTopicsSummary?: Array<{ tema: number; count: number; title?: string }>;
+      questions?: StudyQuestion[];
+      answers?: Array<number | null>;
+      dudas?: boolean[];
     }): Promise<void> => {
       await studyStore.recordQuizCompletion(params);
       if (coachSync.autoWhatsAppPrompt) {
@@ -1031,7 +1080,13 @@ function PlanCnpApp() {
             store.profile.displayName,
             params.record,
             studyStore.studyState.cutoff,
-            coachSync.coachUrl
+            coachSync.coachUrl,
+            {
+              wrongTopicsSummary: params.wrongTopicsSummary,
+              questions: params.questions,
+              answers: params.answers,
+              dudas: params.dudas,
+            }
           )
         );
       }
@@ -1044,8 +1099,36 @@ function PlanCnpApp() {
     ]
   );
 
+  const handleShareCompletedQuizToRaul = useCallback(
+    (params: {
+      record: StudyHistoryRecord;
+      wrongTopicsSummary?: Array<{ tema: number; count: number; title?: string }>;
+      questions: StudyQuestion[];
+      answers: Array<number | null>;
+      dudas: boolean[];
+    }) => {
+      setWhatsappPayload(
+        formatStudyWhatsAppMessage(
+          store.profile.displayName,
+          params.record,
+          studyStore.studyState.cutoff,
+          coachSync.coachUrl,
+          {
+            wrongTopicsSummary: params.wrongTopicsSummary,
+            questions: params.questions,
+            answers: params.answers,
+            dudas: params.dudas,
+          }
+        )
+      );
+    },
+    [store.profile.displayName, studyStore.studyState.cutoff, coachSync.coachUrl]
+  );
+
   const handleShareTopicRead = useCallback(
     (temaNum: number, temaTitle: string) => {
+      pendingRaulTopicRef.current = temaNum;
+      setPendingRaulTopicNum(temaNum);
       setWhatsappPayload(
         formatTopicReadWhatsAppMessage(
           store.profile.displayName,
@@ -1833,6 +1916,7 @@ function PlanCnpApp() {
             customTopics={customTopics}
             topicTouchMap={topicTouchMap}
             onRecordTopicTouches={handleRecordTopicTouches}
+            onRegisterHistoricalTopics={handleRegisterHistoricalTopics}
             onToggleTopicRead={handleToggleTopicRead}
             onSaveDriveTemarioIndex={studyStore.saveDriveTemarioIndex}
             driveSyncNonce={driveSyncNonce}
@@ -1843,6 +1927,7 @@ function PlanCnpApp() {
             onToggleFav={studyStore.toggleFav}
             onMarkDominated={studyStore.markWrongDominated}
             onRecordQuizCompletion={handleRecordQuizWithWhatsApp}
+            onUpdateQuizCompletionRecord={studyStore.updateQuizCompletionRecord}
             onAddSingleQuestion={studyStore.addSingleQuestion}
             onAddGeneratedQuestionsBatch={studyStore.addGeneratedQuestionsBatch}
             onImportUniversalText={studyStore.importUniversalText}
@@ -1866,6 +1951,9 @@ function PlanCnpApp() {
             onMarkDriveFileProcessed={studyStore.markDriveFileProcessed}
             onConnectGoogleDrive={store.signInWithGoogle}
             onShareTopicRead={handleShareTopicRead}
+            onShareCompletedQuiz={handleShareCompletedQuizToRaul}
+            pendingRaulTopicNum={pendingRaulTopicNum}
+            raulTopicSentEvent={raulTopicSentEvent}
             onSharePsicoResult={handleSharePsicoResult}
             pendingExamDrafts={examDrafts.pendingDrafts}
             updatingDraftId={examDrafts.updatingDraftId}
@@ -2026,7 +2114,17 @@ function PlanCnpApp() {
       {/* Non-blocking Raúl Visual Report Share Prompt (PNG Chart + Dynamic Text) */}
       <WhatsAppShareToast
         payload={whatsappPayload}
-        onDismiss={() => setWhatsappPayload(null)}
+        onSent={(sentPayload) => {
+          if (sentPayload.kind === 'topic_read') {
+            settlePendingRaulTopicShare();
+          }
+        }}
+        onDismiss={() => {
+          if (whatsappPayload?.kind === 'topic_read') {
+            settlePendingRaulTopicShare();
+          }
+          setWhatsappPayload(null);
+        }}
         onCopied={(msg) => showToast(msg || 'Reporte listo para enviar a Raúl')}
       />
 

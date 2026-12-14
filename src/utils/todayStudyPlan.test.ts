@@ -77,3 +77,53 @@ test('resolveTodayStudyPlan surfaces extra topics written inside custom Gemini s
   assert.equal(plan.doneBlocksCount, 1);
   assert.equal(plan.totalStudyMinutes, 120);
 });
+
+test('resolveActiveTodayTopic holds on just-read topic while Raúl share is open, then auto-advances to next unread', async () => {
+  const { resolveActiveTodayTopic } = await import('./todayStudyPlan');
+  const { TEMARIO } = await import('../data/studyData');
+  const topics = [14, 15, 16].map((n) => TEMARIO.find((t) => t.num === n)!);
+
+  // Initially none read -> active is T14 (index 0), next unread is T15
+  const initial = resolveActiveTodayTopic({ topicsForToday: topics, readTopics: {} });
+  assert.equal(initial.activeTopic.num, 14);
+  assert.equal(initial.activeIndex, 0);
+  assert.equal(initial.nextUnreadTopic?.num, 15);
+  assert.equal(initial.allRead, false);
+
+  // T14 just marked read while Raúl share toast is open -> hold on T14
+  const holding = resolveActiveTodayTopic({
+    topicsForToday: topics,
+    readTopics: { '14': true },
+    holdTopicNum: 14,
+  });
+  assert.equal(holding.activeTopic.num, 14);
+  assert.equal(holding.nextUnreadTopic?.num, 15);
+
+  // Once Raúl share finishes (holdTopicNum cleared) -> auto-advances to T15!
+  const advanced = resolveActiveTodayTopic({
+    topicsForToday: topics,
+    readTopics: { '14': true },
+    holdTopicNum: null,
+  });
+  assert.equal(advanced.activeTopic.num, 15);
+  assert.equal(advanced.activeIndex, 1);
+  assert.equal(advanced.nextUnreadTopic?.num, 16);
+
+  // Manual chip override works
+  const manual = resolveActiveTodayTopic({
+    topicsForToday: topics,
+    readTopics: { '14': true },
+    manualTopicNum: 16,
+  });
+  assert.equal(manual.activeTopic.num, 16);
+
+  // All topics read -> stays on last topic and flags allRead
+  const doneAll = resolveActiveTodayTopic({
+    topicsForToday: topics,
+    readTopics: { '14': true, '15': true, '16': true },
+  });
+  assert.equal(doneAll.allRead, true);
+  assert.equal(doneAll.remainingUnreadCount, 0);
+  assert.equal(doneAll.activeTopic.num, 16);
+});
+

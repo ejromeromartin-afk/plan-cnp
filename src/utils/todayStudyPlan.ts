@@ -144,3 +144,61 @@ export function resolveTodayStudyPlan(params: {
     doneBlocksCount,
   };
 }
+
+export interface ActiveTodayTopicResolution {
+  activeTopic: TemaInfo;
+  activeTopicBlockShort: string;
+  activeIndex: number;
+  totalTopics: number;
+  nextUnreadTopic: TemaInfo | null;
+  allRead: boolean;
+  remainingUnreadCount: number;
+}
+
+/**
+ * Resolves which topic should be active in Estudio's "Temas de hoy" banner when the daily
+ * schedule contains multiple topics:
+ * 1. If `holdTopicNum` is set (e.g. while the Raúl WhatsApp share card is still open), keep it active.
+ * 2. Else if the user manually picked a topic chip (`manualTopicNum`), show that topic.
+ * 3. Else pick the first unread topic in `topicsForToday` (auto-advancing as topics are marked read).
+ * 4. If all topics for today are already read, stay on the last topic in today's queue.
+ */
+export function resolveActiveTodayTopic(params: {
+  topicsForToday: TemaInfo[];
+  readTopics?: Record<string, boolean>;
+  holdTopicNum?: number | null;
+  manualTopicNum?: number | null;
+}): ActiveTodayTopicResolution {
+  const topics = params.topicsForToday.length > 0 ? params.topicsForToday : [TEMARIO[0]];
+  const isRead = (num: number) => Boolean(params.readTopics?.[String(num)]);
+  const unreadTopics = topics.filter((t) => !isRead(t.num));
+  const allRead = unreadTopics.length === 0;
+
+  let activeTopic: TemaInfo | undefined;
+  if (typeof params.holdTopicNum === 'number') {
+    activeTopic = topics.find((t) => t.num === params.holdTopicNum);
+  }
+  if (!activeTopic && typeof params.manualTopicNum === 'number') {
+    activeTopic = topics.find((t) => t.num === params.manualTopicNum);
+  }
+  if (!activeTopic) {
+    activeTopic = unreadTopics[0] ?? topics[topics.length - 1];
+  }
+
+  const activeIndex = Math.max(
+    0,
+    topics.findIndex((t) => t.num === activeTopic!.num)
+  );
+  const nextUnreadTopic = unreadTopics.find((t) => t.num !== activeTopic!.num) ?? null;
+
+  return {
+    activeTopic,
+    activeTopicBlockShort: BLOQUE_INFO[activeTopic.bloque].short,
+    activeIndex,
+    totalTopics: topics.length,
+    nextUnreadTopic,
+    allRead,
+    remainingUnreadCount: unreadTopics.length,
+  };
+}
+

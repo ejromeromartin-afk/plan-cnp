@@ -1015,6 +1015,56 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     [mutateStudyState, user]
   );
 
+  const updateQuizCompletionRecord = useCallback(
+    async (params: {
+      record: StudyHistoryRecord;
+      wrongIds: string[];
+      correctIds: string[];
+    }) => {
+      const { record, wrongIds, correctIds } = params;
+
+      mutateStudyState((prev) => {
+        const nextWrong = { ...prev.wrongMap };
+        wrongIds.forEach((id) => {
+          nextWrong[id] = true;
+        });
+        correctIds.forEach((id) => {
+          delete nextWrong[id];
+        });
+        return { ...prev, wrongMap: nextWrong };
+      });
+
+      const safeRecord: StudyHistoryRecord = {
+        ...record,
+        id: sanitizeFirestoreDocId(record.id, 'sh'),
+      };
+
+      const existsInHistory = historyRef.current.some((item) => item.id === safeRecord.id);
+      const nextHistory = existsInHistory
+        ? historyRef.current.map((item) => (item.id === safeRecord.id ? safeRecord : item))
+        : [safeRecord, ...historyRef.current].slice(0, 200);
+      historyRef.current = nextHistory;
+      setHistory(nextHistory);
+      pendingHistoryIdsRef.current.add(safeRecord.id);
+      saveIdSet(PENDING_H_UPLOADS_KEY, pendingHistoryIdsRef.current);
+
+      if (user && !isFirestoreQuotaPaused()) {
+        const path = `users/${user.uid}/studyHistory`;
+        try {
+          await raceWithFirestoreQuotaPause(
+            setDoc(doc(db, path, safeRecord.id), serializeHistoryForFirestore(user.uid, safeRecord))
+          );
+          pendingHistoryIdsRef.current.delete(safeRecord.id);
+          saveIdSet(PENDING_H_UPLOADS_KEY, pendingHistoryIdsRef.current);
+          clearFirestoreSyncError();
+        } catch (error) {
+          reportFirestoreError(error, OperationType.UPDATE, `${path}/${safeRecord.id}`);
+        }
+      }
+    },
+    [mutateStudyState, user]
+  );
+
   const addSingleQuestion = useCallback(
     async (input: AddSingleQuestionInput): Promise<{ added: boolean; duplicate?: boolean }> => {
       const q = normalizeStudyQuestionV2(input, {
@@ -1452,6 +1502,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     resetReadTopicsAndTouches,
     saveDriveTemarioIndex,
     recordQuizCompletion,
+    updateQuizCompletionRecord,
     addSingleQuestion,
     addGeneratedQuestionsBatch,
     importUniversalText,

@@ -432,6 +432,115 @@ export function applyTopicTouches(
   return next;
 }
 
+export interface HistoricalTopicStudyInput {
+  prev: TopicTouchMap;
+  topicNums: number[];
+  /** Local calendar date YYYY-MM-DD when the topic(s) were last studied */
+  studiedDateIso: string;
+  /** Number of passes / reviews completed so far (1..6, default 1) */
+  reviewsCount?: number;
+  /** Estimated retention/mastery accuracy (0.25..1, default 0.85) */
+  accuracy?: number;
+  source?: TopicTouchSource;
+  nowMs?: number;
+}
+
+/**
+ * Resolves a YYYY-MM-DD date string to a safe local timestamp (clamped to <= nowMs).
+ * If the date is today, uses nowMs so daysElapsed starts at 0.
+ */
+export function resolveHistoricalStudyTimestamp(studiedDateIso: string, nowMs = Date.now()): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec((studiedDateIso || '').trim());
+  if (!match) return nowMs;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return nowMs;
+  const nowDate = new Date(nowMs);
+  if (
+    nowDate.getFullYear() === y &&
+    nowDate.getMonth() + 1 === m &&
+    nowDate.getDate() === d
+  ) {
+    return nowMs;
+  }
+  const middayTs = new Date(y, m - 1, d, 12, 0, 0, 0).getTime();
+  if (!Number.isFinite(middayTs)) return nowMs;
+  return Math.min(middayTs, nowMs);
+}
+
+/**
+ * Computes a live preview of elapsed days, retention %, and urgency for a historical study entry
+ * before saving it into the Forgetting Curve.
+ */
+export function previewHistoricalRetention(params: {
+  studiedDateIso: string;
+  reviewsCount?: number;
+  accuracy?: number;
+  nowMs?: number;
+}): {
+  daysElapsed: number;
+  stabilityDays: number;
+  retentionPct: number;
+  status: RetentionUrgency;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const touches = Math.max(1, Math.min(6, Math.round(params.reviewsCount ?? 1)));
+  const acc = Math.max(0.25, Math.min(1, params.accuracy ?? 0.85));
+  const targetTs = resolveHistoricalStudyTimestamp(params.studiedDateIso, nowMs);
+  const daysElapsed = Math.max(0, Number(((nowMs - targetTs) / MS_PER_DAY).toFixed(1)));
+  const stabilityDays = computeStabilityDays(touches, acc);
+  const retentionPct = computeRetentionAtDay(daysElapsed, stabilityDays);
+  const status: RetentionUrgency =
+    retentionPct < 65 ? 'urgente' : retentionPct < 82 ? 'pronto' : 'fresco';
+  return { daysElapsed, stabilityDays, retentionPct, status };
+}
+
+/**
+ * Registers one or more topics studied previously (on today or a past date) directly into the
+ * Forgetting Curve so their real elapsed decay and review priority are tracked immediately.
+ */
+export function registerHistoricalTopicStudy(input: HistoricalTopicStudyInput): TopicTouchMap {
+  const unique = Array.from(
+    new Set(input.topicNums.filter((n) => Number.isInteger(n) && n >= 1 && n <= 45))
+  );
+  if (unique.length === 0) return input.prev;
+
+  const nowMs = input.nowMs ?? Date.now();
+  const targetTs = resolveHistoricalStudyTimestamp(input.studiedDateIso, nowMs);
+  const safeReviews = Math.max(1, Math.min(6, Math.round(input.reviewsCount ?? 1)));
+  const safeAcc = Math.max(
+    0.25,
+    Math.min(1, Number((input.accuracy ?? 0.85).toFixed(2)))
+  );
+  const source: TopicTouchSource = input.source ?? 'tema_leido';
+
+  const next: TopicTouchMap = { ...input.prev };
+  for (const tema of unique) {
+    const existing = next[tema];
+    const hasRealHistory = Boolean(existing && existing.lastSource !== 'horario');
+    if (hasRealHistory && existing && targetTs >= existing.lastTs) {
+      const nextTouches = isSameLocalDay(existing.lastTs, targetTs)
+        ? Math.max(existing.touches, safeReviews)
+        : Math.max(existing.touches + 1, safeReviews);
+      next[tema] = {
+        lastTs: targetTs,
+        touches: Math.min(200, nextTouches),
+        avgAcc: safeAcc,
+        lastSource: source,
+      };
+    } else {
+      next[tema] = {
+        lastTs: targetTs,
+        touches: safeReviews,
+        avgAcc: safeAcc,
+        lastSource: source,
+      };
+    }
+  }
+  return next;
+}
+
 /**
  * Commits elapsed/completed scheduled topics from the current weekly schedule into persisted TopicTouchMap
  * so when a brand-new weekly PDF is uploaded next weekend, past weeks' studied topics remain tracked and decay naturally.

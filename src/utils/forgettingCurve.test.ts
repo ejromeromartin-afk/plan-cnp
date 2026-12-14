@@ -193,3 +193,63 @@ test('reconcileTopicTouchMapWithReadTopics rescues unread-in-curve topics and pr
   assert.equal(sanitized[12].lastSource, 'tema_leido');
 });
 
+test('registerHistoricalTopicStudy backfills past-date study sessions with accurate decay and multi-topic support', async () => {
+  const mod = await import('./forgettingCurve');
+  const now = new Date(2026, 11, 14, 12, 0, 0).getTime();
+
+  // Register Tema 5 and Tema 6 studied 6 days ago (2026-12-08) on 1st pass
+  const afterBackfill = mod.registerHistoricalTopicStudy({
+    prev: {},
+    topicNums: [5, 6],
+    studiedDateIso: '2026-12-08',
+    reviewsCount: 1,
+    accuracy: 0.85,
+    nowMs: now,
+  });
+
+  assert.ok(afterBackfill[5]);
+  assert.ok(afterBackfill[6]);
+  assert.equal(afterBackfill[5].touches, 1);
+  assert.equal(afterBackfill[5].lastSource, 'tema_leido');
+
+  // Register Tema 10 studied 6 days ago with 3 passes -> must have much higher retention than 1-pass Tema 5
+  const withMultiPass = mod.registerHistoricalTopicStudy({
+    prev: afterBackfill,
+    topicNums: [10],
+    studiedDateIso: '2026-12-08',
+    reviewsCount: 3,
+    accuracy: 0.85,
+    nowMs: now,
+  });
+
+  const ds = buildForgettingCurveDataset({
+    topicTouchMap: withMultiPass,
+    history: [],
+    allQuestions: BASE_QUESTIONS,
+    studyState: EMPTY_STATE,
+    todayIso: '2026-12-14',
+    nowMs: now,
+  });
+
+  const t5 = ds.topics.find((t) => t.tema === 5);
+  const t10 = ds.topics.find((t) => t.tema === 10);
+  assert.ok(t5 && t10);
+  assert.equal(Math.round(t5.daysElapsed), 6);
+  assert.equal(t5.status, 'urgente', '1-pass topic studied 6 days ago must decay into urgent zone');
+  assert.ok(t5.retentionPct < 45, `Expected T5 retention < 45%, got ${t5.retentionPct}%`);
+  assert.ok(
+    t10.retentionPct > t5.retentionPct + 25,
+    `Expected 3-pass T10 (${t10.retentionPct}%) to retain much better than 1-pass T5 (${t5.retentionPct}%)`
+  );
+
+  // Future date must clamp safely to today (0 days elapsed, 100% retention)
+  const previewFuture = mod.previewHistoricalRetention({
+    studiedDateIso: '2027-01-15',
+    reviewsCount: 1,
+    nowMs: now,
+  });
+  assert.equal(previewFuture.daysElapsed, 0);
+  assert.equal(previewFuture.retentionPct, 100);
+});
+
+

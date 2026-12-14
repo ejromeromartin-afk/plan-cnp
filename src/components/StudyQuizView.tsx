@@ -7,16 +7,27 @@ import {
   CheckCircle2,
   Clock,
   Flag,
+  FolderInput,
   Loader2,
   Pencil,
   RotateCcw,
+  Send,
   Sparkles,
   Star,
   X,
 } from 'lucide-react';
-import { BLOQUE_INFO } from '../data/studyData';
-import type { ActiveStudyQuiz, StudyBlockId, StudyQuestion } from '../types/study';
+import { BLOQUE_INFO, TEMARIO } from '../data/studyData';
+import type {
+  ActiveStudyQuiz,
+  StudyBlockId,
+  StudyQuestion,
+  StudyQuestionBlock,
+} from '../types/study';
 import { stripInlineFormatTags } from '../utils/questionInlineFormat';
+import {
+  doesQuestionMatchQuizScope,
+  formatQuestionDestinationLabel,
+} from '../utils/quizQuestionReassign';
 import { getTemaInfo } from '../utils/studyEngine';
 import {
   getBoeBlockForQuestion,
@@ -37,9 +48,178 @@ interface StudyQuizViewProps {
   onExitQuiz: () => void;
   onMarkDominated: (questionId: string) => void;
   onRetryFailed: () => void;
+  onShareToRaul?: () => void;
   onReportInvalidQuestion: (question: StudyQuestion) => void | Promise<void>;
   onEditQuestion?: (question: StudyQuestion) => void;
+  onReassignQuestionTopic?: (
+    question: StudyQuestion,
+    target: { bloque: StudyQuestionBlock; tema: number | null },
+    options: { removeIfOutOfScope: boolean }
+  ) => void | Promise<void>;
 }
+
+const TEMARIO_BY_BLOCK: Record<StudyBlockId, typeof TEMARIO> = {
+  A: TEMARIO.filter((t) => t.bloque === 'A'),
+  B: TEMARIO.filter((t) => t.bloque === 'B'),
+  C: TEMARIO.filter((t) => t.bloque === 'C'),
+};
+
+interface InlineTopicReassignPanelProps {
+  question: StudyQuestion;
+  quiz: ActiveStudyQuiz;
+  onCancel: () => void;
+  onConfirm: (
+    target: { bloque: StudyQuestionBlock; tema: number | null },
+    removeIfOutOfScope: boolean
+  ) => Promise<void> | void;
+}
+
+const InlineTopicReassignPanel: React.FC<InlineTopicReassignPanelProps> = ({
+  question,
+  quiz,
+  onCancel,
+  onConfirm,
+}) => {
+  const [targetBloque, setTargetBloque] = useState<StudyQuestionBlock>(question.bloque);
+  const [targetTema, setTargetTema] = useState<number>(question.tema ?? 1);
+  const [removeIfOutOfScope, setRemoveIfOutOfScope] = useState<boolean>(true);
+  const [saving, setSaving] = useState<boolean>(false);
+
+  const effectiveTema = targetBloque === 'TEORIA' ? targetTema : null;
+  const isUnchanged =
+    targetBloque === question.bloque &&
+    (targetBloque !== 'TEORIA' || effectiveTema === question.tema);
+  const leavesCurrentScope =
+    !quiz.finished &&
+    !doesQuestionMatchQuizScope({ bloque: targetBloque, tema: effectiveTema }, quiz);
+
+  const handleSave = async () => {
+    if (isUnchanged || saving) return;
+    setSaving(true);
+    try {
+      await onConfirm({ bloque: targetBloque, tema: effectiveTema }, removeIfOutOfScope);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      data-testid="quiz-reassign-topic-panel"
+      className="rounded-xl bg-sky-500/10 border border-sky-400/40 p-3.5 space-y-3 text-xs text-slate-100"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="font-bold text-sky-300 inline-flex items-center gap-1.5">
+          <FolderInput className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>Mover esta pregunta a su tema / bloque correcto</span>
+        </div>
+        <span className="text-[11px] text-slate-400">
+          Actual: {formatQuestionDestinationLabel(question.bloque, question.tema)}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+        <div className="sm:col-span-4 space-y-1">
+          <label
+            htmlFor={`reassign-bloque-${question.id}`}
+            className="block text-[11px] font-semibold text-slate-300"
+          >
+            Bloque destino
+          </label>
+          <select
+            id={`reassign-bloque-${question.id}`}
+            data-testid="reassign-bloque-select"
+            value={targetBloque}
+            onChange={(e) => setTargetBloque(e.target.value as StudyQuestionBlock)}
+            className="w-full min-h-[38px] rounded-lg bg-[#090e17] border border-[#223047] px-2.5 text-xs font-semibold text-white outline-none focus:border-sky-400"
+          >
+            <option value="TEORIA">Teoría (45 Temas)</option>
+            <option value="INGLES">Inglés</option>
+            <option value="PSICOTECNICOS">Psicotécnicos</option>
+          </select>
+        </div>
+
+        {targetBloque === 'TEORIA' && (
+          <div className="sm:col-span-8 space-y-1">
+            <label
+              htmlFor={`reassign-tema-${question.id}`}
+              className="block text-[11px] font-semibold text-slate-300"
+            >
+              Tema destino (BOE 2026)
+            </label>
+            <select
+              id={`reassign-tema-${question.id}`}
+              data-testid="reassign-tema-select"
+              value={targetTema}
+              onChange={(e) => setTargetTema(Number(e.target.value))}
+              className="w-full min-h-[38px] rounded-lg bg-[#090e17] border border-[#223047] px-2.5 text-xs font-semibold text-white outline-none focus:border-sky-400"
+            >
+              {(['A', 'B', 'C'] as StudyBlockId[]).map((blk) => (
+                <optgroup
+                  key={blk}
+                  label={`Bloque ${blk} · ${BLOQUE_INFO[blk].name}`}
+                >
+                  {TEMARIO_BY_BLOCK[blk].map((t) => (
+                    <option key={t.num} value={t.num}>
+                      T{t.num} · {t.titulo}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
+
+      {leavesCurrentScope && (
+        <label className="flex items-start gap-2 text-[11px] text-slate-200 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={removeIfOutOfScope}
+            onChange={(e) => setRemoveIfOutOfScope(e.target.checked)}
+            className="mt-0.5 accent-sky-400 w-3.5 h-3.5 cursor-pointer"
+          />
+          <span>
+            Retirar de este test al moverla (ya no pertenece al tema o bloque que estás practicando).
+          </span>
+        </label>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <span className="text-[11px] text-slate-400">
+          Se guardará al instante en el banco de preguntas.
+        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={onCancel}
+            className="px-3 py-1.5 rounded-lg bg-[#111927] border border-[#223047] text-slate-200 font-semibold cursor-pointer"
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            data-testid="confirm-reassign-topic-btn"
+            disabled={isUnchanged || saving}
+            onClick={() => void handleSave()}
+            className="px-3.5 py-1.5 rounded-lg bg-sky-400 hover:bg-sky-300 disabled:opacity-50 text-slate-950 font-bold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            {saving ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" /> Moviendo...
+              </>
+            ) : (
+              <>
+                <FolderInput className="w-3.5 h-3.5" /> Mover pregunta
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 function formatTimer(sec: number): string {
   const safe = Math.max(0, Math.floor(sec));
@@ -60,12 +240,15 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
   onExitQuiz,
   onMarkDominated,
   onRetryFailed,
+  onShareToRaul,
   onReportInvalidQuestion,
   onEditQuestion,
+  onReassignQuestionTopic,
 }) => {
   const [confirmExit, setConfirmExit] = useState(false);
   const [confirmFinish, setConfirmFinish] = useState(false);
   const [confirmInvalidId, setConfirmInvalidId] = useState<string | null>(null);
+  const [reassignQuestionId, setReassignQuestionId] = useState<string | null>(null);
   const [reviewFilter, setReviewFilter] = useState<'all' | 'wrong' | 'blank' | 'duda'>('all');
   const [aiExplanations, setAiExplanations] = useState<
     Record<string, { explicacion: string; referencia: string; regla_memoria: string }>
@@ -155,6 +338,16 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {onShareToRaul && (
+                <button
+                  type="button"
+                  data-testid="results-share-quiz-raul-btn"
+                  onClick={onShareToRaul}
+                  className="min-h-[42px] px-4 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" /> Enviar test a Raúl
+                </button>
+              )}
               {r.wrong > 0 && (
                 <button
                   type="button"
@@ -321,9 +514,29 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                       >
                         <Star className="w-3.5 h-3.5" />
                       </button>
+                      {onReassignQuestionTopic && (
+                        <button
+                          type="button"
+                          data-testid="review-reassign-topic-btn"
+                          onClick={() => {
+                            setConfirmInvalidId(null);
+                            setReassignQuestionId(reassignQuestionId === q.id ? null : q.id);
+                          }}
+                          aria-label={`Cambiar tema de la pregunta ${i + 1}`}
+                          title="Mover esta pregunta a su tema o bloque correcto"
+                          className={`min-h-[30px] px-2.5 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                            reassignQuestionId === q.id
+                              ? 'border-sky-300 bg-sky-400 text-slate-950'
+                              : 'border-sky-400/40 bg-sky-400/10 hover:bg-sky-400/20 text-sky-300'
+                          }`}
+                        >
+                          <FolderInput className="w-3 h-3" aria-hidden="true" /> Cambiar tema
+                        </button>
+                      )}
                       {onEditQuestion && (
                         <button
                           type="button"
+                          data-testid="review-edit-question-btn"
                           onClick={() => onEditQuestion(q)}
                           aria-label={`Editar pregunta ${i + 1}`}
                           title="Editar esta pregunta directamente"
@@ -335,7 +548,10 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                       <button
                         type="button"
                         data-testid="review-exclude-defective-btn"
-                        onClick={() => setConfirmInvalidId(confirmInvalidId === q.id ? null : q.id)}
+                        onClick={() => {
+                          setReassignQuestionId(null);
+                          setConfirmInvalidId(confirmInvalidId === q.id ? null : q.id);
+                        }}
                         aria-label={`Descartar pregunta ${i + 1} como defectuosa`}
                         title="Descartar pregunta defectuosa (no volverá a salir en tests ni PDFs)"
                         className="min-h-[30px] px-2 rounded-lg border border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
@@ -344,6 +560,19 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {reassignQuestionId === q.id && onReassignQuestionTopic && (
+                    <InlineTopicReassignPanel
+                      key={`${q.id}_${q.bloque}_${q.tema ?? 'null'}`}
+                      question={q}
+                      quiz={quiz}
+                      onCancel={() => setReassignQuestionId(null)}
+                      onConfirm={async (target, removeIfOutOfScope) => {
+                        await onReassignQuestionTopic(q, target, { removeIfOutOfScope });
+                        setReassignQuestionId(null);
+                      }}
+                    />
+                  )}
 
                   {confirmInvalidId === q.id && (
                     <div className="rounded-lg bg-amber-500/12 border border-amber-500/45 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100">
@@ -593,10 +822,46 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
               >
                 <Star className="w-3.5 h-3.5" />
               </button>
+              {onReassignQuestionTopic && (
+                <button
+                  type="button"
+                  data-testid="quiz-reassign-topic-btn"
+                  onClick={() => {
+                    setConfirmInvalidId(null);
+                    setReassignQuestionId(reassignQuestionId === q.id ? null : q.id);
+                  }}
+                  aria-label="Cambiar tema de esta pregunta"
+                  title="Reportar que esta pregunta pertenece a otro tema o bloque"
+                  className={`min-h-[34px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    reassignQuestionId === q.id
+                      ? 'bg-sky-400 border-sky-300 text-slate-950'
+                      : 'bg-sky-500/10 border-sky-400/40 text-sky-300 hover:bg-sky-500/20'
+                  }`}
+                >
+                  <FolderInput className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Cambiar tema</span>
+                </button>
+              )}
+              {onEditQuestion && (
+                <button
+                  type="button"
+                  data-testid="quiz-edit-question-btn"
+                  onClick={() => onEditQuestion(q)}
+                  aria-label="Editar esta pregunta"
+                  title="Editar enunciado, opciones, respuesta correcta o tema"
+                  className="min-h-[34px] px-2.5 rounded-lg border border-sky-400/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Editar</span>
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="quiz-exclude-defective-btn"
-                onClick={() => setConfirmInvalidId(confirmInvalidId === q.id ? null : q.id)}
+                onClick={() => {
+                  setReassignQuestionId(null);
+                  setConfirmInvalidId(confirmInvalidId === q.id ? null : q.id);
+                }}
                 aria-label="Descartar pregunta defectuosa"
                 title="Descartar pregunta defectuosa (no volverá a salir en tests ni PDFs)"
                 className={`min-h-[34px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
@@ -610,6 +875,19 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
               </button>
             </div>
           </div>
+
+          {reassignQuestionId === q.id && onReassignQuestionTopic && (
+            <InlineTopicReassignPanel
+              key={`${q.id}_${q.bloque}_${q.tema ?? 'null'}`}
+              question={q}
+              quiz={quiz}
+              onCancel={() => setReassignQuestionId(null)}
+              onConfirm={async (target, removeIfOutOfScope) => {
+                await onReassignQuestionTopic(q, target, { removeIfOutOfScope });
+                setReassignQuestionId(null);
+              }}
+            />
+          )}
 
           {confirmInvalidId === q.id && (
             <div

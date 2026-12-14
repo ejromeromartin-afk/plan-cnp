@@ -1,8 +1,12 @@
 import type { PsicoHistoryRecord } from '../data/psicosData';
-import type { StudyHistoryRecord } from '../types/study';
+import type { StudyHistoryRecord, StudyQuestion } from '../types/study';
 import type { BodyStatus, BodyWeightEntry, WorkoutLog } from '../types/training';
 import type { RaulLineChartPoint, RaulReportCardData } from './raulReportCard';
 import type { ScheduleAdherenceMetrics } from './scheduleMetrics';
+import {
+  formatCompactAnswersForWhatsApp,
+  type StudyQuizShareDetail,
+} from './studyQuizReportPdf';
 import { formatClock, formatPace } from './trainingMath';
 
 export interface WhatsAppSharePayload {
@@ -19,6 +23,8 @@ export interface WhatsAppSharePayload {
   message: string;
   whatsappUrl: string;
   chartCard: RaulReportCardData;
+  /** Full test questions + user's answers + duda flags to attach as PDF for Raúl */
+  studyQuizDetail?: StudyQuizShareDetail;
 }
 
 export function buildWhatsAppUrl(message: string): string {
@@ -29,6 +35,21 @@ function formatBodyStatusEs(status: BodyStatus): string {
   if (status === 'pain') return 'DOLOR';
   if (status === 'caution') return 'Molestia leve';
   return 'OK';
+}
+
+export interface StudyWhatsAppExtras {
+  wrongTopicsSummary?: Array<{ tema: number; count: number; title?: string }>;
+  questions?: StudyQuestion[];
+  answers?: Array<number | null>;
+  dudas?: boolean[];
+}
+
+function formatDurationMinSecEs(totalSec: number): string {
+  const safe = Math.max(0, Math.round(totalSec));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  if (mins === 0) return `${secs}s`;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
 export function formatWorkoutWhatsAppMessage(
@@ -48,28 +69,53 @@ export function formatWorkoutWhatsAppMessage(
     | 'lumbarStatus'
     | 'notes'
     | 'estimatedKcalBurn'
-  >,
+  > &
+    Partial<
+      Pick<
+        WorkoutLog,
+        'location' | 'cadenceSpm' | 'avgHr' | 'splits' | 'sensations' | 'source'
+      >
+    >,
   coachUrl?: string
 ): WhatsAppSharePayload {
   const isRun = log.modality === 'run';
   const isStrength = log.modality === 'strength';
   const paceStr = log.avgPaceSecPerKm > 0 ? formatPace(log.avgPaceSecPerKm) : '—';
+  const kcal =
+    log.estimatedKcalBurn || Math.round(log.durationMin * (isRun ? 9 : isStrength ? 6 : 4));
 
   const lines: string[] = [
     `Hola Raúl, acabo de completar el entrenamiento de hoy (${log.date}):`,
-    `• Sesión: ${log.title}`,
+    `• Sesión: ${log.title}${log.location?.trim() ? ` (${log.location.trim()})` : ''}`,
   ];
 
   if (isRun) {
     lines.push(
-      `• Carrera: ${log.distanceKm.toFixed(2)} km · Ritmo medio ${paceStr} · ${log.durationMin} min`
+      `• Carrera: ${log.distanceKm.toFixed(2)} km · Ritmo medio ${paceStr} · Duración ${log.durationMin} min · Gasto est. ${kcal} kcal`
     );
+    const runExtraMetrics: string[] = [];
+    if (log.avgHr && log.avgHr > 0) runExtraMetrics.push(`FC media ${log.avgHr} ppm`);
+    if (log.cadenceSpm && log.cadenceSpm > 0) {
+      runExtraMetrics.push(`Cadencia ${log.cadenceSpm} spm`);
+    }
+    if (log.totalSets > 0) runExtraMetrics.push(`${log.totalSets} series/bloques`);
+    if (runExtraMetrics.length > 0) {
+      lines.push(`• Métricas carrera: ${runExtraMetrics.join(' · ')}`);
+    }
+    const cleanSplits = (log.splits || []).map((s) => s.trim()).filter(Boolean);
+    if (cleanSplits.length > 0) {
+      lines.push(`• Parciales: ${cleanSplits.slice(0, 12).join(' | ')}`);
+    }
   } else if (isStrength) {
     lines.push(
-      `• Fuerza: ${log.durationMin} min · ${log.totalSets} series · ${log.pullupsTotal} dominadas`
+      `• Fuerza: ${log.durationMin} min · ${log.totalSets} series · ${log.pullupsTotal} dominadas · Gasto est. ${kcal} kcal`
     );
+    const cleanSplits = (log.splits || []).map((s) => s.trim()).filter(Boolean);
+    if (cleanSplits.length > 0) {
+      lines.push(`• Ejercicios / series: ${cleanSplits.slice(0, 10).join(' · ')}`);
+    }
   } else {
-    lines.push(`• Recuperación activa: ${log.durationMin} min`);
+    lines.push(`• Recuperación activa: ${log.durationMin} min · Gasto est. ${kcal} kcal`);
   }
 
   lines.push(
@@ -78,8 +124,13 @@ export function formatWorkoutWhatsAppMessage(
     )} · Zona lumbar: ${formatBodyStatusEs(log.lumbarStatus)}`
   );
 
+  const cleanSensations = (log.sensations || []).map((s) => s.trim()).filter(Boolean);
+  if (cleanSensations.length > 0) {
+    lines.push(`• Etiquetas: ${cleanSensations.join(', ')}`);
+  }
+
   if (log.notes.trim()) {
-    lines.push(`• Notas: ${log.notes.trim().slice(0, 180)}`);
+    lines.push(`• Detalles / notas: ${log.notes.trim().slice(0, 600)}`);
   }
   if (coachUrl) {
     lines.push(`Panel en vivo: ${coachUrl}`);
@@ -92,7 +143,9 @@ export function formatWorkoutWhatsAppMessage(
     kind: 'workout',
     badge: isRun ? 'Carrera completada' : isStrength ? 'Fuerza completada' : 'Recuperación',
     title: log.title,
-    subtitle: `${log.durationMin} min · Esfuerzo RPE ${log.effortRpe}/10`,
+    subtitle: `${log.durationMin} min · Esfuerzo RPE ${log.effortRpe}/10${
+      log.location?.trim() ? ` · ${log.location.trim()}` : ''
+    }`,
     dateLabel: log.date,
     athleteName,
     accent: isRun ? 'emerald' : 'sky',
@@ -114,10 +167,19 @@ export function formatWorkoutWhatsAppMessage(
       ? [
           { label: 'Distancia', value: `${log.distanceKm.toFixed(2)} km`, tone: 'emerald' },
           { label: 'Ritmo medio', value: paceStr, tone: 'sky' },
-          { label: 'Duración', value: `${log.durationMin} min`, tone: 'slate' },
+          {
+            label: log.avgHr && log.avgHr > 0 ? 'FC / Duración' : 'Duración',
+            value:
+              log.avgHr && log.avgHr > 0
+                ? `${log.avgHr} ppm`
+                : `${log.durationMin} min`,
+            sub: log.avgHr && log.avgHr > 0 ? `${log.durationMin} min` : undefined,
+            tone: 'slate',
+          },
           {
             label: 'Gasto est.',
-            value: `${log.estimatedKcalBurn || Math.round(log.durationMin * 9)} kcal`,
+            value: `${kcal} kcal`,
+            sub: log.cadenceSpm && log.cadenceSpm > 0 ? `${log.cadenceSpm} spm` : undefined,
             tone: 'amber',
           },
         ]
@@ -127,7 +189,7 @@ export function formatWorkoutWhatsAppMessage(
           { label: 'Duración', value: `${log.durationMin} min`, tone: 'slate' },
           {
             label: 'Gasto est.',
-            value: `${log.estimatedKcalBurn || Math.round(log.durationMin * 6)} kcal`,
+            value: `${kcal} kcal`,
             tone: 'amber',
           },
         ],
@@ -184,44 +246,153 @@ export function formatStudyWhatsAppMessage(
   rec: Pick<
     StudyHistoryRecord,
     'label' | 'mode' | 'score' | 'correct' | 'wrong' | 'blank' | 'total' | 'date'
-  >,
+  > &
+    Partial<
+      Pick<
+        StudyHistoryRecord,
+        'timeSpent' | 'dudaCount' | 'dudaRight' | 'dudaWrong' | 'scoreNoDudas' | 'blockStats'
+      >
+    >,
   _cutoff = 5,
-  coachUrl?: string
+  coachUrl?: string,
+  extras?: StudyWhatsAppExtras
 ): WhatsAppSharePayload {
   const isStrong = rec.score >= 5;
   const dateShort = rec.date.slice(0, 10);
   const accPct = rec.total > 0 ? Math.round((rec.correct / rec.total) * 100) : 0;
+  const answered = rec.correct + rec.wrong;
+  const precisionPct = answered > 0 ? Math.round((rec.correct / answered) * 100) : 0;
+  const timeTxt =
+    typeof rec.timeSpent === 'number' && rec.timeSpent > 0
+      ? formatDurationMinSecEs(rec.timeSpent)
+      : null;
 
   const lines = [
     `Hola Raúl, acabo de terminar un test de estudio (${dateShort}):`,
-    `• Prueba: ${rec.label} (${rec.mode === 'simulacro' ? 'Simulacro oficial' : 'Estudio'})`,
-    `• Nota: ${rec.score.toFixed(2)} / 10`,
-    `• Desglose: ${rec.correct} aciertos · ${rec.wrong} fallos · ${rec.blank} en blanco (${accPct}% acierto)`,
+    `• Prueba: ${rec.label} (${rec.mode === 'simulacro' ? 'Simulacro oficial' : 'Modo Estudio'})`,
+    `• Nota neta: ${rec.score.toFixed(2)} / 10${timeTxt ? ` · Tiempo: ${timeTxt}` : ''}`,
+    `• Desglose (${rec.total} preg.): ${rec.correct} aciertos · ${rec.wrong} fallos (−0,5) · ${rec.blank} en blanco`,
+    `• Precisión: ${precisionPct}% sobre respondidas (${accPct}% sobre el total)`,
   ];
+
+  if (typeof rec.dudaCount === 'number' && rec.dudaCount > 0) {
+    const dudaRight = rec.dudaRight ?? 0;
+    const dudaWrong = rec.dudaWrong ?? 0;
+    const scoreNoDudas = rec.scoreNoDudas ?? rec.score;
+    const delta = Number((rec.score - scoreNoDudas).toFixed(2));
+    lines.push(
+      `• Dudosas (${rec.dudaCount}): ${dudaRight} acertadas · ${dudaWrong} falladas · Nota sin arriesgar: ${scoreNoDudas.toFixed(
+        2
+      )} (${delta >= 0 ? `+${delta.toFixed(2)}` : delta.toFixed(2)} pts)`
+    );
+  } else if (rec.dudaCount === 0) {
+    lines.push('• Dudosas: 0 marcadas');
+  }
+
+  if (rec.blockStats) {
+    const activeBlocks = (['A', 'B', 'C'] as const)
+      .map((blk) => {
+        const st = rec.blockStats?.[blk];
+        if (!st || st.t === 0) return null;
+        const pct = Math.round((st.c / st.t) * 100);
+        return `B${blk}: ${st.c}/${st.t} (${st.w}F, ${st.b}B · ${pct}%)`;
+      })
+      .filter((x): x is string => Boolean(x));
+    if (activeBlocks.length > 0) {
+      lines.push(`• Bloques BOE: ${activeBlocks.join(' | ')}`);
+    }
+  }
+
+  if (extras?.wrongTopicsSummary && extras.wrongTopicsSummary.length > 0) {
+    const topicsStr = extras.wrongTopicsSummary
+      .slice(0, 6)
+      .map((item) => `T${item.tema} (${item.count}F)`)
+      .join(', ');
+    lines.push(`• Temas con fallos: ${topicsStr}`);
+  }
+
+  let studyQuizDetail: StudyQuizShareDetail | undefined;
+  if (extras?.questions && extras.questions.length > 0 && extras.answers) {
+    const dudasArr = extras.dudas || extras.questions.map(() => false);
+    const compactAnswers = formatCompactAnswersForWhatsApp(
+      extras.questions,
+      extras.answers,
+      dudasArr,
+      50
+    );
+    if (compactAnswers) {
+      lines.push(`• Respuestas (${extras.questions.length} preg.): ${compactAnswers}`);
+    }
+    lines.push('• Adjunto PDF completo del test con todas las preguntas y mis respuestas.');
+    studyQuizDetail = {
+      athleteName,
+      record: {
+        date: rec.date,
+        label: rec.label,
+        mode: rec.mode,
+        total: rec.total,
+        correct: rec.correct,
+        wrong: rec.wrong,
+        blank: rec.blank,
+        score: rec.score,
+        scoreNoDudas: rec.scoreNoDudas ?? rec.score,
+        dudaCount: rec.dudaCount ?? 0,
+        dudaRight: rec.dudaRight ?? 0,
+        dudaWrong: rec.dudaWrong ?? 0,
+        timeSpent: rec.timeSpent ?? 0,
+        blockStats: rec.blockStats ?? {
+          A: { c: 0, w: 0, b: 0, t: 0 },
+          B: { c: 0, w: 0, b: 0, t: 0 },
+          C: { c: 0, w: 0, b: 0, t: 0 },
+        },
+      },
+      questions: extras.questions,
+      answers: extras.answers,
+      dudas: dudasArr,
+    };
+  }
+
   if (coachUrl) {
     lines.push(`Panel en vivo: ${coachUrl}`);
   }
   const message = lines.join('\n');
 
+  const subtitleParts = [`${rec.total} preguntas`, 'Escala 0–10'];
+  if (timeTxt) subtitleParts.push(`Tiempo ${timeTxt}`);
+  if (typeof rec.dudaCount === 'number' && rec.dudaCount > 0) {
+    subtitleParts.push(`${rec.dudaCount} dudosas`);
+  }
+
   const chartCard: RaulReportCardData = {
     kind: 'study',
     badge: rec.mode === 'simulacro' ? 'Simulacro CNP' : 'Test de Estudio',
     title: rec.label,
-    subtitle: `${rec.total} preguntas · Escala 0–10`,
+    subtitle: subtitleParts.join(' · '),
     dateLabel: dateShort,
     athleteName,
     accent: isStrong ? 'emerald' : 'amber',
     headlineValue: rec.score.toFixed(2),
     headlineLabel: 'NOTA / 10',
     statusTag: {
-      text: `${rec.score.toFixed(2)} / 10 · ${accPct}% ACIERTO`,
+      text: `${rec.score.toFixed(2)} / 10 · ${precisionPct}% PRECISIÓN`,
       tone: isStrong ? 'emerald' : 'amber',
     },
     metrics: [
       { label: 'Nota neta', value: `${rec.score.toFixed(2)}`, sub: 'sobre 10', tone: isStrong ? 'emerald' : 'amber' },
       { label: 'Aciertos', value: `${rec.correct}/${rec.total}`, sub: `${accPct}%`, tone: 'emerald' },
       { label: 'Fallos', value: `${rec.wrong}`, sub: 'penalizan 0,50', tone: rec.wrong > 0 ? 'rose' : 'slate' },
-      { label: 'En blanco', value: `${rec.blank}`, sub: 'sin penalizar', tone: 'slate' },
+      {
+        label: typeof rec.dudaCount === 'number' && rec.dudaCount > 0 ? 'Dudosas' : 'En blanco',
+        value:
+          typeof rec.dudaCount === 'number' && rec.dudaCount > 0
+            ? `${rec.dudaCount}`
+            : `${rec.blank}`,
+        sub:
+          typeof rec.dudaCount === 'number' && rec.dudaCount > 0
+            ? `${rec.dudaRight ?? 0} ok · ${rec.dudaWrong ?? 0}F · ${rec.blank}B`
+            : 'sin penalizar',
+        tone: typeof rec.dudaCount === 'number' && rec.dudaCount > 0 ? 'amber' : 'slate',
+      },
     ],
     bars: [
       {
@@ -245,17 +416,34 @@ export function formatStudyWhatsAppMessage(
         valueLabel: `${rec.wrong}`,
         tone: 'rose',
       },
+      ...(typeof rec.dudaCount === 'number' && rec.dudaCount > 0
+        ? [
+            {
+              label: 'Dudosas (Clic Crítico)',
+              value: rec.dudaRight ?? 0,
+              max: Math.max(1, rec.dudaCount),
+              valueLabel: `${rec.dudaRight ?? 0}/${rec.dudaCount} ok`,
+              tone: 'amber' as const,
+            },
+          ]
+        : []),
     ],
-    footerNote: 'Escala 0–10 · Plan CNP para Raúl',
+    footerNote:
+      typeof rec.dudaCount === 'number' && rec.dudaCount > 0
+        ? `Sin dudosas: ${(rec.scoreNoDudas ?? rec.score).toFixed(2)} · Plan CNP para Raúl`
+        : 'Escala 0–10 · Plan CNP para Raúl',
     fileName: `test-estudio-raul-${dateShort}.png`,
   };
 
   return {
     kind: 'study',
-    title: 'Enviar resultado de estudio a Raúl',
+    title: studyQuizDetail
+      ? 'Enviar test con respuestas a Raúl'
+      : 'Enviar resultado de estudio a Raúl',
     message,
     whatsappUrl: buildWhatsAppUrl(message),
     chartCard,
+    studyQuizDetail,
   };
 }
 
@@ -330,11 +518,15 @@ export function formatPsicoWhatsAppMessage(
   const timeTxt = `${mins}m ${String(secs).padStart(2, '0')}s`;
   const accPct = rec.total > 0 ? Math.round((rec.correct / rec.total) * 100) : 0;
 
+  const answered = rec.correct + rec.wrong;
+  const precisionPct = answered > 0 ? Math.round((rec.correct / answered) * 100) : 0;
+
   const lines = [
     `Hola Raúl, acabo de terminar un psicotécnico (${dateShort}):`,
     `• Prueba: ${rec.label}`,
-    `• Nota: ${rec.score.toFixed(2)} / 10`,
-    `• Desglose: ${rec.correct}/${rec.total} aciertos · ${rec.wrong} fallos · ${rec.blank} blancos · Tiempo ${timeTxt}`,
+    `• Nota neta: ${rec.score.toFixed(2)} / 10 · Tiempo: ${timeTxt}`,
+    `• Desglose (${rec.total} preg.): ${rec.correct} aciertos · ${rec.wrong} fallos (−0,33) · ${rec.blank} en blanco`,
+    `• Precisión: ${precisionPct}% sobre respondidas (${accPct}% sobre el total)`,
   ];
   if (coachUrl) {
     lines.push(`Panel en vivo: ${coachUrl}`);

@@ -486,11 +486,35 @@ export const FocusWorkoutModal: React.FC<FocusWorkoutModalProps> = ({
               lastWeightKg: Number(last.weight) || 0,
               lastReps: Number(last.reps) || 0,
             });
+            const cleanTitle = st.title.replace(/^\d+\.º\s*/, '');
             if (st.isPullup) {
               const sumReps = done.reduce((acc, r) => acc + (Number(r.reps) || 0), 0);
               totalPullups += sumReps;
-              notesParts.push(`${st.title.replace(/^\d+\.º\s*/, '')}: ${sumReps} reps`);
+              notesParts.push(`${cleanTitle}: ${done.map((r) => r.reps).join('-')} (${sumReps} reps)`);
+            } else {
+              const maxW = Math.max(...done.map((r) => Number(r.weight) || 0));
+              const repsList = done.map((r) => Number(r.reps) || 0).filter((n) => n > 0);
+              const detail =
+                maxW > 0
+                  ? `${done.length}s @ ${maxW} kg`
+                  : repsList.length > 0
+                  ? `${done.length}s (${repsList.join('-')} reps)`
+                  : `${done.length} series`;
+              notesParts.push(`${cleanTitle}: ${detail}`);
             }
+          }
+        } else if (st.type === 'circuit') {
+          const cMap = activeStrengthSession.circuit[st.id] || {};
+          const rounds = st.rounds || 3;
+          const items = st.items || [];
+          let completedRounds = 0;
+          for (let r = 0; r < rounds; r++) {
+            if (items.length > 0 && items.every((_, i) => cMap[`${r}_${i}`])) {
+              completedRounds += 1;
+            }
+          }
+          if (completedRounds > 0) {
+            notesParts.push(`Circuito: ${completedRounds}/${rounds} vueltas`);
           }
         }
       });

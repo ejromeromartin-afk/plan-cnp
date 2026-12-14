@@ -128,6 +128,9 @@ export interface ActiveStudyQuiz {
   idx: number;
   mode: StudyMode;
   label: string;
+  scope?: StudyScope;
+  targetBloque?: StudyBlockId;
+  targetTemas?: number[];
   startTime: number;
   timeLimitSec: number;
   timeLeftSec: number;

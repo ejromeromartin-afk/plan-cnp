@@ -94,6 +94,11 @@ import {
 import type { AutoBankReauditController } from '../hooks/useAutoBankReaudit';
 import type { AddSingleQuestionInput } from '../hooks/useStudyStore';
 import {
+  applyQuestionTopicMove,
+  applyQuestionUpdateToActiveQuiz,
+  formatQuestionDestinationLabel,
+} from '../utils/quizQuestionReassign';
+import {
   buildStudyQuizQuestions,
   evaluateStudyQuiz,
   removeQuestionFromActiveQuiz,
@@ -104,7 +109,10 @@ import {
   type TopicTouchMap,
   type TopicTouchSource,
 } from '../utils/forgettingCurve';
-import { resolveTodayStudyPlan } from '../utils/todayStudyPlan';
+import {
+  resolveActiveTodayTopic,
+  resolveTodayStudyPlan,
+} from '../utils/todayStudyPlan';
 import { getDayKeyFromDate, getTodayISO } from '../utils/trainingMath';
 import { StudyBankView } from './StudyBankView';
 import { StudyDriveBankPickerModal } from './StudyDriveBankPickerModal';
@@ -143,6 +151,11 @@ interface StudyWorkspaceProps {
     source: TopicTouchSource,
     accuracy?: number
   ) => void;
+  onRegisterHistoricalTopics?: (params: {
+    topicNums: number[];
+    studiedDateIso: string;
+    reviewsCount: number;
+  }) => void;
   onToggleTopicRead: (temaNum: number, source?: TopicTouchSource) => boolean;
   onSaveDriveTemarioIndex: (index: DriveTemarioIndex | null) => void;
   driveSyncNonce: number;
@@ -153,6 +166,15 @@ interface StudyWorkspaceProps {
   onToggleFav: (id: string) => void;
   onMarkDominated: (id: string) => void;
   onRecordQuizCompletion: (params: {
+    record: StudyHistoryRecord;
+    wrongIds: string[];
+    correctIds: string[];
+    wrongTopicsSummary?: Array<{ tema: number; count: number; title?: string }>;
+    questions?: StudyQuestion[];
+    answers?: Array<number | null>;
+    dudas?: boolean[];
+  }) => Promise<void>;
+  onUpdateQuizCompletionRecord?: (params: {
     record: StudyHistoryRecord;
     wrongIds: string[];
     correctIds: string[];
@@ -207,6 +229,15 @@ interface StudyWorkspaceProps {
   onMarkDriveFileProcessed: (fileId: string, addedCount: number) => void;
   onConnectGoogleDrive: (forceConsent?: boolean) => Promise<string | null>;
   onShareTopicRead?: (temaNum: number, temaTitle: string) => void;
+  onShareCompletedQuiz?: (params: {
+    record: StudyHistoryRecord;
+    wrongTopicsSummary?: Array<{ tema: number; count: number; title?: string }>;
+    questions: StudyQuestion[];
+    answers: Array<number | null>;
+    dudas: boolean[];
+  }) => void;
+  pendingRaulTopicNum?: number | null;
+  raulTopicSentEvent?: { temaNum: number; nonce: number } | null;
   onSharePsicoResult?: (record: PsicoHistoryRecord) => void;
   pendingExamDrafts?: ExternalExamDraft[];
   updatingDraftId?: string | null;
@@ -229,6 +260,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   customTopics,
   topicTouchMap,
   onRecordTopicTouches,
+  onRegisterHistoricalTopics,
   onToggleTopicRead,
   onSaveDriveTemarioIndex,
   driveSyncNonce,
@@ -239,6 +271,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   onToggleFav,
   onMarkDominated,
   onRecordQuizCompletion,
+  onUpdateQuizCompletionRecord,
   onAddSingleQuestion,
   onAddGeneratedQuestionsBatch,
   onImportUniversalText,
@@ -262,6 +295,9 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   onMarkDriveFileProcessed,
   onConnectGoogleDrive,
   onShareTopicRead,
+  onShareCompletedQuiz,
+  pendingRaulTopicNum = null,
+  raulTopicSentEvent = null,
   onSharePsicoResult,
   pendingExamDrafts = [],
   updatingDraftId = null,
@@ -472,6 +508,50 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
     [todayStudyPlan.topicsForToday, isTemaRead]
   );
 
+  const [manualTodayTopicNum, setManualTodayTopicNum] = useState<number | null>(null);
+  const [localHoldTopicNum, setLocalHoldTopicNum] = useState<number | null>(null);
+  const lastHandledRaulEventNonceRef = useRef<number>(0);
+
+  const activeTodayState = useMemo(
+    () =>
+      resolveActiveTodayTopic({
+        topicsForToday: todayStudyPlan.topicsForToday,
+        readTopics: studyState.readTopics,
+        holdTopicNum: pendingRaulTopicNum ?? localHoldTopicNum,
+        manualTopicNum: manualTodayTopicNum,
+      }),
+    [
+      todayStudyPlan.topicsForToday,
+      studyState.readTopics,
+      pendingRaulTopicNum,
+      localHoldTopicNum,
+      manualTodayTopicNum,
+    ]
+  );
+  const activeTodayTopic = activeTodayState.activeTopic;
+
+  useEffect(() => {
+    if (!raulTopicSentEvent) return;
+    if (raulTopicSentEvent.nonce <= lastHandledRaulEventNonceRef.current) return;
+    lastHandledRaulEventNonceRef.current = raulTopicSentEvent.nonce;
+
+    setLocalHoldTopicNum(null);
+    setManualTodayTopicNum(null);
+
+    if (todayStudyPlan.topicsForToday.length > 1) {
+      const nextUnread = todayStudyPlan.topicsForToday.find(
+        (t) => t.num !== raulTopicSentEvent.temaNum && !isTemaRead(t.num)
+      );
+      if (nextUnread) {
+        onToast(`Siguiente tema de hoy: Tema ${nextUnread.num} · ${nextUnread.titulo}`);
+      } else {
+        onToast(
+          `¡Todos los temas de hoy (${todayStudyPlan.topicsForToday.length}/${todayStudyPlan.topicsForToday.length}) completados!`
+        );
+      }
+    }
+  }, [raulTopicSentEvent, todayStudyPlan.topicsForToday, isTemaRead, onToast]);
+
   const handleToggleTopicReadUi = useCallback(
     (
       temaNum: number,
@@ -482,6 +562,10 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
       const nowRead = onToggleTopicRead(temaNum, source);
       if (nowRead) {
         if (opts?.shareWithRaul) {
+          if (todayStudyPlan.topicsForToday.length > 1) {
+            setLocalHoldTopicNum(temaNum);
+            setManualTodayTopicNum(null);
+          }
           onShareTopicRead?.(temaNum, temaTitle);
         }
         onToast(`Tema ${temaNum} marcado como leído y añadido a la Curva del Olvido`);
@@ -489,10 +573,32 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
           setViewingPdf(null);
         }
       } else {
+        setLocalHoldTopicNum((prev) => (prev === temaNum ? null : prev));
         onToast(`Tema ${temaNum} desmarcado como leído`);
       }
     },
-    [onToggleTopicRead, onShareTopicRead, onToast]
+    [onToggleTopicRead, onShareTopicRead, onToast, todayStudyPlan.topicsForToday.length]
+  );
+
+  const handleRegisterHistoricalTopicsUi = useCallback(
+    (params: { topicNums: number[]; studiedDateIso: string; reviewsCount: number }) => {
+      if (params.topicNums.length === 0) return;
+      if (onRegisterHistoricalTopics) {
+        onRegisterHistoricalTopics(params);
+      } else {
+        onRecordTopicTouches(params.topicNums, 'manual', 0.85);
+      }
+      if (params.topicNums.length === 1) {
+        onToast(
+          `Tema ${params.topicNums[0]} registrado en la Curva del Olvido (${params.studiedDateIso})`
+        );
+      } else {
+        onToast(
+          `${params.topicNums.length} temas registrados en la Curva del Olvido (${params.studiedDateIso})`
+        );
+      }
+    },
+    [onRegisterHistoricalTopics, onRecordTopicTouches, onToast]
   );
 
   const refreshDrivePdfs = useCallback(
@@ -1556,6 +1662,27 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   };
 
   // Live countdown timer when quiz is active and timed
+  const buildWrongTopicsSummary = useCallback(
+    (
+      questions: StudyQuestion[],
+      answers: Array<number | null>
+    ): Array<{ tema: number; count: number }> | undefined => {
+      const wrongByTema = new Map<number, number>();
+      questions.forEach((q, idx) => {
+        const ans = answers[idx];
+        if (ans === null || q.tema === null) return;
+        if (ans !== getCorrectOptionIndex(q.opciones)) {
+          wrongByTema.set(q.tema, (wrongByTema.get(q.tema) || 0) + 1);
+        }
+      });
+      if (wrongByTema.size === 0) return undefined;
+      return Array.from(wrongByTema.entries())
+        .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0] - b[0]))
+        .map(([tema, count]) => ({ tema, count }));
+    },
+    []
+  );
+
   useEffect(() => {
     if (!activeQuiz || activeQuiz.finished || activeQuiz.timeLimitSec <= 0) return;
     const id = window.setInterval(() => {
@@ -1572,14 +1699,21 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             mode: prev.mode,
             timeSpentSec: elapsed,
           });
-          void onRecordQuizCompletion(evaluated);
+          const wrongTopicsSummary = buildWrongTopicsSummary(prev.questions, prev.answers);
+          void onRecordQuizCompletion({
+            ...evaluated,
+            wrongTopicsSummary,
+            questions: prev.questions,
+            answers: prev.answers,
+            dudas: prev.dudas,
+          });
           return { ...prev, timeLeftSec: 0, finished: true, result: evaluated.record };
         }
         return { ...prev, timeLeftSec: prev.timeLeftSec - 1 };
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [activeQuiz, onRecordQuizCompletion]);
+  }, [activeQuiz, onRecordQuizCompletion, buildWrongTopicsSummary]);
 
   const counts = useMemo(() => {
     const wrongCount = allQuestions.filter((q) => Boolean(studyState.wrongMap[q.id])).length;
@@ -1608,6 +1742,9 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
       idx: 0,
       mode: cfg.mode,
       label,
+      scope: cfg.scope,
+      targetBloque: cfg.scope === 'bloque' ? cfg.bloque : undefined,
+      targetTemas: cfg.scope === 'temas' ? [...cfg.temas] : undefined,
       startTime: Date.now(),
       timeLimitSec,
       timeLeftSec: timeLimitSec,
@@ -1648,8 +1785,15 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
       mode: activeQuiz.mode,
       timeSpentSec: elapsed,
     });
+    const wrongTopicsSummary = buildWrongTopicsSummary(activeQuiz.questions, activeQuiz.answers);
     recordQuizTopicTouches(activeQuiz);
-    void onRecordQuizCompletion(evaluated);
+    void onRecordQuizCompletion({
+      ...evaluated,
+      wrongTopicsSummary,
+      questions: activeQuiz.questions,
+      answers: activeQuiz.answers,
+      dudas: activeQuiz.dudas,
+    });
     setActiveQuiz((prev) =>
       prev ? { ...prev, finished: true, result: evaluated.record } : null
     );
@@ -1778,6 +1922,21 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             setActiveQuiz((prev) => (prev ? { ...prev, idx } : null));
           }}
           onFinishQuiz={handleFinishQuiz}
+          onShareToRaul={
+            activeQuiz.finished && activeQuiz.result && onShareCompletedQuiz
+              ? () =>
+                  onShareCompletedQuiz({
+                    record: activeQuiz.result!,
+                    wrongTopicsSummary: buildWrongTopicsSummary(
+                      activeQuiz.questions,
+                      activeQuiz.answers
+                    ),
+                    questions: activeQuiz.questions,
+                    answers: activeQuiz.answers,
+                    dudas: activeQuiz.dudas,
+                  })
+              : undefined
+          }
           onExitQuiz={() => {
             setEditingQuizQuestion(null);
             setActiveQuiz(null);
@@ -1787,20 +1946,49 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             onToast('Fallo marcado como dominado');
           }}
           onEditQuestion={(q) => setEditingQuizQuestion(q)}
+          onReassignQuestionTopic={async (question, target, options) => {
+            const moved = applyQuestionTopicMove(question, target);
+            const res = await onUpdateQuestion(moved);
+            if (!res.ok) {
+              onToast(res.errorMessage || 'No se pudo mover la pregunta de tema');
+              return;
+            }
+            const currentQuiz = activeQuiz;
+            const outcome = currentQuiz
+              ? applyQuestionUpdateToActiveQuiz(currentQuiz, moved, {
+                  removeIfOutOfScope: options.removeIfOutOfScope,
+                })
+              : null;
+            if (outcome) {
+              setActiveQuiz(outcome.nextQuiz);
+              if (outcome.recalculatedEval && onUpdateQuizCompletionRecord) {
+                void onUpdateQuizCompletionRecord(outcome.recalculatedEval);
+              }
+            }
+            const destLabel = formatQuestionDestinationLabel(moved.bloque, moved.tema);
+            if (outcome?.removedFromQuiz) {
+              onToast(
+                outcome.nextQuiz
+                  ? `Pregunta movida a ${destLabel} y retirada de este test`
+                  : `Pregunta movida a ${destLabel} (era la última pregunta de este test)`
+              );
+            } else {
+              onToast(`Pregunta movida a ${destLabel} y guardada en el banco`);
+            }
+          }}
           onReportInvalidQuestion={async (question) => {
             if (onExcludeQuestion) {
               await onExcludeQuestion(question);
             } else {
               await onDeleteQuestion(question);
             }
-            setActiveQuiz((prev) => {
-              if (!prev) return null;
-              const updated = removeQuestionFromActiveQuiz(prev, question.id);
+            const currentQuiz = activeQuiz;
+            if (currentQuiz) {
+              const updated = removeQuestionFromActiveQuiz(currentQuiz, question.id);
               if (!updated) {
-                return null;
-              }
-              if (updated.finished) {
-                const recalculated = evaluateStudyQuiz({
+                setActiveQuiz(null);
+              } else if (updated.finished) {
+                const evaluated = evaluateStudyQuiz({
                   questions: updated.questions,
                   answers: updated.answers,
                   dudas: updated.dudas,
@@ -1808,10 +1996,23 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                   mode: updated.mode,
                   timeSpentSec: updated.result?.timeSpent ?? 0,
                 });
-                return { ...updated, result: recalculated.record };
+                const preservedRecord: StudyHistoryRecord = {
+                  ...evaluated.record,
+                  id: updated.result?.id ?? evaluated.record.id,
+                  date: updated.result?.date ?? evaluated.record.date,
+                };
+                setActiveQuiz({ ...updated, result: preservedRecord });
+                if (onUpdateQuizCompletionRecord) {
+                  void onUpdateQuizCompletionRecord({
+                    record: preservedRecord,
+                    wrongIds: evaluated.wrongIds,
+                    correctIds: evaluated.correctIds,
+                  });
+                }
+              } else {
+                setActiveQuiz(updated);
               }
-              return updated;
-            });
+            }
             onToast(
               onExcludeQuestion
                 ? 'Pregunta descartada como defectuosa (no volverá a salir en tests ni PDFs)'
@@ -1833,6 +2034,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               idx: 0,
               mode: 'estudio',
               label: `Repaso fallos (${failedQs.length} preg.)`,
+              scope: 'fallos',
               startTime: Date.now(),
               timeLimitSec: 0,
               timeLeftSec: 0,
@@ -1846,29 +2048,35 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             onSave={async (updated) => {
               const res = await onUpdateQuestion(updated);
               if (res.ok) {
-                setActiveQuiz((prev) => {
-                  if (!prev) return null;
-                  const nextQuestions = prev.questions.map((item) =>
-                    item.id === updated.id ? updated : item
-                  );
-                  if (prev.finished) {
-                    const recalculated = evaluateStudyQuiz({
-                      questions: nextQuestions,
-                      answers: prev.answers,
-                      dudas: prev.dudas,
-                      label: prev.label,
-                      mode: prev.mode,
-                      timeSpentSec: prev.result?.timeSpent ?? 0,
-                    });
-                    return { ...prev, questions: nextQuestions, result: recalculated.record };
+                const currentQuiz = activeQuiz;
+                const topicChanged =
+                  editingQuizQuestion.bloque !== updated.bloque ||
+                  editingQuizQuestion.tema !== updated.tema;
+                const outcome = currentQuiz
+                  ? applyQuestionUpdateToActiveQuiz(currentQuiz, updated, {
+                      removeIfOutOfScope: topicChanged,
+                    })
+                  : null;
+                if (outcome) {
+                  setActiveQuiz(outcome.nextQuiz);
+                  if (outcome.recalculatedEval && onUpdateQuizCompletionRecord) {
+                    void onUpdateQuizCompletionRecord(outcome.recalculatedEval);
                   }
-                  return { ...prev, questions: nextQuestions };
-                });
-                onToast(
-                  res.syncedToCloud
-                    ? 'Pregunta actualizada y sincronizada'
-                    : 'Pregunta actualizada localmente'
-                );
+                }
+                if (outcome?.removedFromQuiz) {
+                  const destLabel = formatQuestionDestinationLabel(updated.bloque, updated.tema);
+                  onToast(
+                    outcome.nextQuiz
+                      ? `Pregunta guardada y movida a ${destLabel} (retirada de este test)`
+                      : `Pregunta guardada y movida a ${destLabel}`
+                  );
+                } else {
+                  onToast(
+                    res.syncedToCloud
+                      ? 'Pregunta actualizada y sincronizada en el banco'
+                      : 'Pregunta actualizada y guardada en el banco'
+                  );
+                }
               }
               return res;
             }}
@@ -1933,40 +2141,57 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                 {todayReadCount}/{todayStudyPlan.topicsForToday.length} temas hoy leídos · {readTopicsCount}/45
               </span>
               <span className="text-[10px] font-bold px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/35 text-sky-300">
-                Bloque {todayStudyPlan.primaryTopic.bloque} · {todayStudyPlan.primaryTopicBlockShort}
+                Bloque {activeTodayTopic.bloque} · {activeTodayState.activeTopicBlockShort}
               </span>
+              {activeTodayState.totalTopics > 1 && (
+                <span
+                  data-testid="today-topic-progress"
+                  className="font-mono-num text-[10px] font-bold px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-400/40 text-amber-200"
+                >
+                  Tema {activeTodayState.activeIndex + 1} de {activeTodayState.totalTopics}
+                </span>
+              )}
             </div>
 
             <div className="space-y-1">
-              <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
-                Tema {todayStudyPlan.primaryTopic.num} · {todayStudyPlan.primaryTopic.titulo}
+              <h1
+                data-testid="today-active-topic-heading"
+                className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white"
+              >
+                Tema {activeTodayTopic.num} · {activeTodayTopic.titulo}
               </h1>
-              <p className="text-xs text-slate-300">{todayStudyPlan.primaryTopic.norm}</p>
+              <p className="text-xs text-slate-300">{activeTodayTopic.norm}</p>
             </div>
 
             {todayStudyPlan.topicsForToday.length > 1 && (
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                 <span className="text-[11px] text-slate-400">
-                  Otros temas detectados en tu horario de hoy:
+                  Cola de hoy ({todayReadCount}/{todayStudyPlan.topicsForToday.length}):
                 </span>
-                {todayStudyPlan.topicsForToday.slice(1).map((extraTema) => {
-                  const hasExtraPdf = Boolean(temaToDriveMap[extraTema.num]);
+                {todayStudyPlan.topicsForToday.map((temaItem) => {
+                  const itemRead = isTemaRead(temaItem.num);
+                  const isCurrent = temaItem.num === activeTodayTopic.num;
                   return (
                     <button
-                      key={extraTema.num}
+                      key={temaItem.num}
                       type="button"
-                      onClick={() => void handleOpenTemaPdf(extraTema.num, extraTema.titulo)}
-                      aria-label={`Ver Tema ${extraTema.num} en PDF`}
-                      title="Abrir este tema en PDF"
-                      className={`text-[11px] font-semibold px-2 py-0.5 rounded-lg border inline-flex items-center gap-1 transition-colors cursor-pointer ${
-                        hasExtraPdf
-                          ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-200 hover:bg-emerald-400 hover:text-slate-950'
-                          : 'bg-[#090e17] border-sky-400/35 text-sky-200 hover:border-amber-400 hover:text-amber-200'
+                      aria-current={isCurrent ? 'step' : undefined}
+                      data-testid={`today-queue-topic-${temaItem.num}`}
+                      onClick={() => {
+                        setManualTodayTopicNum(temaItem.num);
+                      }}
+                      title={`Ver Tema ${temaItem.num} · ${temaItem.titulo}`}
+                      className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg border inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                        isCurrent
+                          ? 'bg-sky-400 border-sky-300 text-slate-950 font-bold'
+                          : itemRead
+                          ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200 hover:bg-emerald-500/25'
+                          : 'bg-[#090e17] border-[#223047] text-slate-300 hover:border-sky-400/50 hover:text-white'
                       }`}
                     >
-                      <FileText className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      {itemRead && <CheckCircle2 className="w-3 h-3 shrink-0" aria-hidden="true" />}
                       <span>
-                        T{extraTema.num} · {extraTema.titulo}
+                        T{temaItem.num} · {temaItem.titulo.slice(0, 24)}
                       </span>
                     </button>
                   );
@@ -1981,8 +2206,12 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             </label>
             <select
               id="study-today-topic-select"
-              value={todayStudyPlan.primaryTopic.num}
-              onChange={(e) => onSelectDailyTopic(todayDayKey, Number(e.target.value))}
+              value={activeTodayTopic.num}
+              onChange={(e) => {
+                const picked = Number(e.target.value);
+                setManualTodayTopicNum(null);
+                onSelectDailyTopic(todayDayKey, picked);
+              }}
               aria-label={`Cambiar tema asignado para ${todayStudyPlan.dayLabel}`}
               className="min-h-[38px] max-w-[190px] rounded-xl bg-[#090e17] border border-[#223047] px-3 text-xs font-semibold text-slate-200 outline-none focus:border-sky-400 cursor-pointer"
             >
@@ -1997,13 +2226,13 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               type="button"
               onClick={() =>
                 void handleOpenTemaPdf(
-                  todayStudyPlan.primaryTopic.num,
-                  todayStudyPlan.primaryTopic.titulo
+                  activeTodayTopic.num,
+                  activeTodayTopic.titulo
                 )
               }
-              aria-label={`Ver Tema ${todayStudyPlan.primaryTopic.num} en PDF`}
+              aria-label={`Ver Tema ${activeTodayTopic.num} en PDF`}
               className={`min-h-[38px] px-3.5 rounded-xl border font-bold text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                temaToDriveMap[todayStudyPlan.primaryTopic.num]
+                temaToDriveMap[activeTodayTopic.num]
                   ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950'
                   : 'bg-[#090e17] border-[#223047] text-slate-100 hover:border-amber-400 hover:text-amber-300'
               }`}
@@ -2013,42 +2242,44 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             </button>
 
             {(() => {
-              const primaryRead = isTemaRead(todayStudyPlan.primaryTopic.num);
+              const activeRead = isTemaRead(activeTodayTopic.num);
               return (
                 <button
                   type="button"
-                  aria-pressed={primaryRead}
+                  aria-pressed={activeRead}
                   data-testid="today-topic-read-toggle"
                   onClick={() =>
                     handleToggleTopicReadUi(
-                      todayStudyPlan.primaryTopic.num,
-                      todayStudyPlan.primaryTopic.titulo,
+                      activeTodayTopic.num,
+                      activeTodayTopic.titulo,
                       'tema_leido',
                       { shareWithRaul: true }
                     )
                   }
                   title={
-                    primaryRead
+                    activeRead
                       ? 'Tema marcado como leído · Pulsa de nuevo para desmarcarlo'
+                      : activeTodayState.nextUnreadTopic
+                      ? `Marcar Tema ${activeTodayTopic.num} leído, avisar a Raúl y pasar al Tema ${activeTodayState.nextUnreadTopic.num}`
                       : 'Marcar tema como leído y avisar a Raúl'
                   }
                   aria-label={
-                    primaryRead
-                      ? `Desmarcar Tema ${todayStudyPlan.primaryTopic.num} como leído`
-                      : `Marcar Tema ${todayStudyPlan.primaryTopic.num} leído y enviar a Raúl`
+                    activeRead
+                      ? `Desmarcar Tema ${activeTodayTopic.num} como leído`
+                      : `Marcar Tema ${activeTodayTopic.num} leído y enviar a Raúl`
                   }
                   className={`min-h-[38px] px-3.5 rounded-xl border font-bold text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    primaryRead
+                    activeRead
                       ? 'bg-emerald-400 border-emerald-300 text-slate-950 hover:bg-emerald-300'
                       : 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950'
                   }`}
                 >
-                  {primaryRead ? (
+                  {activeRead ? (
                     <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                   ) : (
                     <Send className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
-                  {primaryRead ? 'Leído ✓ · Raúl' : 'Leído · Raúl'}
+                  {activeRead ? 'Leído ✓ · Raúl' : 'Leído · Raúl'}
                 </button>
               );
             })()}
@@ -2563,7 +2794,8 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
       {subTab === 'test' && (
         <StudyForgettingCurveCard
           dataset={forgettingCurveDataset}
-          todayTopicNum={todayStudyPlan.primaryTopic.num}
+          todayTopicNum={activeTodayTopic.num}
+          todayIso={todayIso}
           onPracticeTopic={(temaNum) =>
             startQuizWithConfig({ ...config, scope: 'temas', temas: [temaNum], count: 0 })
           }
@@ -2571,6 +2803,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             recordTopicTouches([temaNum], 'manual', 0.85);
             onToast(`Tema ${temaNum} registrado en la Curva del Olvido`);
           }}
+          onRegisterHistoricalTopics={handleRegisterHistoricalTopicsUi}
           onResetToZero={onResetTopicTouches}
         />
       )}
@@ -3062,7 +3295,8 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
           {/* Curva del Olvido también accesible desde Stats */}
           <StudyForgettingCurveCard
             dataset={forgettingCurveDataset}
-            todayTopicNum={todayStudyPlan.primaryTopic.num}
+            todayTopicNum={activeTodayTopic.num}
+            todayIso={todayIso}
             onPracticeTopic={(temaNum) =>
               startQuizWithConfig({ ...config, scope: 'temas', temas: [temaNum], count: 0 })
             }
@@ -3070,6 +3304,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               recordTopicTouches([temaNum], 'manual', 0.85);
               onToast(`Tema ${temaNum} registrado en la Curva del Olvido`);
             }}
+            onRegisterHistoricalTopics={handleRegisterHistoricalTopicsUi}
             onResetToZero={onResetTopicTouches}
           />
 
