@@ -119,6 +119,7 @@ export function isTransientGeminiError(err: unknown): boolean {
     lower.includes('resource_exhausted') ||
     lower.includes('deadline') ||
     lower.includes('timeout') ||
+    lower.includes('abort') ||
     lower.includes('econnreset')
   );
 }

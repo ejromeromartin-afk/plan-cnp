@@ -1,16 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildScheduleModelPlan,
+  executeScheduleAiChain,
+  FAST_SCHEDULE_GEMINI_MODEL,
   handleParseSchedulePdf,
   parseScheduleJsonSafely,
 } from './parseSchedulePdfHandler';
+import { PRIMARY_GEMINI_MODEL } from '../utils/geminiModelPolicy';
+import { isTransientGeminiError } from '../utils/geminiErrorUtils';
 import vercelHandler from '../../api/parse-schedule-pdf';
 
-test('parseScheduleJsonSafely extracts plain, fenced, and wrapped JSON objects', () => {
+test('parseScheduleJsonSafely extracts plain, fenced, trailing-comma, and wrapped JSON objects', () => {
   const plain = parseScheduleJsonSafely('{"horarioSemanal":{"lunes":[]}}');
   assert.deepEqual(plain, { horarioSemanal: { lunes: [] } });
 
-  const fenced = parseScheduleJsonSafely('```json\n{"horarioSemanal":{"martes":[]}}\n```');
+  const fenced = parseScheduleJsonSafely('```json\n{"horarioSemanal":{"martes":[],},}\n```');
   assert.deepEqual(fenced, { horarioSemanal: { martes: [] } });
 
   const wrapped = parseScheduleJsonSafely(
@@ -20,6 +25,86 @@ test('parseScheduleJsonSafely extracts plain, fenced, and wrapped JSON objects',
 
   assert.throws(() => parseScheduleJsonSafely('   '));
   assert.throws(() => parseScheduleJsonSafely('[]'));
+});
+
+test('buildScheduleModelPlan prioritizes fast gemini-3.5-flash-lite with 3 attempts before fallback', () => {
+  const plan = buildScheduleModelPlan(new Map(), 1000);
+  assert.equal(plan[0].model, FAST_SCHEDULE_GEMINI_MODEL);
+  assert.equal(plan[0].maxAttempts, 3);
+  assert.equal(plan[1].model, PRIMARY_GEMINI_MODEL);
+  assert.equal(plan[1].maxAttempts, 1);
+});
+
+test('executeScheduleAiChain retries transient 503 on fast model and succeeds without slow fallback', async () => {
+  const calls: string[] = [];
+  const waits: number[] = [];
+  let attemptCount = 0;
+
+  const res = await executeScheduleAiChain(
+    async (model) => {
+      calls.push(model);
+      attemptCount += 1;
+      if (attemptCount < 2) {
+        throw new Error('{"error":{"code":503,"message":"high demand","status":"UNAVAILABLE"}}');
+      }
+      return '{"horarioSemanal":{"lunes":[]}}';
+    },
+    {
+      cooldownMap: new Map(),
+      waitFn: async (ms) => {
+        waits.push(ms);
+      },
+    }
+  );
+
+  assert.equal(res.modelUsed, FAST_SCHEDULE_GEMINI_MODEL);
+  assert.deepEqual(calls, [FAST_SCHEDULE_GEMINI_MODEL, FAST_SCHEDULE_GEMINI_MODEL]);
+  assert.deepEqual(waits, [900]);
+});
+
+test('executeScheduleAiChain falls back to secondary model after exhausting 503 retries and treats AbortError as transient', async () => {
+  assert.equal(isTransientGeminiError(new Error('The operation was aborted')), true);
+
+  const calls: string[] = [];
+  const res = await executeScheduleAiChain(
+    async (model) => {
+      calls.push(model);
+      if (model === FAST_SCHEDULE_GEMINI_MODEL) {
+        throw new Error('503 UNAVAILABLE high demand');
+      }
+      return '{"horarioSemanal":{"martes":[]}}';
+    },
+    {
+      cooldownMap: new Map(),
+      waitFn: async () => {},
+    }
+  );
+
+  assert.equal(res.modelUsed, PRIMARY_GEMINI_MODEL);
+  assert.deepEqual(calls, [
+    FAST_SCHEDULE_GEMINI_MODEL,
+    FAST_SCHEDULE_GEMINI_MODEL,
+    FAST_SCHEDULE_GEMINI_MODEL,
+    PRIMARY_GEMINI_MODEL,
+  ]);
+});
+
+test('executeScheduleAiChain stops immediately on 403 invalid API key without fallback', async () => {
+  const calls: string[] = [];
+  await assert.rejects(
+    executeScheduleAiChain(
+      async (model) => {
+        calls.push(model);
+        throw new Error('{"error":{"code":403,"status":"PERMISSION_DENIED"}}');
+      },
+      {
+        cooldownMap: new Map(),
+        waitFn: async () => {},
+      }
+    ),
+    /PERMISSION_DENIED/
+  );
+  assert.deepEqual(calls, [FAST_SCHEDULE_GEMINI_MODEL]);
 });
 
 test('handleParseSchedulePdf validates missing and oversized payloads cleanly', async () => {

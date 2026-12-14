@@ -1,20 +1,15 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import {
-  extractFriendlyGeminiError,
-  isTransientGeminiError,
-} from '../utils/geminiErrorUtils.ts';
-import {
-  buildAvailableModelChain,
-  computeModelCooldownMs,
-  PRIMARY_GEMINI_MODEL,
-  shouldFallbackToNextModel,
-} from '../utils/geminiModelPolicy.ts';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { extractFriendlyGeminiError } from '../utils/geminiErrorUtils.ts';
+import { PRIMARY_GEMINI_MODEL } from '../utils/geminiModelPolicy.ts';
 import {
   MISSING_GEMINI_KEY_ERROR_CODE,
   MISSING_GEMINI_KEY_USER_MESSAGE,
   resolveServerGeminiApiKey,
 } from './geminiServerEnv.ts';
-import { parseScheduleJsonSafely } from './parseSchedulePdfHandler.ts';
+import {
+  executeScheduleAiChain,
+  parseScheduleJsonSafely,
+} from './parseSchedulePdfHandler.ts';
 
 export interface AiScheduleHandlerResponse {
   status: number;
@@ -22,10 +17,6 @@ export interface AiScheduleHandlerResponse {
 }
 
 const modelCooldownUntil = new Map<string, number>();
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function createGeminiClient(): GoogleGenAI | null {
   const { apiKey } = resolveServerGeminiApiKey();
@@ -44,63 +35,23 @@ function createGeminiClient(): GoogleGenAI | null {
 
 async function generateScheduleWithFallback(
   ai: GoogleGenAI,
-  prompt: string,
-  responseSchema: Record<string, unknown>
+  prompt: string
 ): Promise<{ text: string; modelUsed: string }> {
-  const modelsToTry = buildAvailableModelChain(undefined, modelCooldownUntil, Date.now());
-  let lastError: unknown = null;
-
-  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx += 1) {
-    const model = modelsToTry[mIdx];
-    const maxAttempts = mIdx === 0 ? 2 : 1;
-    const config: Record<string, unknown> = {
-      responseMimeType: 'application/json',
-      responseSchema,
-    };
-    if (model === PRIMARY_GEMINI_MODEL) {
-      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-    }
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        const result = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config,
-        });
-        if (modelCooldownUntil.has(model)) {
-          modelCooldownUntil.delete(model);
-        }
-        return {
-          text: (result.text ?? '').trim(),
-          modelUsed: model,
-        };
-      } catch (err) {
-        lastError = err;
-        const transient = isTransientGeminiError(err);
-        const canFallback = shouldFallbackToNextModel(err);
-        const cooldownMs = computeModelCooldownMs(err);
-
-        if (cooldownMs > 0) {
-          modelCooldownUntil.set(model, Date.now() + cooldownMs);
-        }
-
-        if (!canFallback) {
-          throw err;
-        }
-
-        if (cooldownMs > 0 || !transient) {
-          break;
-        }
-
-        if (attempt < maxAttempts) {
-          await sleep(800 * attempt);
-        }
+  return executeScheduleAiChain(
+    async (model, abortSignal) => {
+      const config: Record<string, unknown> = { abortSignal };
+      if (model === PRIMARY_GEMINI_MODEL) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       }
-    }
-  }
-
-  throw lastError;
+      const result = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config,
+      });
+      return (result.text ?? '').trim();
+    },
+    { cooldownMap: modelCooldownUntil }
+  );
 }
 
 /**
@@ -163,61 +114,14 @@ export async function handleAiSchedule(rawBody: unknown): Promise<AiScheduleHand
         ? `ALCANCE: Modifica ÚNICAMENTE el horario del día "${normalizedTargetDay}". Devuelve en "days" un array con EXACTAMENTE 1 elemento cuyo dayKey sea "${normalizedTargetDay}" y entre 6 y 16 bloques cronológicos en formato HH:MM.`
         : 'ALCANCE: Construye el horario completo para los 7 días (lunes, martes, miercoles, jueves, viernes, sabado, domingo) respetando al 100% lo que ha pedido, manteniendo intactos los días que no pida cambiar.',
       'Cada bloque debe usar formato HH:MM (ej. "07:00" a "08:00") y categoría exacta: "entreno", "estudio", "comida", "trayecto", "ducha", "personal" o "descanso".',
+      'Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown ni texto extra) con esta estructura exacta: {"summary":"Resumen breve en español","days":[{"dayKey":"lunes","blocks":[{"start":"08:00","end":"09:00","title":"...","category":"estudio","note":"..."}]}]}',
       safeSummary ? `Contexto actual del horario:\n${safeSummary}` : '',
       `Petición / dictado del opositor:\n"${safePrompt}"`,
     ]
       .filter(Boolean)
       .join('\n\n');
 
-    const responseSchema = {
-      type: Type.OBJECT,
-      properties: {
-        summary: {
-          type: Type.STRING,
-          description: isSingleDay
-            ? 'Resumen claro en español (1-3 frases) explicando cómo has ajustado ese día.'
-            : 'Resumen claro en español (2-4 frases) explicando cómo has organizado su semana.',
-        },
-        days: {
-          type: Type.ARRAY,
-          description: isSingleDay
-            ? `Array con 1 elemento para dayKey="${normalizedTargetDay}".`
-            : 'Lista de los 7 días de la semana.',
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              dayKey: {
-                type: Type.STRING,
-                description:
-                  'Exactamente uno de: lunes, martes, miercoles, jueves, viernes, sabado, domingo',
-              },
-              blocks: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    start: { type: Type.STRING, description: 'Hora inicio HH:MM' },
-                    end: { type: Type.STRING, description: 'Hora fin HH:MM' },
-                    title: { type: Type.STRING, description: 'Título claro de la actividad' },
-                    category: {
-                      type: Type.STRING,
-                      description:
-                        'Uno de: entreno, estudio, comida, trayecto, ducha, personal, descanso',
-                    },
-                    note: { type: Type.STRING, description: 'Detalle práctico corto' },
-                  },
-                  required: ['start', 'end', 'title', 'category', 'note'],
-                },
-              },
-            },
-            required: ['dayKey', 'blocks'],
-          },
-        },
-      },
-      required: ['summary', 'days'],
-    };
-
-    const response = await generateScheduleWithFallback(ai, prompt, responseSchema);
+    const response = await generateScheduleWithFallback(ai, prompt);
     const raw = response.text;
     if (!raw) {
       return {

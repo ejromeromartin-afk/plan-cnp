@@ -118,6 +118,8 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
         };
       };
 
+      const waitMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
       const callParseEndpoint = async (
         payload:
           | { pdfBase64: string; pageImages?: undefined }
@@ -136,7 +138,32 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
         return { resp, json };
       };
 
-      let { resp, json } = await callParseEndpoint(
+      const callWithTransientRetry = async (
+        payload:
+          | { pdfBase64: string; pageImages?: undefined }
+          | { pdfBase64?: undefined; pageImages: string[] },
+        maxAttempts = 3
+      ): Promise<{ resp: Response; json: ParseApiResponse }> => {
+        let last = await callParseEndpoint(payload);
+        for (let attempt = 2; attempt <= maxAttempts; attempt += 1) {
+          const isMissingKey = last.json.errorCode === 'MISSING_GEMINI_API_KEY';
+          const isTransientHttp =
+            !last.resp.ok &&
+            !isMissingKey &&
+            (last.resp.status === 503 || last.resp.status === 502 || last.resp.status === 504);
+          if (!isTransientHttp) {
+            return last;
+          }
+          setLoadingStatus(
+            `Servidores de Gemini con alta demanda · Reintentando automáticamente (${attempt}/${maxAttempts})...`
+          );
+          await waitMs(2200 * (attempt - 1));
+          last = await callParseEndpoint(payload);
+        }
+        return last;
+      };
+
+      let { resp, json } = await callWithTransientRetry(
         multimodal.mode === 'pdf'
           ? { pdfBase64: multimodal.pdfBase64 }
           : { pageImages: multimodal.pageImages }
@@ -147,6 +174,7 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
       const shouldRetryAsImages =
         multimodal.mode === 'pdf' &&
         (!resp.ok || !json.ok || !json.data) &&
+        json.errorCode !== 'MISSING_GEMINI_API_KEY' &&
         resp.status !== 401 &&
         resp.status !== 402 &&
         resp.status !== 403 &&
@@ -162,9 +190,10 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
             maxPages: 10,
           });
           if (imgMultimodal.mode === 'images' && imgMultimodal.pageImages.length > 0) {
-            const retryRes = await callParseEndpoint({
-              pageImages: imgMultimodal.pageImages,
-            });
+            const retryRes = await callWithTransientRetry(
+              { pageImages: imgMultimodal.pageImages },
+              2
+            );
             resp = retryRes.resp;
             json = retryRes.json;
           }
@@ -441,9 +470,18 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
       {error && (
         <div
           role="alert"
-          className="rounded-xl bg-rose-500/10 border border-rose-500/40 px-3.5 py-2.5 text-xs text-rose-200"
+          className="rounded-xl bg-rose-500/10 border border-rose-500/40 px-3.5 py-2.5 text-xs text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
         >
-          {error}
+          <span>{error}</span>
+          {savedPdf && !analyzing && (
+            <button
+              type="button"
+              onClick={() => void analyzeAndApplyStored(savedPdf)}
+              className="self-start sm:self-auto px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 font-bold text-xs inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> Reintentar
+            </button>
+          )}
         </div>
       )}
 

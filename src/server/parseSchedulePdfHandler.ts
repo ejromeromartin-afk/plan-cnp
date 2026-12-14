@@ -43,9 +43,35 @@ function createGeminiClient(): GoogleGenAI | null {
   });
 }
 
+export const FAST_SCHEDULE_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
+function stripTrailingJsonCommas(jsonText: string): string {
+  return jsonText.replace(/,\s*([}\]])/g, '$1');
+}
+
+function tryParseJsonObject(candidate: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(candidate) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    try {
+      const cleaned = stripTrailingJsonCommas(candidate);
+      const parsed = JSON.parse(cleaned) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /**
- * Safely parses JSON returned by Gemini even if wrapped in ```json fences
- * or preceded/followed by stray prose.
+ * Safely parses JSON returned by Gemini even if wrapped in ```json fences,
+ * preceded/followed by stray prose, or containing minor trailing commas.
  */
 export function parseScheduleJsonSafely(rawText: string): Record<string, unknown> {
   const trimmed = String(rawText || '').trim();
@@ -58,63 +84,80 @@ export function parseScheduleJsonSafely(rawText: string): Record<string, unknown
     .replace(/\s*```$/i, '')
     .trim();
 
-  try {
-    const direct = JSON.parse(unfenced) as unknown;
-    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
-      return direct as Record<string, unknown>;
-    }
-  } catch {
-    // Fall through to outermost object extraction
+  const direct = tryParseJsonObject(unfenced);
+  if (direct) {
+    return direct;
   }
 
   const firstBrace = unfenced.indexOf('{');
   const lastBrace = unfenced.lastIndexOf('}');
   if (firstBrace >= 0 && lastBrace > firstBrace) {
     const sliced = unfenced.slice(firstBrace, lastBrace + 1);
-    const parsed = JSON.parse(sliced) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+    const extracted = tryParseJsonObject(sliced);
+    if (extracted) {
+      return extracted;
     }
   }
 
   throw new Error('INVALID_SCHEDULE_JSON_OBJECT');
 }
 
-async function generateMultimodalWithFallback(
-  ai: GoogleGenAI,
-  parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }>
+export interface ScheduleModelAttemptPlan {
+  model: string;
+  maxAttempts: number;
+  timeoutMs: number;
+}
+
+/**
+ * Builds the fast schedule-extraction model plan:
+ * 1) `gemini-3.5-flash-lite` first (2–5s multimodal latency, avoids `gemini-4-hydrogen` 503/high-demand spikes)
+ *    with up to 3 attempts + short exponential backoff.
+ * 2) `gemini-4-hydrogen` (ThinkingLevel.LOW) as fallback within Vercel's 60s budget.
+ */
+export function buildScheduleModelPlan(
+  cooldownMap: ReadonlyMap<string, number> = modelCooldownUntil,
+  nowMs: number = Date.now()
+): ScheduleModelAttemptPlan[] {
+  const ordered = buildAvailableModelChain(FAST_SCHEDULE_GEMINI_MODEL, cooldownMap, nowMs);
+  return ordered.map((model, idx) => ({
+    model,
+    maxAttempts: idx === 0 ? 3 : 1,
+    timeoutMs: model === FAST_SCHEDULE_GEMINI_MODEL ? 18_000 : 20_000,
+  }));
+}
+
+export async function executeScheduleAiChain(
+  invokeModel: (
+    model: string,
+    abortSignal: AbortSignal
+  ) => Promise<string>,
+  options?: {
+    cooldownMap?: Map<string, number>;
+    waitFn?: (ms: number) => Promise<void>;
+    nowFn?: () => number;
+  }
 ): Promise<{ text: string; modelUsed: string }> {
-  const modelsToTry = buildAvailableModelChain(undefined, modelCooldownUntil, Date.now());
+  const cooldownMap = options?.cooldownMap ?? modelCooldownUntil;
+  const waitFn = options?.waitFn ?? sleep;
+  const nowFn = options?.nowFn ?? Date.now;
+  const plan = buildScheduleModelPlan(cooldownMap, nowFn());
   let lastError: unknown = null;
 
-  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx += 1) {
-    const model = modelsToTry[mIdx];
-    const maxAttempts = mIdx === 0 ? 2 : 1;
-    const timeoutMs = mIdx === 0 ? 45_000 : 25_000;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+  for (const step of plan) {
+    for (let attempt = 1; attempt <= step.maxAttempts; attempt += 1) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const timer = setTimeout(() => controller.abort(), step.timeoutMs);
       try {
-        const config: Record<string, unknown> = {
-          responseMimeType: 'application/json',
-          abortSignal: controller.signal,
-        };
-        if (model === PRIMARY_GEMINI_MODEL) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        const text = (await invokeModel(step.model, controller.signal)).trim();
+        if (!text) {
+          throw new Error('EMPTY_JSON_RESPONSE');
         }
-
-        const result = await ai.models.generateContent({
-          model,
-          contents: { parts },
-          config,
-        });
-        if (modelCooldownUntil.has(model)) {
-          modelCooldownUntil.delete(model);
+        if (cooldownMap.has(step.model)) {
+          cooldownMap.delete(step.model);
         }
         return {
-          text: (result.text ?? '').trim(),
-          modelUsed: model,
+          text,
+          modelUsed: step.model,
         };
       } catch (err) {
         lastError = err;
@@ -123,7 +166,7 @@ async function generateMultimodalWithFallback(
         const cooldownMs = computeModelCooldownMs(err);
 
         if (cooldownMs > 0) {
-          modelCooldownUntil.set(model, Date.now() + cooldownMs);
+          cooldownMap.set(step.model, nowFn() + cooldownMs);
         }
 
         if (!canFallback) {
@@ -134,8 +177,8 @@ async function generateMultimodalWithFallback(
           break;
         }
 
-        if (attempt < maxAttempts) {
-          await sleep(800 * attempt);
+        if (attempt < step.maxAttempts) {
+          await waitFn(900 * attempt);
         }
       } finally {
         clearTimeout(timer);
@@ -144,6 +187,30 @@ async function generateMultimodalWithFallback(
   }
 
   throw lastError;
+}
+
+async function generateMultimodalWithFallback(
+  ai: GoogleGenAI,
+  parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }>
+): Promise<{ text: string; modelUsed: string }> {
+  return executeScheduleAiChain(async (model, abortSignal) => {
+    // Intentionally omit `responseMimeType: 'application/json'` because constrained JSON decoding
+    // currently triggers 503 UNAVAILABLE spikes on Gemini multimodal endpoints; the prompt enforces
+    // strict JSON and `parseScheduleJsonSafely` validates/parses the response reliably.
+    const config: Record<string, unknown> = {
+      abortSignal,
+    };
+    if (model === PRIMARY_GEMINI_MODEL) {
+      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+    }
+
+    const result = await ai.models.generateContent({
+      model,
+      contents: { parts },
+      config,
+    });
+    return (result.text ?? '').trim();
+  });
 }
 
 /**
