@@ -1,10 +1,11 @@
 export type AnnotationTool = 'highlighter' | 'pen' | 'eraser';
-export type PenThicknessPreset = 'thin' | 'medium' | 'thick';
+export type PenThicknessPreset = 'micro' | 'thin' | 'medium' | 'thick';
+export type HighlighterThicknessPreset = 'thin' | 'medium' | 'wide';
 
 export interface NormalizedStrokePoint {
-  /** Normalized X coordinate in [0, 1], rounded to 4 decimals */
+  /** Normalized X coordinate in [0, 1], rounded to 5 decimals for sub-pixel micro-writing precision */
   x: number;
-  /** Normalized Y coordinate in [0, 1], rounded to 4 decimals */
+  /** Normalized Y coordinate in [0, 1], rounded to 5 decimals for sub-pixel micro-writing precision */
   y: number;
   /** Stylus pressure in [0.05, 1], rounded to 2 decimals */
   p: number;
@@ -14,7 +15,7 @@ export interface PdfAnnotationStroke {
   id: string;
   tool: 'highlighter' | 'pen';
   color: string;
-  /** Normalized stroke width relative to page width (e.g. 0.024 for highlighter, 0.0025..0.007 for pen) */
+  /** Normalized stroke width relative to page width (e.g. 0.0006..0.0095 for pen, 0.009..0.044 for highlighter) */
   width: number;
   /** Opacity in (0, 1] */
   opacity: number;
@@ -39,41 +40,147 @@ export interface PenColorOption {
 
 export const HIGHLIGHTER_COLORS: HighlighterColorOption[] = [
   { id: 'yellow', label: 'Amarillo', hex: '#fde047', swatchClass: 'bg-yellow-300' },
-  { id: 'green', label: 'Verde', hex: '#86efac', swatchClass: 'bg-green-300' },
+  { id: 'green', label: 'Verde menta', hex: '#86efac', swatchClass: 'bg-green-300' },
   { id: 'pink', label: 'Rosa', hex: '#f9a8d4', swatchClass: 'bg-pink-300' },
   { id: 'sky', label: 'Azul celeste', hex: '#7dd3fc', swatchClass: 'bg-sky-300' },
+  { id: 'orange', label: 'Naranja', hex: '#fdba74', swatchClass: 'bg-orange-300' },
+  { id: 'lavender', label: 'Lila', hex: '#d8b4fe', swatchClass: 'bg-purple-300' },
+  { id: 'lime', label: 'Lima', hex: '#bef264', swatchClass: 'bg-lime-300' },
+  { id: 'coral', label: 'Coral', hex: '#fda4af', swatchClass: 'bg-rose-300' },
 ];
 
 export const PEN_COLORS: PenColorOption[] = [
-  { id: 'red', label: 'Rojo', hex: '#dc2626', swatchClass: 'bg-red-600' },
-  { id: 'blue', label: 'Azul', hex: '#1d4ed8', swatchClass: 'bg-blue-700' },
   { id: 'black', label: 'Negro', hex: '#111827', swatchClass: 'bg-slate-900' },
+  { id: 'blue', label: 'Azul', hex: '#1d4ed8', swatchClass: 'bg-blue-700' },
+  { id: 'red', label: 'Rojo', hex: '#dc2626', swatchClass: 'bg-red-600' },
+  { id: 'emerald', label: 'Verde', hex: '#15803d', swatchClass: 'bg-green-700' },
+  { id: 'purple', label: 'Morado', hex: '#7e22ce', swatchClass: 'bg-purple-700' },
+  { id: 'orange', label: 'Naranja', hex: '#ea580c', swatchClass: 'bg-orange-600' },
+  { id: 'teal', label: 'Turquesa', hex: '#0f766e', swatchClass: 'bg-teal-700' },
+  { id: 'magenta', label: 'Fucsia', hex: '#be185d', swatchClass: 'bg-pink-700' },
 ];
 
-/** Normalized stroke width (fraction of page width) for pen presets */
+/** Continuous adjustable tip ranges (fraction of page width; A4 width ≈ 210 mm) */
+export const PEN_WIDTH_MIN = 0.0006;
+export const PEN_WIDTH_MAX = 0.0095;
+export const PEN_WIDTH_STEP = 0.0002;
+export const PEN_DEFAULT_WIDTH = 0.0014;
+
+export const HIGHLIGHTER_WIDTH_MIN = 0.009;
+export const HIGHLIGHTER_WIDTH_MAX = 0.044;
+export const HIGHLIGHTER_WIDTH_STEP = 0.002;
+
+/** Normalized stroke width (fraction of page width) for quick pen tip presets */
 export const PEN_THICKNESS_VALUES: Record<PenThicknessPreset, { label: string; width: number }> = {
-  thin: { label: 'Fino', width: 0.0024 },
-  medium: { label: 'Medio', width: 0.0044 },
-  thick: { label: 'Grueso', width: 0.0074 },
+  micro: { label: 'Micro', width: 0.0009 },
+  thin: { label: 'Fino', width: 0.0018 },
+  medium: { label: 'Medio', width: 0.0036 },
+  thick: { label: 'Grueso', width: 0.0066 },
+};
+
+/** Normalized stroke width (fraction of page width) for quick highlighter tip presets */
+export const HIGHLIGHTER_THICKNESS_VALUES: Record<
+  HighlighterThicknessPreset,
+  { label: string; width: number }
+> = {
+  thin: { label: 'Fino', width: 0.013 },
+  medium: { label: 'Medio', width: 0.022 },
+  wide: { label: 'Ancho', width: 0.034 },
 };
 
 /** Default normalized width & opacity for highlighter */
-export const HIGHLIGHTER_WIDTH_NORM = 0.024;
+export const HIGHLIGHTER_WIDTH_NORM = 0.022;
 export const HIGHLIGHTER_OPACITY = 0.42;
+
+/** Minimum rendered stroke width in CSS pixels (allows razor-sharp micro-writing on HiDPI/Retina tablets) */
+export const MIN_RENDERED_STROKE_PX = 0.45;
 
 /** Maximum serialized pagesJson byte/character length synced to Firestore (safe under 1 MiB doc limit) */
 export const MAX_PAGES_JSON_LENGTH = 780_000;
-const MAX_STROKES_PER_PAGE = 400;
-const MAX_POINTS_PER_STROKE = 600;
+const MAX_STROKES_PER_PAGE = 450;
+const MAX_POINTS_PER_STROKE = 1800;
 const DOC_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const A4_WIDTH_MM = 210;
+
+export function clampPenWidth(width: number): number {
+  if (!Number.isFinite(width)) return PEN_DEFAULT_WIDTH;
+  const clamped = Math.max(PEN_WIDTH_MIN, Math.min(PEN_WIDTH_MAX, width));
+  return Math.round(clamped * 10000) / 10000;
+}
+
+export function clampHighlighterWidth(width: number): number {
+  if (!Number.isFinite(width)) return HIGHLIGHTER_WIDTH_NORM;
+  const clamped = Math.max(HIGHLIGHTER_WIDTH_MIN, Math.min(HIGHLIGHTER_WIDTH_MAX, width));
+  return Math.round(clamped * 10000) / 10000;
+}
 
 /**
- * Clamps a normalized coordinate to [0, 1] and rounds strictly to 4 decimal places.
+ * Formats a normalized stroke width as an intuitive millimeter tip size on an A4 page (210 mm wide).
+ */
+export function formatTipSizeMm(normWidth: number): string {
+  const safe = Number.isFinite(normWidth) && normWidth > 0 ? normWidth : PEN_DEFAULT_WIDTH;
+  const mm = safe * A4_WIDTH_MM;
+  if (mm < 1) {
+    return `${mm.toFixed(2)} mm`;
+  }
+  return `${mm.toFixed(1)} mm`;
+}
+
+export interface AnnotationToolPrefs {
+  penColor: string;
+  penWidth: number;
+  highlighterColor: string;
+  highlighterWidth: number;
+}
+
+const TOOL_PREFS_STORAGE_KEY = 'plan_cnp_pdf_tool_prefs_v2';
+
+export function loadAnnotationToolPrefs(): AnnotationToolPrefs {
+  const defaults: AnnotationToolPrefs = {
+    penColor: PEN_COLORS[2].hex, // Classic red or user's last choice
+    penWidth: PEN_DEFAULT_WIDTH,
+    highlighterColor: HIGHLIGHTER_COLORS[0].hex,
+    highlighterWidth: HIGHLIGHTER_WIDTH_NORM,
+  };
+  if (typeof window === 'undefined') return defaults;
+  try {
+    const raw = window.localStorage.getItem(TOOL_PREFS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<AnnotationToolPrefs>;
+    const validHex = (v: unknown, fallback: string) =>
+      typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim()) ? v.trim() : fallback;
+    return {
+      penColor: validHex(parsed.penColor, defaults.penColor),
+      penWidth:
+        typeof parsed.penWidth === 'number' ? clampPenWidth(parsed.penWidth) : defaults.penWidth,
+      highlighterColor: validHex(parsed.highlighterColor, defaults.highlighterColor),
+      highlighterWidth:
+        typeof parsed.highlighterWidth === 'number'
+          ? clampHighlighterWidth(parsed.highlighterWidth)
+          : defaults.highlighterWidth,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveAnnotationToolPrefs(prefs: AnnotationToolPrefs): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(TOOL_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore private browsing / storage quota errors
+  }
+}
+
+/**
+ * Clamps a normalized coordinate to [0, 1] and rounds strictly to 5 decimal places
+ * (0.00001 precision = ~0.05 px even at 400% zoom, eliminating micro-handwriting stair-stepping).
  */
 export function roundNormCoord(value: number): number {
   if (!Number.isFinite(value)) return 0;
   const clamped = Math.max(0, Math.min(1, value));
-  return Math.round(clamped * 10000) / 10000;
+  return Math.round(clamped * 100000) / 100000;
 }
 
 /**
@@ -194,11 +301,15 @@ export function extractCoalescedPointerSamples<T extends PointerSampleLike>(
 
 /**
  * Smooth, natural stylus pressure modulation:
- * `baseWidthPx * (0.8 + 0.4 * pressure)` ONLY when `pressure > 0 && pressure !== 0.5`.
- * Prevents abrupt width jumps when writing fast or when pressure is unreported (0 or 0.5).
+ * - For micro/ultra-fine tips (`< 1.8px`), uses a tighter curve (`0.88 + 0.24 * p`) so small letters stay crisp and never blob.
+ * - For standard tips (`>= 1.8px`), uses `0.8 + 0.4 * p`.
+ * - ONLY modulates when `pressure > 0 && pressure !== 0.5`.
  */
 export function computeModulatedStrokeWidth(baseWidthPx: number, pressure?: number): number {
-  const safeBase = Math.max(1.2, Number.isFinite(baseWidthPx) ? baseWidthPx : 1.2);
+  const safeBase = Math.max(
+    MIN_RENDERED_STROKE_PX,
+    Number.isFinite(baseWidthPx) ? baseWidthPx : MIN_RENDERED_STROKE_PX
+  );
   if (
     typeof pressure === 'number' &&
     Number.isFinite(pressure) &&
@@ -206,7 +317,8 @@ export function computeModulatedStrokeWidth(baseWidthPx: number, pressure?: numb
     pressure !== 0.5
   ) {
     const clampedP = Math.max(0.05, Math.min(1, pressure));
-    return Math.max(1.2, safeBase * (0.8 + 0.4 * clampedP));
+    const factor = safeBase < 1.8 ? 0.88 + 0.24 * clampedP : 0.8 + 0.4 * clampedP;
+    return Math.max(MIN_RENDERED_STROKE_PX, safeBase * factor);
   }
   return safeBase;
 }
@@ -222,9 +334,17 @@ export function getLowLatency2DContext(
   return canvas.getContext('2d');
 }
 
+export interface AppendPointOptions {
+  /** Minimum movement in true CSS pixels (aspect-ratio-accurate at any zoom level) */
+  minDistPx?: number;
+  /** Legacy normalized distance fallback when minDistPx is omitted */
+  minDeltaNorm?: number;
+}
+
 /**
- * Appends a normalized point only if it moved enough from the previous point, keeping
- * serialized JSON compact without losing visual fidelity.
+ * Appends a normalized point only if it moved enough from the previous point.
+ * When `minDistPx` is supplied (preferred for micro-writing), checks true CSS pixel distance
+ * horizontally and vertically so zoomed-in small handwriting captures every tight loop and curve.
  */
 export function appendNormalizedPoint(
   points: NormalizedStrokePoint[],
@@ -234,7 +354,7 @@ export function appendNormalizedPoint(
   cssHeight: number,
   pressure?: number,
   pointerType?: string,
-  minDeltaNorm = 0.0016
+  minDeltaOrOptions: number | AppendPointOptions = 0.0016
 ): NormalizedStrokePoint[] {
   if (cssWidth <= 0 || cssHeight <= 0 || points.length >= MAX_POINTS_PER_STROKE) {
     return points;
@@ -253,11 +373,81 @@ export function appendNormalizedPoint(
   const prev = points[points.length - 1];
   const dx = nextPt.x - prev.x;
   const dy = nextPt.y - prev.y;
+
+  if (typeof minDeltaOrOptions === 'object' && typeof minDeltaOrOptions.minDistPx === 'number') {
+    const minDistPx = Math.max(0, minDeltaOrOptions.minDistPx);
+    const pxDx = dx * cssWidth;
+    const pxDy = dy * cssHeight;
+    if (pxDx * pxDx + pxDy * pxDy < minDistPx * minDistPx) {
+      return points;
+    }
+    return [...points, nextPt];
+  }
+
+  const minDeltaNorm =
+    typeof minDeltaOrOptions === 'number'
+      ? minDeltaOrOptions
+      : minDeltaOrOptions.minDeltaNorm ?? 0.0016;
+
   if (dx * dx + dy * dy < minDeltaNorm * minDeltaNorm) {
     return points;
   }
 
   return [...points, nextPt];
+}
+
+/**
+ * Precision-preserving Ramer-Douglas-Peucker simplification in aspect-ratio-corrected normalized space.
+ * Run once on stroke commit (`pointerup`) with a tight epsilon (e.g. `0.00012` for pen) so micro-letters
+ * retain every visual corner/curve while stripping redundant collinear 240Hz samples to save Firestore space.
+ */
+export function simplifyStrokePoints(
+  points: NormalizedStrokePoint[],
+  epsilonNorm = 0.00012,
+  aspectRatio = 1.414
+): NormalizedStrokePoint[] {
+  if (points.length <= 2 || epsilonNorm <= 0) return points;
+  const safeRatio = Number.isFinite(aspectRatio) && aspectRatio > 0.2 ? aspectRatio : 1.414;
+
+  const keep = new Uint8Array(points.length);
+  keep[0] = 1;
+  keep[points.length - 1] = 1;
+
+  const stack: Array<[number, number]> = [[0, points.length - 1]];
+  while (stack.length > 0) {
+    const [start, end] = stack.pop()!;
+    if (end <= start + 1) continue;
+
+    const a = points[start];
+    const b = points[end];
+    const ax = a.x;
+    const ay = a.y * safeRatio;
+    const bx = b.x;
+    const by = b.y * safeRatio;
+
+    let maxDist = -1;
+    let maxIdx = -1;
+
+    for (let i = start + 1; i < end; i++) {
+      const p = points[i];
+      const d = pointToSegmentDistance(p.x, p.y * safeRatio, ax, ay, bx, by);
+      if (d > maxDist) {
+        maxDist = d;
+        maxIdx = i;
+      }
+    }
+
+    if (maxDist > epsilonNorm && maxIdx !== -1) {
+      keep[maxIdx] = 1;
+      stack.push([start, maxIdx], [maxIdx, end]);
+    }
+  }
+
+  const simplified: NormalizedStrokePoint[] = [];
+  for (let i = 0; i < points.length; i++) {
+    if (keep[i]) simplified.push(points[i]);
+  }
+  return simplified;
 }
 
 /**
@@ -334,7 +524,7 @@ export function sanitizeStroke(raw: unknown): PdfAnnotationStroke | null {
       : PEN_COLORS[0].hex;
 
   const widthRaw = typeof obj.width === 'number' && Number.isFinite(obj.width) ? obj.width : 0.004;
-  const width = Math.max(0.001, Math.min(0.08, Math.round(widthRaw * 10000) / 10000));
+  const width = Math.max(0.0005, Math.min(0.08, Math.round(widthRaw * 10000) / 10000));
 
   const opacityRaw =
     typeof obj.opacity === 'number' && Number.isFinite(obj.opacity)
@@ -463,7 +653,7 @@ export function drawIncrementalPenSegment(
   const len = pts.length;
   if (len === 0 || cssWidth <= 0 || cssHeight <= 0) return;
 
-  const basePxWidth = Math.max(1.2, stroke.width * cssWidth);
+  const basePxWidth = Math.max(MIN_RENDERED_STROKE_PX, stroke.width * cssWidth);
   ctx.save();
   ctx.globalCompositeOperation = 'source-over';
   ctx.globalAlpha = stroke.opacity;
@@ -526,7 +716,7 @@ export function drawStrokeOnContext(
   const pts = stroke.points;
   if (pts.length === 0 || cssWidth <= 0 || cssHeight <= 0) return;
 
-  const basePxWidth = Math.max(1.2, stroke.width * cssWidth);
+  const basePxWidth = Math.max(MIN_RENDERED_STROKE_PX, stroke.width * cssWidth);
 
   ctx.save();
   // Always draw with 'source-over' on the transparent annotation canvas;
@@ -543,7 +733,7 @@ export function drawStrokeOnContext(
     const x = pts[0].x * cssWidth;
     const y = pts[0].y * cssHeight;
     ctx.beginPath();
-    ctx.arc(x, y, w / 2, 0, Math.PI * 2);
+    ctx.arc(x, y, Math.max(0.35, w / 2), 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
     return;
@@ -574,12 +764,41 @@ export function drawStrokeOnContext(
     return;
   }
 
-  // Opaque pen: smooth midpoint-to-midpoint quadratic curves with gently low-pass-filtered pressure modulation
+  // Opaque pen: smooth midpoint-to-midpoint quadratic curves
   if (pts.length === 2) {
     ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, pts[1].p);
     ctx.beginPath();
     ctx.moveTo(pts[0].x * cssWidth, pts[0].y * cssHeight);
     ctx.lineTo(pts[1].x * cssWidth, pts[1].y * cssHeight);
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  // Detect whether stylus pressure varies meaningfully across the stroke.
+  // When uniform (e.g. light micro-writing or mouse), render as a single unbroken quadratic path
+  // for crispest sub-pixel antialiasing and zero joint artifacts.
+  let minP = pts[0].p;
+  let maxP = pts[0].p;
+  for (let i = 1; i < pts.length; i++) {
+    const p = pts[i].p;
+    if (p < minP) minP = p;
+    if (p > maxP) maxP = p;
+  }
+
+  if (maxP - minP < 0.04) {
+    ctx.lineWidth = computeModulatedStrokeWidth(basePxWidth, (minP + maxP) / 2);
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x * cssWidth, pts[0].y * cssHeight);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const currX = pts[i].x * cssWidth;
+      const currY = pts[i].y * cssHeight;
+      const nextX = pts[i + 1].x * cssWidth;
+      const nextY = pts[i + 1].y * cssHeight;
+      ctx.quadraticCurveTo(currX, currY, (currX + nextX) / 2, (currY + nextY) / 2);
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last.x * cssWidth, last.y * cssHeight);
     ctx.stroke();
     ctx.restore();
     return;

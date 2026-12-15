@@ -10,8 +10,11 @@ import {
   EyeOff,
   Highlighter,
   Loader2,
+  Minus,
+  Palette,
   PenTool,
   Pencil,
+  Plus,
   Redo2,
   Trash2,
   Undo2,
@@ -22,12 +25,24 @@ import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist/types/src/display/
 import { usePdfAnnotations } from '../hooks/usePdfAnnotations';
 import { loadPdfJs } from '../lib/pdfJsLoader';
 import {
+  clampHighlighterWidth,
+  clampPenWidth,
+  formatTipSizeMm,
   HIGHLIGHTER_COLORS,
   HIGHLIGHTER_OPACITY,
-  HIGHLIGHTER_WIDTH_NORM,
+  HIGHLIGHTER_THICKNESS_VALUES,
+  HIGHLIGHTER_WIDTH_MAX,
+  HIGHLIGHTER_WIDTH_MIN,
+  HIGHLIGHTER_WIDTH_STEP,
+  loadAnnotationToolPrefs,
   PEN_COLORS,
   PEN_THICKNESS_VALUES,
+  PEN_WIDTH_MAX,
+  PEN_WIDTH_MIN,
+  PEN_WIDTH_STEP,
+  saveAnnotationToolPrefs,
   type AnnotationTool,
+  type HighlighterThicknessPreset,
   type PdfAnnotationStroke,
   type PenThicknessPreset,
 } from '../utils/pdfAnnotations';
@@ -141,9 +156,12 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
         const targetCssWidth = Math.max(240, Math.min(containerWidth - 20, maxPageWidth)) * zoom;
         const cssScale = targetCssWidth / Math.max(1, baseViewport.width);
-        const outputScale = Math.min(window.devicePixelRatio || 1, 2);
+        const rawOutputScale = Math.min(window.devicePixelRatio || 1, 2);
 
         const viewport = page.getViewport({ scale: cssScale });
+        const maxSide = Math.max(viewport.width, viewport.height, 1);
+        const outputScale =
+          maxSide * rawOutputScale > 4096 ? Math.max(1, 4096 / maxSide) : rawOutputScale;
         const canvas = canvasRef.current;
         if (!canvas || cancelled) return;
 
@@ -304,14 +322,29 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [parseError, setParseError] = useState<string | null>(null);
   const [fallbackBlobUrl, setFallbackBlobUrl] = useState<string | null>(null);
 
-  // Annotation toolbar state (automatic pen vs. touch/palm detection, no manual input mode toggle)
+  // Annotation toolbar state (automatic pen vs. touch/palm detection, persisted colors & adjustable tip widths)
+  const initialPrefsRef = useRef(loadAnnotationToolPrefs());
   const [isAnnotating, setIsAnnotating] = useState(false);
   const [activeTool, setActiveTool] = useState<AnnotationTool>('highlighter');
-  const [highlighterColor, setHighlighterColor] = useState<string>(HIGHLIGHTER_COLORS[0].hex);
-  const [penColor, setPenColor] = useState<string>(PEN_COLORS[0].hex);
-  const [penThickness, setPenThickness] = useState<PenThicknessPreset>('thin');
+  const [highlighterColor, setHighlighterColor] = useState<string>(
+    initialPrefsRef.current.highlighterColor
+  );
+  const [highlighterWidth, setHighlighterWidth] = useState<number>(
+    initialPrefsRef.current.highlighterWidth
+  );
+  const [penColor, setPenColor] = useState<string>(initialPrefsRef.current.penColor);
+  const [penWidth, setPenWidth] = useState<number>(initialPrefsRef.current.penWidth);
   const [showAnnotations, setShowAnnotations] = useState(true);
   const [confirmClearPage, setConfirmClearPage] = useState<number | null>(null);
+
+  useEffect(() => {
+    saveAnnotationToolPrefs({
+      penColor,
+      penWidth,
+      highlighterColor,
+      highlighterWidth,
+    });
+  }, [penColor, penWidth, highlighterColor, highlighterWidth]);
 
   const {
     docId,
@@ -363,11 +396,15 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   };
 
   const activeColor = activeTool === 'highlighter' ? highlighterColor : penColor;
-  const activeWidth =
-    activeTool === 'highlighter'
-      ? HIGHLIGHTER_WIDTH_NORM
-      : PEN_THICKNESS_VALUES[penThickness].width;
-  const activeOpacity = activeTool === 'highlighter' ? HIGHLIGHTER_OPACITY : 0.96;
+  const activeWidth = activeTool === 'highlighter' ? highlighterWidth : penWidth;
+  const activeOpacity = activeTool === 'highlighter' ? HIGHLIGHTER_OPACITY : 1;
+
+  const isCustomPenColor = !PEN_COLORS.some(
+    (c) => c.hex.toLowerCase() === penColor.toLowerCase()
+  );
+  const isCustomHighlighterColor = !HIGHLIGHTER_COLORS.some(
+    (c) => c.hex.toLowerCase() === highlighterColor.toLowerCase()
+  );
 
   const currentPageStrokes = annotationsByPage[String(currentPage)] ?? [];
   const totalDocStrokes = Object.values(annotationsByPage).reduce(
@@ -920,8 +957,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           data-doc-id={docId}
           className="w-full max-w-full overflow-x-hidden px-2.5 sm:px-3 py-1.5 bg-[#0a101c] border-b border-[#223047] flex flex-col gap-1.5 shrink-0"
         >
-          <div className="flex flex-wrap items-center gap-1.5 w-full max-w-full">
-            {/* Drawing Tools */}
+          {/* Row 1: Primary Tools + Page History Actions */}
+          <div className="flex flex-wrap items-center justify-between gap-1.5 w-full max-w-full">
             <div className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5">
               <button
                 type="button"
@@ -929,7 +966,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 aria-pressed={activeTool === 'highlighter'}
                 aria-label="Subrayador translúcido"
                 data-testid="pdf-tool-highlighter"
-                className={`min-h-[30px] px-2 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
                   activeTool === 'highlighter'
                     ? 'bg-amber-400 text-slate-950'
                     : 'text-slate-300 hover:text-white'
@@ -942,9 +979,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 type="button"
                 onClick={() => setActiveTool('pen')}
                 aria-pressed={activeTool === 'pen'}
-                aria-label="Bolígrafo fino"
+                aria-label="Bolígrafo de precisión"
                 data-testid="pdf-tool-pen"
-                className={`min-h-[30px] px-2 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
                   activeTool === 'pen'
                     ? 'bg-sky-400 text-slate-950'
                     : 'text-slate-300 hover:text-white'
@@ -959,7 +996,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 aria-pressed={activeTool === 'eraser'}
                 aria-label="Goma inteligente por trazo"
                 data-testid="pdf-tool-eraser"
-                className={`min-h-[30px] px-2 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
                   activeTool === 'eraser'
                     ? 'bg-rose-400 text-slate-950'
                     : 'text-slate-300 hover:text-white'
@@ -970,91 +1007,14 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               </button>
             </div>
 
-            {/* Contextual Colors & Thickness */}
-            {activeTool === 'highlighter' && (
-              <div className="inline-flex items-center gap-1 px-1" role="group" aria-label="Colores de subrayador">
-                {HIGHLIGHTER_COLORS.map((color) => {
-                  const selected = highlighterColor === color.hex;
-                  return (
-                    <button
-                      key={color.id}
-                      type="button"
-                      onClick={() => setHighlighterColor(color.hex)}
-                      aria-label={`Color subrayador ${color.label}`}
-                      aria-pressed={selected}
-                      data-testid={`pdf-color-${color.id}`}
-                      className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-transform ${
-                        selected ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0a101c] scale-105' : 'opacity-80 hover:opacity-100'
-                      }`}
-                    >
-                      <span
-                        className={`w-5 h-5 rounded-full block border border-black/25 ${color.swatchClass}`}
-                      />
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {activeTool === 'pen' && (
-              <div className="inline-flex flex-wrap items-center gap-1.5">
-                <div className="inline-flex items-center gap-1 px-1" role="group" aria-label="Colores de bolígrafo">
-                  {PEN_COLORS.map((color) => {
-                    const selected = penColor === color.hex;
-                    return (
-                      <button
-                        key={color.id}
-                        type="button"
-                        onClick={() => setPenColor(color.hex)}
-                        aria-label={`Color bolígrafo ${color.label}`}
-                        aria-pressed={selected}
-                        data-testid={`pdf-pen-color-${color.id}`}
-                        className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-transform ${
-                          selected ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0a101c] scale-105' : 'opacity-85 hover:opacity-100'
-                        }`}
-                      >
-                        <span
-                          className={`w-5 h-5 rounded-full block border border-white/40 ${color.swatchClass}`}
-                        />
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5" role="group" aria-label="Grosor de bolígrafo">
-                  {(['thin', 'medium', 'thick'] as PenThicknessPreset[]).map((preset) => {
-                    const selected = penThickness === preset;
-                    const dotSize = preset === 'thin' ? 'w-1.5 h-1.5' : preset === 'medium' ? 'w-2 h-2' : 'w-2.5 h-2.5';
-                    return (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setPenThickness(preset)}
-                        aria-label={`Grosor ${PEN_THICKNESS_VALUES[preset].label}`}
-                        aria-pressed={selected}
-                        data-testid={`pdf-thickness-${preset}`}
-                        className={`min-h-[28px] px-2 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                          selected
-                            ? 'bg-slate-200 text-slate-950'
-                            : 'text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        <span className={`rounded-full bg-current ${dotSize}`} />
-                        <span>{PEN_THICKNESS_VALUES[preset].label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
             {activeTool === 'eraser' && (
               <span className="text-[11px] text-slate-300 px-1">
                 Toca o arrastra sobre un trazo para borrarlo entero
               </span>
             )}
 
-            {/* Close annotation bar / Read-only */}
-            <div className="inline-flex items-center gap-1 ml-auto sm:ml-0">
+            {/* Right controls: Read-only + Per-page Undo / Redo / Visibility / Clear */}
+            <div className="inline-flex flex-wrap items-center gap-1 ml-auto">
               <button
                 type="button"
                 onClick={exitToReadOnly}
@@ -1066,10 +1026,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 <BookOpen className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden md:inline">Solo lectura</span>
               </button>
-            </div>
-
-            {/* Per-page Undo / Redo / Visibility / Clear */}
-            <div className="inline-flex items-center gap-1">
               <button
                 type="button"
                 disabled={!canUndoPage(currentPage)}
@@ -1122,6 +1078,305 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Row 2: Expanded Color Palette + Adjustable Tip Control (Pen & Highlighter) */}
+          {activeTool === 'highlighter' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#1a2538] w-full max-w-full">
+              {/* 8 Highlighter Colors + Custom Color */}
+              <div
+                className="inline-flex flex-wrap items-center gap-1"
+                role="group"
+                aria-label="Colores de subrayador"
+              >
+                {HIGHLIGHTER_COLORS.map((color) => {
+                  const selected = highlighterColor.toLowerCase() === color.hex.toLowerCase();
+                  return (
+                    <button
+                      key={color.id}
+                      type="button"
+                      onClick={() => setHighlighterColor(color.hex)}
+                      aria-label={`Color subrayador ${color.label}`}
+                      aria-pressed={selected}
+                      title={color.label}
+                      data-testid={`pdf-color-${color.id}`}
+                      className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-transform ${
+                        selected
+                          ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0a101c] scale-105'
+                          : 'opacity-85 hover:opacity-100'
+                      }`}
+                    >
+                      <span
+                        className={`w-5 h-5 rounded-full block border border-black/25 ${color.swatchClass}`}
+                      />
+                    </button>
+                  );
+                })}
+                <label
+                  title="Elegir color personalizado de subrayador"
+                  className={`relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer border transition-transform ${
+                    isCustomHighlighterColor
+                      ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0a101c] scale-105 border-white/60'
+                      : 'border-[#334663] bg-[#111927] hover:border-amber-300'
+                  }`}
+                  style={isCustomHighlighterColor ? { backgroundColor: highlighterColor } : undefined}
+                >
+                  <Palette
+                    className={`w-3.5 h-3.5 pointer-events-none ${
+                      isCustomHighlighterColor ? 'text-slate-950 drop-shadow-sm' : 'text-slate-300'
+                    }`}
+                  />
+                  <input
+                    type="color"
+                    value={highlighterColor}
+                    onChange={(e) => setHighlighterColor(e.target.value)}
+                    aria-label="Color personalizado de subrayador"
+                    data-testid="pdf-highlighter-color-custom"
+                    className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                  />
+                </label>
+              </div>
+
+              {/* Adjustable Highlighter Tip */}
+              <div className="inline-flex flex-wrap items-center gap-1.5">
+                <div
+                  className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5"
+                  role="group"
+                  aria-label="Grosor predefinido de subrayador"
+                >
+                  {(['thin', 'medium', 'wide'] as HighlighterThicknessPreset[]).map((preset) => {
+                    const presetWidth = HIGHLIGHTER_THICKNESS_VALUES[preset].width;
+                    const selected = Math.abs(highlighterWidth - presetWidth) < 0.0012;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setHighlighterWidth(presetWidth)}
+                        aria-label={`Punta subrayador ${HIGHLIGHTER_THICKNESS_VALUES[preset].label}`}
+                        aria-pressed={selected}
+                        data-testid={`pdf-hl-thickness-${preset}`}
+                        className={`min-h-[26px] px-2 rounded-md text-[11px] font-semibold cursor-pointer transition-colors ${
+                          selected
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {HIGHLIGHTER_THICKNESS_VALUES[preset].label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#111927] border border-[#223047] px-2 py-1">
+                  <span
+                    aria-hidden="true"
+                    className="w-5 h-5 rounded bg-white/95 border border-slate-600/40 flex items-center justify-center shrink-0"
+                  >
+                    <span
+                      className="block rounded-full"
+                      style={{
+                        width: '14px',
+                        height: `${Math.max(3, Math.min(14, Math.round(((highlighterWidth - HIGHLIGHTER_WIDTH_MIN) / (HIGHLIGHTER_WIDTH_MAX - HIGHLIGHTER_WIDTH_MIN)) * 11 + 3)))}px`,
+                        backgroundColor: highlighterColor,
+                        opacity: 0.85,
+                      }}
+                    />
+                  </span>
+                  <button
+                    type="button"
+                    disabled={highlighterWidth <= HIGHLIGHTER_WIDTH_MIN}
+                    onClick={() =>
+                      setHighlighterWidth((w) => clampHighlighterWidth(w - HIGHLIGHTER_WIDTH_STEP))
+                    }
+                    aria-label="Reducir punta del subrayador"
+                    data-testid="pdf-tip-decrease"
+                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <input
+                    type="range"
+                    min={HIGHLIGHTER_WIDTH_MIN}
+                    max={HIGHLIGHTER_WIDTH_MAX}
+                    step={0.001}
+                    value={highlighterWidth}
+                    onChange={(e) => setHighlighterWidth(clampHighlighterWidth(Number(e.target.value)))}
+                    aria-label="Ajustar punta del subrayador"
+                    data-testid="pdf-tip-width-slider"
+                    className="w-20 sm:w-24 accent-amber-400 cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    disabled={highlighterWidth >= HIGHLIGHTER_WIDTH_MAX}
+                    onClick={() =>
+                      setHighlighterWidth((w) => clampHighlighterWidth(w + HIGHLIGHTER_WIDTH_STEP))
+                    }
+                    aria-label="Aumentar punta del subrayador"
+                    data-testid="pdf-tip-increase"
+                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                  <span
+                    data-testid="pdf-tip-size-label"
+                    className="text-[11px] font-mono-num text-amber-200 min-w-[44px] text-right whitespace-nowrap"
+                  >
+                    {formatTipSizeMm(highlighterWidth)}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTool === 'pen' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#1a2538] w-full max-w-full">
+              {/* 8 Pen Colors + Custom Color */}
+              <div
+                className="inline-flex flex-wrap items-center gap-1"
+                role="group"
+                aria-label="Colores de bolígrafo"
+              >
+                {PEN_COLORS.map((color) => {
+                  const selected = penColor.toLowerCase() === color.hex.toLowerCase();
+                  return (
+                    <button
+                      key={color.id}
+                      type="button"
+                      onClick={() => setPenColor(color.hex)}
+                      aria-label={`Color bolígrafo ${color.label}`}
+                      aria-pressed={selected}
+                      title={color.label}
+                      data-testid={`pdf-pen-color-${color.id}`}
+                      className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-transform ${
+                        selected
+                          ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0a101c] scale-105'
+                          : 'opacity-85 hover:opacity-100'
+                      }`}
+                    >
+                      <span
+                        className={`w-5 h-5 rounded-full block border border-white/40 ${color.swatchClass}`}
+                      />
+                    </button>
+                  );
+                })}
+                <label
+                  title="Elegir color personalizado de bolígrafo"
+                  className={`relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer border transition-transform ${
+                    isCustomPenColor
+                      ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0a101c] scale-105 border-white/70'
+                      : 'border-[#334663] bg-[#111927] hover:border-sky-300'
+                  }`}
+                  style={isCustomPenColor ? { backgroundColor: penColor } : undefined}
+                >
+                  <Palette
+                    className={`w-3.5 h-3.5 pointer-events-none ${
+                      isCustomPenColor ? 'text-white drop-shadow' : 'text-slate-300'
+                    }`}
+                  />
+                  <input
+                    type="color"
+                    value={penColor}
+                    onChange={(e) => setPenColor(e.target.value)}
+                    aria-label="Color personalizado de bolígrafo"
+                    data-testid="pdf-pen-color-custom"
+                    className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                  />
+                </label>
+              </div>
+
+              {/* Adjustable Pen Tip (Micro..Grueso presets + Fine continuous slider + mm readout) */}
+              <div className="inline-flex flex-wrap items-center gap-1.5">
+                <div
+                  className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5"
+                  role="group"
+                  aria-label="Grosor de bolígrafo"
+                >
+                  {(['micro', 'thin', 'medium', 'thick'] as PenThicknessPreset[]).map((preset) => {
+                    const presetWidth = PEN_THICKNESS_VALUES[preset].width;
+                    const selected = Math.abs(penWidth - presetWidth) < 0.00018;
+                    const dotSize =
+                      preset === 'micro'
+                        ? 'w-1 h-1'
+                        : preset === 'thin'
+                        ? 'w-1.5 h-1.5'
+                        : preset === 'medium'
+                        ? 'w-2 h-2'
+                        : 'w-2.5 h-2.5';
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setPenWidth(presetWidth)}
+                        aria-label={`Punta ${PEN_THICKNESS_VALUES[preset].label}`}
+                        aria-pressed={selected}
+                        data-testid={`pdf-thickness-${preset}`}
+                        className={`min-h-[26px] px-2 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                          selected
+                            ? 'bg-sky-400 text-slate-950'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        <span className={`rounded-full bg-current ${dotSize}`} />
+                        <span>{PEN_THICKNESS_VALUES[preset].label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#111927] border border-[#223047] px-2 py-1">
+                  <span
+                    aria-hidden="true"
+                    className="w-5 h-5 rounded-full bg-white/95 border border-slate-600/40 flex items-center justify-center shrink-0"
+                  >
+                    <span
+                      className="block rounded-full"
+                      style={{
+                        width: `${Math.max(2, Math.min(14, Math.round(((penWidth - PEN_WIDTH_MIN) / (PEN_WIDTH_MAX - PEN_WIDTH_MIN)) * 12 + 2)))}px`,
+                        height: `${Math.max(2, Math.min(14, Math.round(((penWidth - PEN_WIDTH_MIN) / (PEN_WIDTH_MAX - PEN_WIDTH_MIN)) * 12 + 2)))}px`,
+                        backgroundColor: penColor,
+                      }}
+                    />
+                  </span>
+                  <button
+                    type="button"
+                    disabled={penWidth <= PEN_WIDTH_MIN}
+                    onClick={() => setPenWidth((w) => clampPenWidth(w - PEN_WIDTH_STEP))}
+                    aria-label="Reducir punta del bolígrafo"
+                    data-testid="pdf-tip-decrease"
+                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <input
+                    type="range"
+                    min={PEN_WIDTH_MIN}
+                    max={PEN_WIDTH_MAX}
+                    step={0.0001}
+                    value={penWidth}
+                    onChange={(e) => setPenWidth(clampPenWidth(Number(e.target.value)))}
+                    aria-label="Ajustar punta del bolígrafo"
+                    data-testid="pdf-tip-width-slider"
+                    className="w-20 sm:w-24 accent-sky-400 cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    disabled={penWidth >= PEN_WIDTH_MAX}
+                    onClick={() => setPenWidth((w) => clampPenWidth(w + PEN_WIDTH_STEP))}
+                    aria-label="Aumentar punta del bolígrafo"
+                    data-testid="pdf-tip-increase"
+                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                  <span
+                    data-testid="pdf-tip-size-label"
+                    className="text-[11px] font-mono-num text-sky-200 min-w-[48px] text-right whitespace-nowrap"
+                  >
+                    {formatTipSizeMm(penWidth)}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Inline Confirmation for Clear Page (never window.confirm) */}
           {confirmClearPage === currentPage && currentPageStrokes.length > 0 && (

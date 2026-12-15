@@ -8,6 +8,7 @@ import {
   renderPageAnnotations,
   roundNormCoord,
   shouldAcceptPointerForDrawing,
+  simplifyStrokePoints,
   type AnnotationTool,
   type PdfAnnotationStroke,
 } from '../utils/pdfAnnotations';
@@ -277,7 +278,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
       height,
       e.pressure,
       e.pointerType,
-      0.0012
+      { minDistPx: activeTool === 'pen' ? 0.6 : 1.8 }
     );
     const stroke: PdfAnnotationStroke = {
       id: `st_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -339,6 +340,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     if (!currentStroke) return;
 
     let nextPoints = currentStroke.points;
+    const minDistPx = currentStroke.tool === 'pen' ? 0.6 : 1.8;
     for (let i = 0; i < samples.length; i++) {
       const s = samples[i];
       nextPoints = appendNormalizedPoint(
@@ -349,7 +351,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         height,
         s.pressure,
         s.pointerType || e.pointerType,
-        0.0012
+        { minDistPx }
       );
     }
 
@@ -400,17 +402,39 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     const completed = activeStrokeRef.current;
     activeStrokeRef.current = null;
 
+    let finalPoints = completed ? completed.points : [];
+    const rect = e.currentTarget.getBoundingClientRect();
+    const width = rect.width > 0 ? rect.width : cssWidth;
+    const height = rect.height > 0 ? rect.height : cssHeight;
+
+    // Capture exact lift endpoint on pointerup so tiny letters, accents, commas and short ticks never clip
+    if (completed && mode === 'up' && width > 0 && height > 0) {
+      finalPoints = appendNormalizedPoint(
+        finalPoints,
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+        width,
+        height,
+        e.pressure,
+        e.pointerType,
+        { minDistPx: 0.25 }
+      );
+    }
+
     // On pointerup commit any non-empty stroke; on pointercancel preserve real strokes (>= 2 points)
     // so accidental OS edge/gesture interrupts never erase what the user just wrote or underlined.
     const shouldCommit = Boolean(
-      completed && (mode === 'up' ? completed.points.length > 0 : completed.points.length >= 2)
+      completed && (mode === 'up' ? finalPoints.length > 0 : finalPoints.length >= 2)
     );
 
     if (shouldCommit && completed) {
+      const aspectRatio = height / Math.max(1, width);
+      const epsilon = completed.tool === 'pen' ? 0.0001 : 0.0005;
+      const compactedPoints = simplifyStrokePoints(finalPoints, epsilon, aspectRatio);
       onInteractPage?.(pageNumber);
       onAddStroke(pageNumber, {
         ...completed,
-        points: [...completed.points],
+        points: [...compactedPoints],
       });
     } else {
       blitCommittedBuffer();

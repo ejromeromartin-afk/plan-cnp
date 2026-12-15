@@ -11,7 +11,7 @@ export interface PinchGeometry {
 }
 
 export const PDF_MIN_ZOOM = 0.6;
-export const PDF_MAX_ZOOM = 3.0;
+export const PDF_MAX_ZOOM = 4.0;
 
 /**
  * Computes Euclidean distance and midpoint between two finger contacts.
