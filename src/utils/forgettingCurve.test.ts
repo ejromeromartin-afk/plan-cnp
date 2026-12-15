@@ -8,6 +8,9 @@ import {
   computeRetentionAtDay,
   computeStabilityDays,
   extractTopicsFromHistoryLabel,
+  mergeTopicTouchMaps,
+  reconcileTopicTouchMapWithReadTopics,
+  removeTopicTouch,
 } from './forgettingCurve';
 import { BASE_QUESTIONS } from '../data/studyData';
 import { RUN_PLANS, STRENGTH_WORKOUTS } from '../data/workouts';
@@ -252,4 +255,29 @@ test('registerHistoricalTopicStudy backfills past-date study sessions with accur
   assert.equal(previewFuture.retentionPct, 100);
 });
 
+test('removeTopicTouch deletes only the selected topic and explicit removals do not resurrect during merge or reconcile', () => {
+  const now = Date.UTC(2026, 11, 15, 10, 0, 0);
+  const initial = applyTopicTouches({}, [14, 26], 'tema_leido', now, 0.85);
+  assert.ok(initial[14]);
+  assert.ok(initial[26]);
 
+  const afterRemove = removeTopicTouch(initial, 14);
+  assert.equal(afterRemove[14], undefined);
+  assert.ok(afterRemove[26]);
+
+  // Reconciling with readTopics['14'] = false must not re-add Tema 14
+  const reconciled = reconcileTopicTouchMapWithReadTopics(afterRemove, {
+    '14': false,
+    '26': true,
+  });
+  assert.equal(reconciled.next[14], undefined);
+  assert.ok(reconciled.next[26]);
+
+  // Merging stale local (with Tema 14) against remote where Tema 14 was explicitly removed (readTopics['14'] === false)
+  // must respect the removal while preserving unrelated offline local additions (Tema 30)
+  const staleLocal = applyTopicTouches(initial, [30], 'tema_leido', now, 0.85);
+  const merged = mergeTopicTouchMaps(staleLocal, afterRemove, { '14': false, '26': true });
+  assert.equal(merged[14], undefined);
+  assert.ok(merged[26]);
+  assert.ok(merged[30]);
+});

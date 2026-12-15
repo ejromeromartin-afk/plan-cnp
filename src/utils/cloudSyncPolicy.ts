@@ -140,17 +140,29 @@ export function mergeRemoteWorkoutLogs(params: {
 }): {
   merged: WorkoutLog[];
   toUpload: WorkoutLog[];
+  toUpdate: WorkoutLog[];
   confirmedUploadedIds: string[];
 } {
   const { remoteLogs, localLogs, pendingUploadIds } = params;
-  const remoteIds = new Set(remoteLogs.map((l) => l.id));
+  const remoteById = new Map<string, WorkoutLog>();
+  for (const r of remoteLogs) {
+    remoteById.set(r.id, r);
+  }
   const confirmedUploadedIds: string[] = [];
   const toUpload: WorkoutLog[] = [];
+  const toUpdate: WorkoutLog[] = [];
 
   for (const l of localLogs) {
-    if (remoteIds.has(l.id)) {
+    const remoteExisting = remoteById.get(l.id);
+    if (remoteExisting) {
       if (pendingUploadIds.has(l.id)) {
-        confirmedUploadedIds.push(l.id);
+        if (remoteExisting.date === l.date && remoteExisting.dayKey === l.dayKey) {
+          confirmedUploadedIds.push(l.id);
+        } else {
+          // Local copy holds an unsynced date/dayKey change while offline/quota-paused
+          remoteById.set(l.id, l);
+          toUpdate.push(l);
+        }
       }
       continue;
     }
@@ -159,8 +171,12 @@ export function mergeRemoteWorkoutLogs(params: {
     }
   }
 
-  const merged = [...remoteLogs, ...toUpload].sort((a, b) => b.date.localeCompare(a.date));
-  return { merged, toUpload, confirmedUploadedIds };
+  const mergedById = new Map<string, WorkoutLog>(remoteById);
+  for (const l of toUpload) {
+    mergedById.set(l.id, l);
+  }
+  const merged = Array.from(mergedById.values()).sort((a, b) => b.date.localeCompare(a.date));
+  return { merged, toUpload, toUpdate, confirmedUploadedIds };
 }
 
 export function mergeRemoteBodyWeights(params: {

@@ -32,6 +32,7 @@ interface StudyForgettingCurveCardProps {
     studiedDateIso: string;
     reviewsCount: number;
   }) => void;
+  onRemoveTopic?: (temaNum: number) => void;
   onResetToZero?: () => void;
 }
 
@@ -88,6 +89,7 @@ export const StudyForgettingCurveCard: React.FC<StudyForgettingCurveCardProps> =
   onPracticeTopic,
   onMarkTopicReviewed,
   onRegisterHistoricalTopics,
+  onRemoveTopic,
   onResetToZero,
 }) => {
   const resolvedTodayIso = todayIso || getTodayISO();
@@ -448,12 +450,29 @@ export const StudyForgettingCurveCard: React.FC<StudyForgettingCurveCardProps> =
             <span className="text-emerald-400 font-semibold">≥82% Fresco</span>
           </div>
           {selectedPoint && (
-            <div className="font-mono-num text-slate-200">
-              <strong className="text-white">T{selectedPoint.tema}</strong> ·{' '}
-              <span className={STATUS_STYLE[selectedPoint.status].textClass}>
-                {selectedPoint.retentionPct}%
-              </span>{' '}
-              · {selectedPoint.touches} repaso(s) · {SOURCE_LABEL_ES[selectedPoint.lastSource]} · Estabilidad {selectedPoint.stabilityDays}d
+            <div className="flex flex-wrap items-center gap-2 font-mono-num text-slate-200">
+              <span>
+                <strong className="text-white">T{selectedPoint.tema}</strong> ·{' '}
+                <span className={STATUS_STYLE[selectedPoint.status].textClass}>
+                  {selectedPoint.retentionPct}%
+                </span>{' '}
+                · {selectedPoint.touches} repaso(s) · {SOURCE_LABEL_ES[selectedPoint.lastSource]} · Estabilidad {selectedPoint.stabilityDays}d
+              </span>
+              {onRemoveTopic && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = selectedPoint.tema;
+                    setSelectedTema(null);
+                    onRemoveTopic(target);
+                  }}
+                  aria-label={`Quitar Tema ${selectedPoint.tema} de la curva`}
+                  className="font-sans px-2 py-0.5 rounded-md bg-[#111927] border border-[#223047] hover:border-rose-400/60 text-[10px] font-semibold text-slate-300 hover:text-rose-300 inline-flex items-center gap-1 cursor-pointer transition-colors"
+                >
+                  <Trash2 className="w-3 h-3" aria-hidden="true" />
+                  <span>Quitar</span>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -484,13 +503,14 @@ export const StudyForgettingCurveCard: React.FC<StudyForgettingCurveCardProps> =
               </p>
             </div>
           ) : (
-            <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-              {dataset.topics.slice(0, 12).map((pt) => {
+            <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+              {dataset.topics.map((pt) => {
                 const st = STATUS_STYLE[pt.status];
                 const isSel = selectedPoint?.tema === pt.tema;
                 return (
                   <div
                     key={pt.tema}
+                    data-testid={`forgetting-topic-row-${pt.tema}`}
                     onClick={() => setSelectedTema(pt.tema)}
                     className={`rounded-xl border p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition-colors cursor-pointer ${
                       isSel
@@ -529,7 +549,7 @@ export const StudyForgettingCurveCard: React.FC<StudyForgettingCurveCardProps> =
                         title="Marcar tema como repasado hoy para subir su retención al 100%"
                         className="min-h-[34px] px-2.5 rounded-lg bg-[#111927] border border-[#223047] hover:border-emerald-400 text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                       >
-                        <RotateCcw className="w-3 h-3" />
+                        <RotateCcw className="w-3 h-3" aria-hidden="true" />
                         Repasado
                       </button>
                       <button
@@ -540,9 +560,25 @@ export const StudyForgettingCurveCard: React.FC<StudyForgettingCurveCardProps> =
                         }}
                         className="min-h-[34px] px-3 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                       >
-                        <Play className="w-3 h-3" />
+                        <Play className="w-3 h-3" aria-hidden="true" />
                         Test
                       </button>
+                      {onRemoveTopic && (
+                        <button
+                          type="button"
+                          data-testid={`forgetting-remove-topic-${pt.tema}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (selectedTema === pt.tema) setSelectedTema(null);
+                            onRemoveTopic(pt.tema);
+                          }}
+                          aria-label={`Quitar Tema ${pt.tema} de la curva del olvido`}
+                          title="Quitar este tema de la curva del olvido"
+                          className="min-h-[34px] min-w-[34px] px-2 rounded-lg bg-[#111927] border border-[#223047] hover:border-rose-400/60 text-slate-400 hover:text-rose-300 inline-flex items-center justify-center cursor-pointer transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 );

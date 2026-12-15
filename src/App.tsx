@@ -71,6 +71,7 @@ import {
   mergeTopicTouchMaps,
   reconcileTopicTouchMapWithReadTopics,
   registerHistoricalTopicStudy,
+  removeTopicTouch,
   sanitizeTopicTouchMap,
   type TopicTouchMap,
   type TopicTouchSource,
@@ -225,7 +226,8 @@ function PlanCnpApp() {
   const [topicTouchMap, setTopicTouchMap] = useState<TopicTouchMap>(() =>
     mergeTopicTouchMaps(
       loadSavedTopicTouches(),
-      sanitizeTopicTouchMap(studyStore.studyState.topicTouches)
+      sanitizeTopicTouchMap(studyStore.studyState.topicTouches),
+      studyStore.studyState.readTopics
     )
   );
   const topicTouchMapRef = useRef<TopicTouchMap>(topicTouchMap);
@@ -328,7 +330,11 @@ function PlanCnpApp() {
   // Keep Forgetting Curve touches aligned with Firestore studyState.topicTouches + auto-rescue readTopics
   useEffect(() => {
     const remoteMap = sanitizeTopicTouchMap(studyStore.studyState.topicTouches);
-    const merged = mergeTopicTouchMaps(topicTouchMapRef.current, remoteMap);
+    const merged = mergeTopicTouchMaps(
+      topicTouchMapRef.current,
+      remoteMap,
+      studyStore.studyState.readTopics
+    );
     const { next, changed: rescued } = reconcileTopicTouchMapWithReadTopics(
       merged,
       studyStore.studyState.readTopics
@@ -446,6 +452,25 @@ function PlanCnpApp() {
       studyStore.saveTopicTouches(next, readPatch);
     },
     [studyStore]
+  );
+
+  const handleRemoveTopicFromCurve = useCallback(
+    (temaNum: number) => {
+      if (!Number.isInteger(temaNum) || temaNum < 1 || temaNum > 45) return;
+      const next = removeTopicTouch(topicTouchMapRef.current, temaNum);
+      const nextJson = JSON.stringify(next);
+      topicTouchMapRef.current = next;
+      lastSavedTouchesJsonRef.current = nextJson;
+      setTopicTouchMap(next);
+      try {
+        window.localStorage.setItem(TOPIC_TOUCHES_STORAGE_KEY, nextJson);
+      } catch {
+        // Ignore storage quota errors
+      }
+      studyStore.saveTopicTouches(next, { [String(temaNum)]: false });
+      showToast(`Tema ${temaNum} quitado de la curva del olvido`);
+    },
+    [showToast, studyStore]
   );
 
   const handleResetTopicTouches = useCallback(() => {
@@ -1683,18 +1708,45 @@ function PlanCnpApp() {
             <UniversalWorkoutScreenshotCard
               currentWeightKg={store.profile.currentWeightKg}
               fallbackLocation={selectedWeeklyDay.ubicacion || undefined}
-              onAutoSaveWorkout={async (payload) => {
+              onAutoSaveWorkout={async (payload, parsedExtras) => {
                 const saved = await store.addWorkoutLog(payload);
                 if (coachSync.autoWhatsAppPrompt) {
                   setWhatsappPayload(
                     formatWorkoutWhatsAppMessage(
                       store.profile.displayName,
-                      payload,
+                      {
+                        ...payload,
+                        durationSec: parsedExtras?.durationSec || undefined,
+                        maxHr: parsedExtras?.maxHr || undefined,
+                        elevationGainM: parsedExtras?.elevationGainM || undefined,
+                        appSource: parsedExtras?.appSource || undefined,
+                        exercisesSummary: parsedExtras?.exercisesSummary || undefined,
+                      },
                       coachSync.coachUrl
                     )
                   );
                 }
                 return saved;
+              }}
+              onChangeWorkoutDate={async (logId, newDateIso, parsedExtras) => {
+                const updated = await store.updateWorkoutLogDate(logId, newDateIso);
+                if (updated && whatsappPayload?.kind === 'workout') {
+                  setWhatsappPayload(
+                    formatWorkoutWhatsAppMessage(
+                      store.profile.displayName,
+                      {
+                        ...updated,
+                        durationSec: parsedExtras?.durationSec || undefined,
+                        maxHr: parsedExtras?.maxHr || undefined,
+                        elevationGainM: parsedExtras?.elevationGainM || undefined,
+                        appSource: parsedExtras?.appSource || undefined,
+                        exercisesSummary: parsedExtras?.exercisesSummary || undefined,
+                      },
+                      coachSync.coachUrl
+                    )
+                  );
+                }
+                return updated;
               }}
               onDeleteWorkout={store.deleteWorkoutLog}
               onToast={showToast}
@@ -1890,6 +1942,7 @@ function PlanCnpApp() {
 
             <TrainingHistoryCard
               logs={store.logs}
+              onChangeLogDate={store.updateWorkoutLogDate}
               onDeleteLog={store.deleteWorkoutLog}
               onToast={showToast}
             />
@@ -1939,6 +1992,7 @@ function PlanCnpApp() {
             topicTouchMap={topicTouchMap}
             onRecordTopicTouches={handleRecordTopicTouches}
             onRegisterHistoricalTopics={handleRegisterHistoricalTopics}
+            onRemoveTopicFromCurve={handleRemoveTopicFromCurve}
             onToggleTopicRead={handleToggleTopicRead}
             onSaveDriveTemarioIndex={studyStore.saveDriveTemarioIndex}
             driveSyncNonce={driveSyncNonce}

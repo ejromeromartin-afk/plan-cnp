@@ -1,5 +1,6 @@
 import React, { useId, useState } from 'react';
 import {
+  CalendarDays,
   Camera,
   CheckCircle2,
   Loader2,
@@ -9,7 +10,12 @@ import {
 } from 'lucide-react';
 import type { WorkoutLog } from '../types/training';
 import { compressScreenshotFile } from '../utils/audioAndWakeLock';
-import { formatPace, formatShortDateES, getTodayISO } from '../utils/trainingMath';
+import { formatPace, getTodayISO } from '../utils/trainingMath';
+import {
+  formatWeekdayShortDateES,
+  isValidIsoCalendarDate,
+  shiftIsoCalendarDate,
+} from '../utils/workoutDateUtils';
 import {
   buildWorkoutLogFromParsed,
   parseApiJsonSafely,
@@ -21,8 +27,14 @@ interface UniversalWorkoutScreenshotCardProps {
   currentWeightKg: number;
   fallbackLocation?: string;
   onAutoSaveWorkout: (
-    payload: Omit<WorkoutLog, 'id' | 'userId' | 'createdAt' | 'updatedAt'>
+    payload: Omit<WorkoutLog, 'id' | 'userId' | 'createdAt' | 'updatedAt'>,
+    parsedExtras?: ParsedUniversalWorkout
   ) => Promise<WorkoutLog>;
+  onChangeWorkoutDate?: (
+    logId: string,
+    newDateIso: string,
+    parsedExtras?: ParsedUniversalWorkout
+  ) => Promise<WorkoutLog | null>;
   onDeleteWorkout: (logId: string) => Promise<void>;
   onToast: (msg: string) => void;
 }
@@ -40,6 +52,7 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
   currentWeightKg,
   fallbackLocation,
   onAutoSaveWorkout,
+  onChangeWorkoutDate,
   onDeleteWorkout,
   onToast,
 }) => {
@@ -97,7 +110,7 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
         fallbackLocation,
       });
 
-      const createdLog = await onAutoSaveWorkout(logPayload);
+      const createdLog = await onAutoSaveWorkout(logPayload, cleanParsed);
       setSavedResult({ parsed: cleanParsed, log: createdLog });
       onToast(`Entrenamiento guardado: ${createdLog.title}`);
     } catch (err) {
@@ -169,6 +182,16 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
     setPreparedShot(null);
     setErrorMsg(null);
     onToast('Registro deshecho');
+  };
+
+  const handleQuickChangeSavedDate = async (newDateIso: string) => {
+    if (!savedResult || !onChangeWorkoutDate) return;
+    if (!isValidIsoCalendarDate(newDateIso) || newDateIso === savedResult.log.date) return;
+    const updated = await onChangeWorkoutDate(savedResult.log.id, newDateIso, savedResult.parsed);
+    if (updated) {
+      setSavedResult({ parsed: savedResult.parsed, log: updated });
+      onToast(`Fecha cambiada al ${formatWeekdayShortDateES(updated.date)}`);
+    }
   };
 
   const modalityBadge = (modality: WorkoutLog['modality']) => {
@@ -326,7 +349,7 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
                 </h3>
 
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono-num text-slate-300">
-                  <span>{formatShortDateES(savedResult.log.date)}</span>
+                  <span>{formatWeekdayShortDateES(savedResult.log.date)}</span>
                   <span>{savedResult.log.durationMin} min</span>
                   {savedResult.log.distanceKm > 0 && (
                     <span className="text-emerald-400 font-semibold">
@@ -375,6 +398,33 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
               <span>Deshacer registro</span>
             </button>
           </div>
+
+          {onChangeWorkoutDate && (
+            <div className="pt-2.5 border-t border-[#1e2c42] flex flex-wrap items-center gap-2">
+              <span className="text-xs text-slate-400 inline-flex items-center gap-1.5">
+                <CalendarDays className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+                <span>¿Era de otro día?</span>
+              </span>
+              {savedResult.log.date !== shiftIsoCalendarDate(getTodayISO(), -1) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleQuickChangeSavedDate(shiftIsoCalendarDate(getTodayISO(), -1))
+                  }
+                  className="min-h-[32px] px-2.5 rounded-lg bg-[#111927] border border-[#223047] hover:border-sky-400/60 text-xs font-semibold text-sky-300 cursor-pointer"
+                >
+                  Mover a ayer
+                </button>
+              )}
+              <input
+                type="date"
+                value={savedResult.log.date}
+                onChange={(e) => void handleQuickChangeSavedDate(e.target.value)}
+                aria-label="Cambiar fecha del entrenamiento recién guardado"
+                className="min-h-[32px] px-2.5 rounded-lg bg-[#111927] border border-[#223047] text-xs font-mono-num text-white focus:outline-none focus:border-sky-400"
+              />
+            </div>
+          )}
         </div>
       )}
     </section>

@@ -197,6 +197,19 @@ test('mergeRemoteStudyHistory, mergeRemoteWorkoutLogs and mergeRemoteBodyWeights
     wRes.toUpload.map((l) => l.id),
     ['wl_offline']
   );
+  assert.deepEqual(wRes.toUpdate, []);
+
+  // Pending local date edit on an existing remote workout is preserved and queued in toUpdate
+  const wEditRes = mergeRemoteWorkoutLogs({
+    remoteLogs: [makeWorkout('wl_edit', '2026-12-15')],
+    localLogs: [{ ...makeWorkout('wl_edit', '2026-12-14'), dayKey: 'lunes' }],
+    pendingUploadIds: new Set(['wl_edit']),
+  });
+  assert.equal(wEditRes.merged[0]?.date, '2026-12-14');
+  assert.equal(wEditRes.merged[0]?.dayKey, 'lunes');
+  assert.deepEqual(wEditRes.toUpload, []);
+  assert.deepEqual(wEditRes.toUpdate.map((l) => l.id), ['wl_edit']);
+  assert.deepEqual(wEditRes.confirmedUploadedIds, []);
 
   const bwRes = mergeRemoteBodyWeights({
     remoteWeights: [makeWeight('bw_remote', '2026-12-05', 75.4)],

@@ -1,4 +1,6 @@
 import type { BodyStatus } from '../types/training';
+import type { WorkoutFitnessCardInput } from './workoutFitnessCard';
+import { renderAppleFitnessWorkoutCard } from './raulWorkoutFitnessRenderer';
 
 export interface RaulMetricBox {
   label: string;
@@ -62,6 +64,8 @@ export interface RaulReportCardData {
   };
   footerNote?: string;
   fileName: string;
+  /** When present on workout cards, renders the vertical Apple Fitness-style dark summary PNG */
+  workoutFitness?: WorkoutFitnessCardInput;
 }
 
 export interface RenderedRaulCard {
@@ -291,6 +295,9 @@ export async function renderRaulReportCard(
   data: RaulReportCardData
 ): Promise<RenderedRaulCard | null> {
   if (typeof document === 'undefined') return null;
+  if (data.workoutFitness) {
+    return renderAppleFitnessWorkoutCard(data.workoutFitness, data.fileName);
+  }
   const width = 1080;
   const hasLineChart = Boolean(data.lineChart && data.lineChart.points.length > 0);
   const height = hasLineChart ? 760 : 680;

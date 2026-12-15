@@ -646,17 +646,19 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         if (!snap.exists()) return;
         if (dirtyStudyStateRef.current && !snap.metadata.fromCache) return;
         const d = snap.data() as Partial<StudyStateData>;
+        const cleanReadTopics = sanitizeReadTopicsMap(d.readTopics);
         const next: StudyStateData = {
           cutoff: INTERNAL_COMPAT_CUTOFF,
           wrongMap: d.wrongMap || {},
           favMap: d.favMap || {},
           qStats: d.qStats || {},
           deletedQMap: d.deletedQMap || {},
-          readTopics: sanitizeReadTopicsMap(d.readTopics),
+          readTopics: cleanReadTopics,
           topicTouches: serializeTopicTouchMap(
             mergeTopicTouchMaps(
               sanitizeTopicTouchMap(studyStateRef.current.topicTouches),
-              sanitizeTopicTouchMap(d.topicTouches)
+              sanitizeTopicTouchMap(d.topicTouches),
+              cleanReadTopics
             )
           ),
           driveTemarioIndex: sanitizeDriveTemarioIndex(d.driveTemarioIndex),
@@ -745,17 +747,19 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
       if (stateSnap.exists()) {
         const d = stateSnap.data() as Partial<StudyStateData>;
+        const cleanReadTopics = sanitizeReadTopicsMap(d.readTopics);
         const nextState: StudyStateData = {
           cutoff: INTERNAL_COMPAT_CUTOFF,
           wrongMap: d.wrongMap || {},
           favMap: d.favMap || {},
           qStats: d.qStats || {},
           deletedQMap: d.deletedQMap || {},
-          readTopics: sanitizeReadTopicsMap(d.readTopics),
+          readTopics: cleanReadTopics,
           topicTouches: serializeTopicTouchMap(
             mergeTopicTouchMaps(
               sanitizeTopicTouchMap(studyStateRef.current.topicTouches),
-              sanitizeTopicTouchMap(d.topicTouches)
+              sanitizeTopicTouchMap(d.topicTouches),
+              cleanReadTopics
             )
           ),
           driveTemarioIndex: sanitizeDriveTemarioIndex(d.driveTemarioIndex),

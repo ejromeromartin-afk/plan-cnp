@@ -104,14 +104,23 @@ export function serializeTopicTouchMap(
 /**
  * Merges two TopicTouchMaps (e.g., local + Firestore) keeping the freshest review timestamp
  * and highest accumulated review count without dropping history.
+ * If `remoteReadTopics` marks a topic as `false` and it is absent from `remote`,
+ * treats it as explicitly removed from the curve so it does not resurrect.
  */
-export function mergeTopicTouchMaps(local: TopicTouchMap, remote: TopicTouchMap): TopicTouchMap {
+export function mergeTopicTouchMaps(
+  local: TopicTouchMap,
+  remote: TopicTouchMap,
+  remoteReadTopics?: Record<string, boolean>
+): TopicTouchMap {
   const merged: TopicTouchMap = { ...sanitizeTopicTouchMap(remote) };
   const cleanLocal = sanitizeTopicTouchMap(local);
   for (const [temaStr, locRec] of Object.entries(cleanLocal)) {
     const tema = Number(temaStr);
     const remRec = merged[tema];
     if (!remRec) {
+      if (remoteReadTopics && remoteReadTopics[String(tema)] === false) {
+        continue;
+      }
       merged[tema] = locRec;
       continue;
     }

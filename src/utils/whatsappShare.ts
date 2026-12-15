@@ -75,7 +75,13 @@ export function formatWorkoutWhatsAppMessage(
         WorkoutLog,
         'location' | 'cadenceSpm' | 'avgHr' | 'splits' | 'sensations' | 'source'
       >
-    >,
+    > & {
+      durationSec?: number;
+      maxHr?: number;
+      elevationGainM?: number;
+      appSource?: string;
+      exercisesSummary?: string[];
+    },
   coachUrl?: string
 ): WhatsAppSharePayload {
   const isRun = log.modality === 'run';
@@ -230,6 +236,33 @@ export function formatWorkoutWhatsAppMessage(
       ? `Nota: ${log.notes.trim().slice(0, 95)}`
       : 'Reporte de entrenamiento · Plan CNP para Raúl',
     fileName: `entreno-raul-${log.date}.png`,
+    workoutFitness: {
+      modality: log.modality,
+      title: log.title,
+      date: log.date,
+      athleteName,
+      location: log.location,
+      source: log.source,
+      appSource: log.appSource,
+      durationMin: log.durationMin,
+      durationSec: log.durationSec,
+      distanceKm: log.distanceKm,
+      avgPaceSecPerKm: log.avgPaceSecPerKm,
+      cadenceSpm: log.cadenceSpm,
+      avgHr: log.avgHr,
+      maxHr: log.maxHr,
+      activeKcal: kcal,
+      elevationGainM: log.elevationGainM,
+      pullupsTotal: log.pullupsTotal,
+      totalSets: log.totalSets,
+      effortRpe: log.effortRpe,
+      shoulderStatus: log.shoulderStatus,
+      lumbarStatus: log.lumbarStatus,
+      splits: log.splits,
+      exercisesSummary: log.exercisesSummary,
+      sensations: log.sensations,
+      notes: log.notes,
+    },
   };
 
   return {

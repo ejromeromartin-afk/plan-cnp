@@ -11,6 +11,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -33,6 +34,7 @@ import {
   mergeRemoteBodyWeights,
   mergeRemoteWorkoutLogs,
 } from '../utils/cloudSyncPolicy';
+import { applyWorkoutDateChange } from '../utils/workoutDateUtils';
 import {
   DEFAULT_ATHLETE_PROFILE,
   RUN_PLANS,
@@ -349,32 +351,46 @@ export function useTrainingStore() {
     }
   }, []);
 
-  const uploadPendingLogs = useCallback(async (uid: string, toUpload: WorkoutLog[]): Promise<boolean> => {
-    if (toUpload.length === 0) return true;
-    if (isFirestoreQuotaPaused()) return false;
-    const logsPath = `users/${uid}/workoutLogs`;
-    try {
-      const batch = writeBatch(db);
-      for (const item of toUpload) {
-        const clean = sanitizeWorkoutLogPayload({ ...item, userId: uid });
-        batch.set(doc(db, logsPath, item.id), {
-          ...clean,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+  const uploadPendingLogs = useCallback(
+    async (
+      uid: string,
+      toUpload: WorkoutLog[],
+      toUpdate: WorkoutLog[] = []
+    ): Promise<boolean> => {
+      if (toUpload.length === 0 && toUpdate.length === 0) return true;
+      if (isFirestoreQuotaPaused()) return false;
+      const logsPath = `users/${uid}/workoutLogs`;
+      try {
+        const batch = writeBatch(db);
+        for (const item of toUpload) {
+          const clean = sanitizeWorkoutLogPayload({ ...item, userId: uid });
+          batch.set(doc(db, logsPath, item.id), {
+            ...clean,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        for (const item of toUpdate) {
+          batch.update(doc(db, logsPath, item.id), {
+            date: item.date,
+            dayKey: item.dayKey,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await raceWithFirestoreQuotaPause(batch.commit());
+        [...toUpload, ...toUpdate].forEach((item) => pendingLogIdsRef.current.delete(item.id));
+        savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
+        clearFirestoreSyncError();
+        return true;
+      } catch (error) {
+        const alert = reportFirestoreError(error, OperationType.WRITE, logsPath);
+        setSyncStatus('error');
+        setSyncError(alert.message);
+        return false;
       }
-      await raceWithFirestoreQuotaPause(batch.commit());
-      toUpload.forEach((item) => pendingLogIdsRef.current.delete(item.id));
-      savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
-      clearFirestoreSyncError();
-      return true;
-    } catch (error) {
-      const alert = reportFirestoreError(error, OperationType.WRITE, logsPath);
-      setSyncStatus('error');
-      setSyncError(alert.message);
-      return false;
-    }
-  }, []);
+    },
+    []
+  );
 
   const uploadPendingWeights = useCallback(
     async (uid: string, toUpload: BodyWeightEntry[]): Promise<boolean> => {
@@ -666,8 +682,8 @@ export function useTrainingStore() {
       }
       logsRef.current = logMerge.merged;
       setLogs(logMerge.merged);
-      if (logMerge.toUpload.length > 0) {
-        await uploadPendingLogs(user.uid, logMerge.toUpload);
+      if (logMerge.toUpload.length > 0 || logMerge.toUpdate.length > 0) {
+        await uploadPendingLogs(user.uid, logMerge.toUpload, logMerge.toUpdate);
       }
 
       const strengthMap: Record<string, StrengthExerciseRecord> = {};
@@ -808,6 +824,70 @@ export function useTrainingStore() {
       }
 
       return newLog;
+    },
+    [user]
+  );
+
+  const updateWorkoutLogDate = useCallback(
+    async (logId: string, newDateIso: string): Promise<WorkoutLog | null> => {
+      const result = applyWorkoutDateChange(logsRef.current, logId, newDateIso);
+      if (!result) return null;
+
+      logsRef.current = result.nextLogs;
+      setLogs(result.nextLogs);
+      pendingLogIdsRef.current.add(logId);
+      savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
+
+      if (user && !isFirestoreQuotaPaused()) {
+        const path = `users/${user.uid}/workoutLogs`;
+        const docRef = doc(db, path, logId);
+        try {
+          await raceWithFirestoreQuotaPause(
+            updateDoc(docRef, {
+              date: result.updatedLog.date,
+              dayKey: result.updatedLog.dayKey,
+              updatedAt: serverTimestamp(),
+            })
+          );
+          pendingLogIdsRef.current.delete(logId);
+          savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
+          clearFirestoreSyncError();
+        } catch (error) {
+          const errCode =
+            typeof error === 'object' && error !== null && 'code' in error
+              ? String((error as { code?: unknown }).code || '')
+              : '';
+          if (errCode === 'not-found') {
+            try {
+              const clean = sanitizeWorkoutLogPayload({
+                ...result.updatedLog,
+                userId: user.uid,
+              });
+              await raceWithFirestoreQuotaPause(
+                setDoc(docRef, {
+                  ...clean,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                })
+              );
+              pendingLogIdsRef.current.delete(logId);
+              savePendingIds(PENDING_LOGS_KEY, pendingLogIdsRef.current);
+              clearFirestoreSyncError();
+              return result.updatedLog;
+            } catch (createErr) {
+              const alert = reportFirestoreError(createErr, OperationType.CREATE, `${path}/${logId}`);
+              setSyncStatus('error');
+              setSyncError(alert.message);
+              return result.updatedLog;
+            }
+          }
+          const alert = reportFirestoreError(error, OperationType.UPDATE, `${path}/${logId}`);
+          setSyncStatus('error');
+          setSyncError(alert.message);
+        }
+      }
+
+      return result.updatedLog;
     },
     [user]
   );
@@ -1236,6 +1316,7 @@ export function useTrainingStore() {
     soundEnabled,
     setSoundEnabled,
     addWorkoutLog,
+    updateWorkoutLogDate,
     deleteWorkoutLog,
     saveStrengthProgressBatch,
     updateProfileGoals,

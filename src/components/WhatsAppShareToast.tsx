@@ -250,13 +250,32 @@ export const WhatsAppShareToast: React.FC<WhatsAppShareToastProps> = ({
 
       {/* Generated PNG Chart Image Preview */}
       {rendered?.dataUrl ? (
-        <div className="rounded-xl overflow-hidden border border-[#223047] bg-[#090e17]">
+        <div
+          className={`relative rounded-xl overflow-hidden border border-[#223047] ${
+            payload.chartCard.workoutFitness ? 'bg-black' : 'bg-[#090e17]'
+          }`}
+        >
           <img
             src={rendered.dataUrl}
             alt={`Gráfica de reporte para Raúl: ${payload.chartCard.title}`}
             data-testid="raul-report-chart-img"
-            className="w-full h-auto block max-h-44 object-contain"
+            className={`w-full h-auto block object-contain ${
+              payload.chartCard.workoutFitness ? 'max-h-64 py-1.5' : 'max-h-44'
+            }`}
           />
+          <button
+            type="button"
+            onClick={() => {
+              triggerBlobDownload(rendered.blob, rendered.file.name);
+              onCopied('Imagen del entrenamiento descargada');
+            }}
+            aria-label="Descargar imagen de resumen"
+            title="Descargar imagen PNG"
+            className="absolute top-2 right-2 min-h-[30px] px-2 rounded-lg bg-black/75 hover:bg-emerald-400 hover:text-slate-950 border border-white/15 text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
+          >
+            <Download className="w-3 h-3" />
+            PNG
+          </button>
         </div>
       ) : (
         <div className="rounded-xl border border-[#223047] bg-[#090e17] h-24 flex items-center justify-center gap-2 text-xs text-slate-400">

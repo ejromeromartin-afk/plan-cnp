@@ -25,6 +25,7 @@ export interface ParsedUniversalWorkout {
   totalSets: number;
   exercisesSummary: string[];
   splits: string[];
+  effortRpe?: number;
   summaryNote: string;
 }
 
@@ -316,7 +317,9 @@ export function sanitizeParsedWorkout(
 
   const title = rawTitle || (appSource ? `${fallbackTitle} · ${appSource}` : fallbackTitle);
   const location = String(raw.location || '').trim().slice(0, 120);
-  const summaryNote = String(raw.summaryNote || '').trim().slice(0, 350);
+  const rawRpe = toFiniteNumber(raw.effortRpe ?? raw.rpe, 0);
+  const effortRpe = rawRpe >= 1 && rawRpe <= 10 ? Math.round(rawRpe) : undefined;
+  const summaryNote = String(raw.summaryNote || raw.notes || '').trim().slice(0, 350);
   const date = normalizeIsoDate(raw.date, fallbackDateIso);
 
   return {
@@ -338,6 +341,7 @@ export function sanitizeParsedWorkout(
     totalSets,
     exercisesSummary,
     splits,
+    effortRpe,
     summaryNote,
   };
 }
@@ -422,7 +426,7 @@ export function buildWorkoutLogFromParsed(
     splits: parsed.splits,
     pullupsTotal: parsed.pullupsTotal,
     totalSets: parsed.totalSets,
-    effortRpe: 7,
+    effortRpe: parsed.effortRpe ?? 7,
     shoulderStatus: 'ok',
     lumbarStatus: 'ok',
     sensations: sensations.slice(0, 10),

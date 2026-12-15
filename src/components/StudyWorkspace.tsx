@@ -156,6 +156,7 @@ interface StudyWorkspaceProps {
     studiedDateIso: string;
     reviewsCount: number;
   }) => void;
+  onRemoveTopicFromCurve?: (temaNum: number) => void;
   onToggleTopicRead: (temaNum: number, source?: TopicTouchSource) => boolean;
   onSaveDriveTemarioIndex: (index: DriveTemarioIndex | null) => void;
   driveSyncNonce: number;
@@ -261,6 +262,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   topicTouchMap,
   onRecordTopicTouches,
   onRegisterHistoricalTopics,
+  onRemoveTopicFromCurve,
   onToggleTopicRead,
   onSaveDriveTemarioIndex,
   driveSyncNonce,
@@ -2804,6 +2806,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             onToast(`Tema ${temaNum} registrado en la Curva del Olvido`);
           }}
           onRegisterHistoricalTopics={handleRegisterHistoricalTopicsUi}
+          onRemoveTopic={onRemoveTopicFromCurve}
           onResetToZero={onResetTopicTouches}
         />
       )}
@@ -3305,6 +3308,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               onToast(`Tema ${temaNum} registrado en la Curva del Olvido`);
             }}
             onRegisterHistoricalTopics={handleRegisterHistoricalTopicsUi}
+            onRemoveTopic={onRemoveTopicFromCurve}
             onResetToZero={onResetTopicTouches}
           />
 

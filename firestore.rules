@@ -583,7 +583,7 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'location', 'durationMin', 'estimatedKcalBurn', 'distanceKm', 'avgPaceSecPerKm', 'cadenceSpm', 'avgHr', 'splits', 'pullupsTotal', 'totalSets', 'effortRpe', 'shoulderStatus', 'lumbarStatus', 'sensations', 'notes', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'dayKey', 'title', 'location', 'durationMin', 'estimatedKcalBurn', 'distanceKm', 'avgPaceSecPerKm', 'cadenceSpm', 'avgHr', 'splits', 'pullupsTotal', 'totalSets', 'effortRpe', 'shoulderStatus', 'lumbarStatus', 'sensations', 'notes', 'updatedAt']);
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(logId);
     }
 
