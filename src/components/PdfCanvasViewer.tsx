@@ -25,8 +25,13 @@ import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist/types/src/display/
 import { usePdfAnnotations } from '../hooks/usePdfAnnotations';
 import { loadPdfJs } from '../lib/pdfJsLoader';
 import {
+  clampEraserWidth,
   clampHighlighterWidth,
   clampPenWidth,
+  ERASER_THICKNESS_VALUES,
+  ERASER_WIDTH_MAX,
+  ERASER_WIDTH_MIN,
+  ERASER_WIDTH_STEP,
   formatTipSizeMm,
   HIGHLIGHTER_COLORS,
   HIGHLIGHTER_OPACITY,
@@ -42,6 +47,7 @@ import {
   PEN_WIDTH_STEP,
   saveAnnotationToolPrefs,
   type AnnotationTool,
+  type EraserThicknessPreset,
   type HighlighterThicknessPreset,
   type PdfAnnotationStroke,
   type PenThicknessPreset,
@@ -51,12 +57,16 @@ import {
   PDF_MIN_ZOOM,
   computeClampedPinchZoom,
   computePinchGeometry,
+  computeSafeCanvasBackingScale,
   computeZoomedScrollPosition,
   createPalmRejectionTracker,
+  stepPdfZoom,
   type PalmRejectionTracker,
   type TouchPoint,
 } from '../utils/pdfTouchGestures';
 import { PdfAnnotationCanvasLayer } from './PdfAnnotationCanvasLayer';
+
+const ZOOM_MENU_PRESETS = [1, 1.5, 2.5, 4, 6, 8] as const;
 
 interface PdfCanvasViewerProps {
   pdfBytes: Uint8Array;
@@ -81,6 +91,7 @@ interface PdfPageCanvasProps {
   showAnnotations: boolean;
   palmTracker: PalmRejectionTracker;
   onAddStroke: (pageNumber: number, stroke: PdfAnnotationStroke) => void;
+  onReplaceStrokes: (pageNumber: number, nextStrokes: PdfAnnotationStroke[]) => void;
   onEraseStrokes: (pageNumber: number, strokeIds: string[]) => void;
   onInteractPage: (pageNumber: number) => void;
   onBecomeVisible: (pageNumber: number) => void;
@@ -101,6 +112,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   showAnnotations,
   palmTracker,
   onAddStroke,
+  onReplaceStrokes,
   onEraseStrokes,
   onInteractPage,
   onBecomeVisible,
@@ -159,9 +171,11 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         const rawOutputScale = Math.min(window.devicePixelRatio || 1, 2);
 
         const viewport = page.getViewport({ scale: cssScale });
-        const maxSide = Math.max(viewport.width, viewport.height, 1);
-        const outputScale =
-          maxSide * rawOutputScale > 4096 ? Math.max(1, 4096 / maxSide) : rawOutputScale;
+        const outputScale = computeSafeCanvasBackingScale(
+          viewport.width,
+          viewport.height,
+          rawOutputScale
+        );
         const canvas = canvasRef.current;
         if (!canvas || cancelled) return;
 
@@ -171,8 +185,8 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         const cssWidth = Math.floor(viewport.width);
         const cssHeight = Math.floor(viewport.height);
 
-        canvas.width = Math.floor(viewport.width * outputScale);
-        canvas.height = Math.floor(viewport.height * outputScale);
+        canvas.width = Math.max(1, Math.floor(viewport.width * outputScale));
+        canvas.height = Math.max(1, Math.floor(viewport.height * outputScale));
         canvas.style.width = `${cssWidth}px`;
         canvas.style.height = `${cssHeight}px`;
 
@@ -260,6 +274,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             showAnnotations={showAnnotations}
             palmTracker={palmTracker}
             onAddStroke={onAddStroke}
+            onReplaceStrokes={onReplaceStrokes}
             onEraseStrokes={onEraseStrokes}
             onInteractPage={onInteractPage}
           />
@@ -334,8 +349,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   );
   const [penColor, setPenColor] = useState<string>(initialPrefsRef.current.penColor);
   const [penWidth, setPenWidth] = useState<number>(initialPrefsRef.current.penWidth);
+  const [eraserWidth, setEraserWidth] = useState<number>(initialPrefsRef.current.eraserWidth);
   const [showAnnotations, setShowAnnotations] = useState(true);
   const [confirmClearPage, setConfirmClearPage] = useState<number | null>(null);
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const zoomMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     saveAnnotationToolPrefs({
@@ -343,14 +361,34 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       penWidth,
       highlighterColor,
       highlighterWidth,
+      eraserWidth,
     });
-  }, [penColor, penWidth, highlighterColor, highlighterWidth]);
+  }, [penColor, penWidth, highlighterColor, highlighterWidth, eraserWidth]);
+
+  useEffect(() => {
+    if (!zoomMenuOpen) return;
+    const handleOutside = (e: PointerEvent) => {
+      if (zoomMenuRef.current && !zoomMenuRef.current.contains(e.target as Node)) {
+        setZoomMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setZoomMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutside);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [zoomMenuOpen]);
 
   const {
     docId,
     pages: annotationsByPage,
     addStroke,
     eraseStrokes,
+    replacePageStrokes,
     clearPage,
     undoPage,
     redoPage,
@@ -396,7 +434,12 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   };
 
   const activeColor = activeTool === 'highlighter' ? highlighterColor : penColor;
-  const activeWidth = activeTool === 'highlighter' ? highlighterWidth : penWidth;
+  const activeWidth =
+    activeTool === 'highlighter'
+      ? highlighterWidth
+      : activeTool === 'eraser'
+      ? eraserWidth
+      : penWidth;
   const activeOpacity = activeTool === 'highlighter' ? HIGHLIGHTER_OPACITY : 1;
 
   const isCustomPenColor = !PEN_COLORS.some(
@@ -553,6 +596,48 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     });
     return () => cancelAnimationFrame(rafId);
   }, [zoom]);
+
+  const applyZoomAnchored = useCallback((targetZoom: number, focalX?: number, focalY?: number) => {
+    const oldZoom = zoomRef.current;
+    const clamped = Number(
+      Math.max(PDF_MIN_ZOOM, Math.min(PDF_MAX_ZOOM, targetZoom)).toFixed(2)
+    );
+    if (Math.abs(clamped - oldZoom) < 0.005) return;
+
+    const container = scrollContainerRef.current;
+    if (container) {
+      const fx = typeof focalX === 'number' ? focalX : container.clientWidth / 2;
+      const fy = typeof focalY === 'number' ? focalY : container.clientHeight / 2;
+      pendingScrollRef.current = computeZoomedScrollPosition({
+        oldScrollLeft: container.scrollLeft,
+        oldScrollTop: container.scrollTop,
+        focalX: fx,
+        focalY: fy,
+        oldZoom,
+        newZoom: clamped,
+      });
+    }
+    setZoom(clamped);
+  }, []);
+
+  // Desktop Ctrl+Wheel / trackpad pinch zoom up to 800% anchored at pointer position
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    const handleWheel = (ev: WheelEvent) => {
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      const rect = container.getBoundingClientRect();
+      const factor = Math.exp(-ev.deltaY * 0.0045);
+      applyZoomAnchored(zoomRef.current * factor, ev.clientX - rect.left, ev.clientY - rect.top);
+    };
+
+    container.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      container.removeEventListener('wheel', handleWheel);
+    };
+  }, [applyZoomAnchored]);
 
   // Prevent browser overscroll / pull-to-refresh while annotating so 1-finger pan & 2-finger pinch feel native
   useEffect(() => {
@@ -867,33 +952,78 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            disabled={zoom <= PDF_MIN_ZOOM}
-            onClick={() => setZoom((z) => Math.max(PDF_MIN_ZOOM, Number((z - 0.15).toFixed(2))))}
-            aria-label="Reducir zoom"
-            className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white disabled:opacity-40 flex items-center justify-center cursor-pointer"
-          >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoom(1)}
-            aria-label="Restablecer zoom al 100%"
-            data-testid="pdf-zoom-value"
-            className="min-h-[32px] px-2 rounded-lg bg-[#111927] border border-[#223047] text-[11px] font-mono-num text-slate-200 hover:text-white cursor-pointer"
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            disabled={zoom >= PDF_MAX_ZOOM}
-            onClick={() => setZoom((z) => Math.min(PDF_MAX_ZOOM, Number((z + 0.15).toFixed(2))))}
-            aria-label="Aumentar zoom"
-            className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white disabled:opacity-40 flex items-center justify-center cursor-pointer"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
+          <div ref={zoomMenuRef} className="relative inline-flex items-center gap-1">
+            <button
+              type="button"
+              disabled={zoom <= PDF_MIN_ZOOM}
+              onClick={() => applyZoomAnchored(stepPdfZoom(zoom, 'out'))}
+              aria-label="Reducir zoom"
+              data-testid="pdf-zoom-out"
+              className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white disabled:opacity-40 flex items-center justify-center cursor-pointer"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoomMenuOpen((open) => !open)}
+              aria-expanded={zoomMenuOpen}
+              aria-haspopup="menu"
+              aria-label={`Nivel de zoom ${Math.round(zoom * 100)}%, abrir accesos rápidos de zoom`}
+              title="Elegir nivel de zoom rápido (hasta 800%)"
+              data-testid="pdf-zoom-value"
+              className={`min-h-[32px] min-w-[54px] px-2 rounded-lg border text-[11px] font-mono-num cursor-pointer transition-colors ${
+                zoomMenuOpen
+                  ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                  : 'bg-[#111927] border-[#223047] text-slate-200 hover:text-white'
+              }`}
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              disabled={zoom >= PDF_MAX_ZOOM}
+              onClick={() => applyZoomAnchored(stepPdfZoom(zoom, 'in'))}
+              aria-label="Aumentar zoom"
+              data-testid="pdf-zoom-in"
+              className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white disabled:opacity-40 flex items-center justify-center cursor-pointer"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+
+            {zoomMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Niveles rápidos de zoom"
+                data-testid="pdf-zoom-menu"
+                className="absolute right-0 top-full mt-1.5 z-50 w-44 rounded-xl bg-[#0f1726] border border-[#2b3d5c] shadow-2xl p-1.5 grid grid-cols-2 gap-1"
+              >
+                {ZOOM_MENU_PRESETS.map((preset) => {
+                  const pct = Math.round(preset * 100);
+                  const active = Math.abs(zoom - preset) < 0.05;
+                  return (
+                    <button
+                      key={pct}
+                      type="button"
+                      role="menuitem"
+                      aria-pressed={active}
+                      data-testid={`pdf-zoom-preset-${pct}`}
+                      onClick={() => {
+                        applyZoomAnchored(preset);
+                        setZoomMenuOpen(false);
+                      }}
+                      className={`min-h-[30px] px-2 rounded-lg text-[11px] font-mono-num font-semibold cursor-pointer transition-colors ${
+                        active
+                          ? 'bg-sky-400 text-slate-950'
+                          : 'bg-[#152033] text-slate-200 hover:bg-[#1e2d47] hover:text-white'
+                      }`}
+                    >
+                      {pct}%
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           {!parseError && (
             <>
@@ -994,7 +1124,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 type="button"
                 onClick={() => setActiveTool('eraser')}
                 aria-pressed={activeTool === 'eraser'}
-                aria-label="Goma inteligente por trazo"
+                aria-label="Goma de precisión por punta"
                 data-testid="pdf-tool-eraser"
                 className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
                   activeTool === 'eraser'
@@ -1006,12 +1136,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 <span>Goma</span>
               </button>
             </div>
-
-            {activeTool === 'eraser' && (
-              <span className="text-[11px] text-slate-300 px-1">
-                Toca o arrastra sobre un trazo para borrarlo entero
-              </span>
-            )}
 
             {/* Right controls: Read-only + Per-page Undo / Redo / Visibility / Clear */}
             <div className="inline-flex flex-wrap items-center gap-1 ml-auto">
@@ -1378,6 +1502,103 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             </div>
           )}
 
+          {activeTool === 'eraser' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#1a2538] w-full max-w-full">
+              <span className="text-[11px] text-slate-300">
+                Goma de precisión · borra solo donde pasa la punta
+              </span>
+
+              <div className="inline-flex flex-wrap items-center gap-1.5">
+                <div
+                  className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5"
+                  role="group"
+                  aria-label="Tamaño de punta de la goma"
+                >
+                  {(['fine', 'medium', 'wide'] as EraserThicknessPreset[]).map((preset) => {
+                    const presetWidth = ERASER_THICKNESS_VALUES[preset].width;
+                    const selected = Math.abs(eraserWidth - presetWidth) < 0.0015;
+                    const dotSize =
+                      preset === 'fine'
+                        ? 'w-1.5 h-1.5'
+                        : preset === 'medium'
+                        ? 'w-2 h-2'
+                        : 'w-2.5 h-2.5';
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setEraserWidth(presetWidth)}
+                        aria-label={`Punta goma ${ERASER_THICKNESS_VALUES[preset].label}`}
+                        aria-pressed={selected}
+                        data-testid={`pdf-eraser-thickness-${preset}`}
+                        className={`min-h-[26px] px-2 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                          selected
+                            ? 'bg-rose-400 text-slate-950'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        <span className={`rounded-full border border-current ${dotSize}`} />
+                        <span>{ERASER_THICKNESS_VALUES[preset].label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#111927] border border-[#223047] px-2 py-1">
+                  <span
+                    aria-hidden="true"
+                    className="w-5 h-5 rounded-full bg-white/95 border border-slate-600/40 flex items-center justify-center shrink-0"
+                  >
+                    <span
+                      className="block rounded-full border-2 border-rose-500 bg-rose-400/25"
+                      style={{
+                        width: `${Math.max(4, Math.min(16, Math.round(((eraserWidth - ERASER_WIDTH_MIN) / (ERASER_WIDTH_MAX - ERASER_WIDTH_MIN)) * 12 + 4)))}px`,
+                        height: `${Math.max(4, Math.min(16, Math.round(((eraserWidth - ERASER_WIDTH_MIN) / (ERASER_WIDTH_MAX - ERASER_WIDTH_MIN)) * 12 + 4)))}px`,
+                      }}
+                    />
+                  </span>
+                  <button
+                    type="button"
+                    disabled={eraserWidth <= ERASER_WIDTH_MIN}
+                    onClick={() => setEraserWidth((w) => clampEraserWidth(w - ERASER_WIDTH_STEP))}
+                    aria-label="Reducir punta de la goma"
+                    data-testid="pdf-tip-decrease"
+                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <input
+                    type="range"
+                    min={ERASER_WIDTH_MIN}
+                    max={ERASER_WIDTH_MAX}
+                    step={0.001}
+                    value={eraserWidth}
+                    onChange={(e) => setEraserWidth(clampEraserWidth(Number(e.target.value)))}
+                    aria-label="Ajustar punta de la goma"
+                    data-testid="pdf-tip-width-slider"
+                    className="w-20 sm:w-24 accent-rose-400 cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    disabled={eraserWidth >= ERASER_WIDTH_MAX}
+                    onClick={() => setEraserWidth((w) => clampEraserWidth(w + ERASER_WIDTH_STEP))}
+                    aria-label="Aumentar punta de la goma"
+                    data-testid="pdf-tip-increase"
+                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                  <span
+                    data-testid="pdf-tip-size-label"
+                    className="text-[11px] font-mono-num text-rose-200 min-w-[46px] text-right whitespace-nowrap"
+                  >
+                    {formatTipSizeMm(eraserWidth)}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Inline Confirmation for Clear Page (never window.confirm) */}
           {confirmClearPage === currentPage && currentPageStrokes.length > 0 && (
             <div
@@ -1511,6 +1732,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 showAnnotations={showAnnotations}
                 palmTracker={palmTrackerRef.current}
                 onAddStroke={addStroke}
+                onReplaceStrokes={replacePageStrokes}
                 onEraseStrokes={eraseStrokes}
                 onInteractPage={handleInteractPage}
                 onBecomeVisible={handlePageVisible}

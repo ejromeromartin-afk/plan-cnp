@@ -1,6 +1,7 @@
 export type AnnotationTool = 'highlighter' | 'pen' | 'eraser';
 export type PenThicknessPreset = 'micro' | 'thin' | 'medium' | 'thick';
 export type HighlighterThicknessPreset = 'thin' | 'medium' | 'wide';
+export type EraserThicknessPreset = 'fine' | 'medium' | 'wide';
 
 export interface NormalizedStrokePoint {
   /** Normalized X coordinate in [0, 1], rounded to 5 decimals for sub-pixel micro-writing precision */
@@ -70,6 +71,12 @@ export const HIGHLIGHTER_WIDTH_MIN = 0.009;
 export const HIGHLIGHTER_WIDTH_MAX = 0.044;
 export const HIGHLIGHTER_WIDTH_STEP = 0.002;
 
+/** Precision eraser tip diameter range (fraction of page width; A4 width ≈ 210 mm) */
+export const ERASER_WIDTH_MIN = 0.004;
+export const ERASER_WIDTH_MAX = 0.05;
+export const ERASER_WIDTH_STEP = 0.002;
+export const ERASER_DEFAULT_WIDTH = 0.012;
+
 /** Normalized stroke width (fraction of page width) for quick pen tip presets */
 export const PEN_THICKNESS_VALUES: Record<PenThicknessPreset, { label: string; width: number }> = {
   micro: { label: 'Micro', width: 0.0009 },
@@ -86,6 +93,16 @@ export const HIGHLIGHTER_THICKNESS_VALUES: Record<
   thin: { label: 'Fino', width: 0.013 },
   medium: { label: 'Medio', width: 0.022 },
   wide: { label: 'Ancho', width: 0.034 },
+};
+
+/** Normalized eraser diameter presets for precision tip erasing */
+export const ERASER_THICKNESS_VALUES: Record<
+  EraserThicknessPreset,
+  { label: string; width: number }
+> = {
+  fine: { label: 'Fina', width: 0.007 },
+  medium: { label: 'Media', width: 0.014 },
+  wide: { label: 'Ancha', width: 0.028 },
 };
 
 /** Default normalized width & opacity for highlighter */
@@ -114,6 +131,12 @@ export function clampHighlighterWidth(width: number): number {
   return Math.round(clamped * 10000) / 10000;
 }
 
+export function clampEraserWidth(width: number): number {
+  if (!Number.isFinite(width)) return ERASER_DEFAULT_WIDTH;
+  const clamped = Math.max(ERASER_WIDTH_MIN, Math.min(ERASER_WIDTH_MAX, width));
+  return Math.round(clamped * 10000) / 10000;
+}
+
 /**
  * Formats a normalized stroke width as an intuitive millimeter tip size on an A4 page (210 mm wide).
  */
@@ -131,6 +154,7 @@ export interface AnnotationToolPrefs {
   penWidth: number;
   highlighterColor: string;
   highlighterWidth: number;
+  eraserWidth: number;
 }
 
 const TOOL_PREFS_STORAGE_KEY = 'plan_cnp_pdf_tool_prefs_v2';
@@ -141,6 +165,7 @@ export function loadAnnotationToolPrefs(): AnnotationToolPrefs {
     penWidth: PEN_DEFAULT_WIDTH,
     highlighterColor: HIGHLIGHTER_COLORS[0].hex,
     highlighterWidth: HIGHLIGHTER_WIDTH_NORM,
+    eraserWidth: ERASER_DEFAULT_WIDTH,
   };
   if (typeof window === 'undefined') return defaults;
   try {
@@ -158,6 +183,10 @@ export function loadAnnotationToolPrefs(): AnnotationToolPrefs {
         typeof parsed.highlighterWidth === 'number'
           ? clampHighlighterWidth(parsed.highlighterWidth)
           : defaults.highlighterWidth,
+      eraserWidth:
+        typeof parsed.eraserWidth === 'number'
+          ? clampEraserWidth(parsed.eraserWidth)
+          : defaults.eraserWidth,
     };
   } catch {
     return defaults;
@@ -505,6 +534,225 @@ export function hitTestStroke(
     }
   }
   return false;
+}
+
+function interpolateStrokePoint(
+  a: NormalizedStrokePoint,
+  b: NormalizedStrokePoint,
+  t: number
+): NormalizedStrokePoint {
+  return {
+    x: roundNormCoord(a.x + (b.x - a.x) * t),
+    y: roundNormCoord(a.y + (b.y - a.y) * t),
+    p: Math.round((a.p + (b.p - a.p) * t) * 100) / 100,
+  };
+}
+
+function polylineLengthAspect(points: NormalizedStrokePoint[], safeRatio: number): number {
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    const dx = points[i].x - points[i - 1].x;
+    const dy = (points[i].y - points[i - 1].y) * safeRatio;
+    total += Math.hypot(dx, dy);
+  }
+  return total;
+}
+
+/**
+ * Analytically clips a single vector stroke against a circular eraser tip in aspect-ratio-corrected
+ * normalized space, returning 0, 1, or multiple crisp surviving sub-strokes instead of deleting the whole stroke.
+ */
+export function eraseStrokeByCircle(
+  stroke: PdfAnnotationStroke,
+  centerX: number,
+  centerY: number,
+  eraserRadiusNorm: number,
+  aspectRatio = 1.414
+): { changed: boolean; strokes: PdfAnnotationStroke[] } {
+  const pts = stroke.points;
+  if (!pts || pts.length === 0) return { changed: false, strokes: [] };
+
+  const safeRatio = Number.isFinite(aspectRatio) && aspectRatio > 0.2 ? aspectRatio : 1.414;
+  const cx = centerX;
+  const cy = centerY * safeRatio;
+  // Match visual tip footprint plus a tiny ink half-width allowance for thin strokes
+  const r = Math.max(0.0015, eraserRadiusNorm) + Math.min(0.0025, stroke.width * 0.3);
+  const rSq = r * r;
+
+  if (pts.length === 1) {
+    const dx = pts[0].x - cx;
+    const dy = pts[0].y * safeRatio - cy;
+    if (dx * dx + dy * dy <= rSq) {
+      return { changed: true, strokes: [] };
+    }
+    return { changed: false, strokes: [stroke] };
+  }
+
+  // Fast bounding-box / segment rejection so untouched strokes never allocate
+  let anyHit = false;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    if (pointToSegmentDistance(cx, cy, a.x, a.y * safeRatio, b.x, b.y * safeRatio) <= r) {
+      anyHit = true;
+      break;
+    }
+  }
+  if (!anyHit) {
+    return { changed: false, strokes: [stroke] };
+  }
+
+  const chains: NormalizedStrokePoint[][] = [];
+  let current: NormalizedStrokePoint[] = [];
+  const eps = 1e-6;
+
+  const pushPointToCurrent = (pt: NormalizedStrokePoint) => {
+    if (current.length === 0) {
+      current.push(pt);
+      return;
+    }
+    const last = current[current.length - 1];
+    if (Math.abs(last.x - pt.x) > 1e-5 || Math.abs(last.y - pt.y) > 1e-5) {
+      current.push(pt);
+    }
+  };
+
+  const flushCurrent = () => {
+    if (current.length >= 2 && polylineLengthAspect(current, safeRatio) >= 0.00035) {
+      chains.push(current);
+    }
+    current = [];
+  };
+
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const ax = a.x;
+    const ay = a.y * safeRatio;
+    const bx = b.x;
+    const by = b.y * safeRatio;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const fx = ax - cx;
+    const fy = ay - cy;
+
+    const qa = dx * dx + dy * dy;
+    const qb = 2 * (fx * dx + fy * dy);
+    const qc = fx * fx + fy * fy - rSq;
+
+    if (qa < 1e-12) {
+      if (qc > 0) {
+        pushPointToCurrent(a);
+      } else {
+        flushCurrent();
+      }
+      continue;
+    }
+
+    const disc = qb * qb - 4 * qa * qc;
+    if (disc <= 0) {
+      // Completely outside circle
+      pushPointToCurrent(a);
+      pushPointToCurrent(b);
+      continue;
+    }
+
+    const sqrtDisc = Math.sqrt(disc);
+    const t1 = (-qb - sqrtDisc) / (2 * qa);
+    const t2 = (-qb + sqrtDisc) / (2 * qa);
+
+    if (t2 <= eps || t1 >= 1 - eps) {
+      // Intersection is outside [0, 1] -> keep entire segment
+      pushPointToCurrent(a);
+      pushPointToCurrent(b);
+      continue;
+    }
+
+    // Left surviving piece before entering the circle: [0, t1]
+    if (t1 > eps) {
+      pushPointToCurrent(a);
+      pushPointToCurrent(interpolateStrokePoint(a, b, Math.min(1, t1)));
+      flushCurrent();
+    } else {
+      // Segment starts inside the circle -> close any previous chain
+      flushCurrent();
+    }
+
+    // Right surviving piece after exiting the circle: [t2, 1]
+    if (t2 < 1 - eps) {
+      const exitPt = interpolateStrokePoint(a, b, Math.max(0, t2));
+      current = [exitPt];
+      pushPointToCurrent(b);
+    }
+  }
+  flushCurrent();
+
+  if (chains.length === 0) {
+    return { changed: true, strokes: [] };
+  }
+
+  const baseId = stroke.id.slice(0, 36);
+  const suffix = Math.random().toString(36).slice(2, 6);
+  const resultStrokes: PdfAnnotationStroke[] = chains.map((chain, idx) => ({
+    ...stroke,
+    id: chains.length === 1 && idx === 0 ? `${baseId}_${suffix}` : `${baseId}_${suffix}_${idx}`,
+    points: chain,
+  }));
+
+  return { changed: true, strokes: resultStrokes };
+}
+
+/**
+ * Erases ink continuously along an eraser tip drag segment (fromX, fromY) -> (toX, toY),
+ * subdividing fast drags into overlapping circles so the eraser cuts cleanly like a pencil tip
+ * without ever skipping over thin strokes.
+ */
+export function eraseStrokesAlongSegment(
+  strokes: PdfAnnotationStroke[],
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  eraserDiameterNorm: number,
+  aspectRatio = 1.414
+): { changed: boolean; strokes: PdfAnnotationStroke[] } {
+  if (strokes.length === 0) return { changed: false, strokes };
+
+  const safeRatio = Number.isFinite(aspectRatio) && aspectRatio > 0.2 ? aspectRatio : 1.414;
+  const radius = Math.max(0.002, clampEraserWidth(eraserDiameterNorm) / 2);
+  const dist = Math.hypot(toX - fromX, (toY - fromY) * safeRatio);
+  const stepDist = Math.max(0.0015, radius * 0.45);
+  const steps = Math.max(1, Math.min(48, Math.ceil(dist / stepDist)));
+
+  let current = strokes;
+  let anyChanged = false;
+
+  for (let s = 0; s <= steps; s++) {
+    const t = steps === 0 ? 1 : s / steps;
+    const px = fromX + (toX - fromX) * t;
+    const py = fromY + (toY - fromY) * t;
+
+    let stepChanged = false;
+    const nextList: PdfAnnotationStroke[] = [];
+    for (let i = 0; i < current.length; i++) {
+      const res = eraseStrokeByCircle(current[i], px, py, radius, safeRatio);
+      if (res.changed) {
+        stepChanged = true;
+        anyChanged = true;
+      }
+      for (let j = 0; j < res.strokes.length; j++) {
+        if (nextList.length < MAX_STROKES_PER_PAGE) {
+          nextList.push(res.strokes[j]);
+        }
+      }
+    }
+    if (stepChanged) {
+      current = nextList;
+      if (current.length === 0) break;
+    }
+  }
+
+  return { changed: anyChanged, strokes: current };
 }
 
 /**
@@ -857,7 +1105,7 @@ export function renderPageAnnotations(
   visible: boolean,
   existingCtx?: CanvasRenderingContext2D | null
 ): void {
-  const safeDpr = Math.max(1, Math.min(3, Number.isFinite(dpr) ? dpr : 1));
+  const safeDpr = Math.max(0.2, Math.min(3, Number.isFinite(dpr) ? dpr : 1));
   const pixelWidth = Math.max(1, Math.floor(cssWidth * safeDpr));
   const pixelHeight = Math.max(1, Math.floor(cssHeight * safeDpr));
 

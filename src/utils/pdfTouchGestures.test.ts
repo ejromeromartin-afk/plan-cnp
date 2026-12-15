@@ -3,13 +3,17 @@ import assert from 'node:assert/strict';
 import {
   computeClampedPinchZoom,
   computePinchGeometry,
+  computeSafeCanvasBackingScale,
   computeZoomedScrollPosition,
   createPalmRejectionTracker,
   PDF_MAX_ZOOM,
   PDF_MIN_ZOOM,
+  stepPdfZoom,
 } from './pdfTouchGestures';
 
-test('computePinchGeometry and computeClampedPinchZoom scale and clamp zoom accurately', () => {
+test('computePinchGeometry and computeClampedPinchZoom scale and clamp zoom up to 800%', () => {
+  assert.equal(PDF_MAX_ZOOM, 8.0);
+
   const geom = computePinchGeometry({ id: 1, x: 100, y: 200 }, { id: 2, x: 400, y: 600 });
   assert.equal(geom.distance, 500);
   assert.equal(geom.midX, 250);
@@ -17,9 +21,32 @@ test('computePinchGeometry and computeClampedPinchZoom scale and clamp zoom accu
 
   assert.equal(computeClampedPinchZoom(1.0, 200, 300), 1.5);
   assert.equal(computeClampedPinchZoom(1.0, 200, 20), PDF_MIN_ZOOM);
-  assert.equal(computeClampedPinchZoom(2.0, 100, 400), PDF_MAX_ZOOM);
+  assert.equal(computeClampedPinchZoom(4.0, 100, 300), PDF_MAX_ZOOM);
   // Ignores degenerate tiny finger distance
   assert.equal(computeClampedPinchZoom(1.25, 5, 100), 1.25);
+});
+
+test('stepPdfZoom progresses cleanly up to 800% and back down to 60%', () => {
+  assert.equal(stepPdfZoom(1.0, 'in'), 1.25);
+  assert.equal(stepPdfZoom(3.0, 'in'), 4.0);
+  assert.equal(stepPdfZoom(6.0, 'in'), 8.0);
+  assert.equal(stepPdfZoom(8.0, 'in'), 8.0);
+  assert.equal(stepPdfZoom(8.0, 'out'), 6.0);
+  assert.equal(stepPdfZoom(1.0, 'out'), 0.75);
+  assert.equal(stepPdfZoom(0.6, 'out'), 0.6);
+});
+
+test('computeSafeCanvasBackingScale preserves sharp Retina scale at 100% and protects GPU memory at 800%', () => {
+  // Normal 100% page (800x1131 CSS px) keeps full 2x Retina backing scale
+  const normalScale = computeSafeCanvasBackingScale(800, 1131, 2);
+  assert.equal(normalScale, 2);
+
+  // Huge 800% zoomed page (10240x14480 CSS px) clamps safely below 4096 max side and 14.5M pixel area
+  const deepZoomScale = computeSafeCanvasBackingScale(10240, 14480, 2);
+  assert.ok(deepZoomScale < 1);
+  assert.ok(Math.floor(10240 * deepZoomScale) <= 4096);
+  assert.ok(Math.floor(14480 * deepZoomScale) <= 4096);
+  assert.ok(Math.floor(10240 * deepZoomScale) * Math.floor(14480 * deepZoomScale) <= 14_500_000);
 });
 
 test('computeZoomedScrollPosition keeps the pinch focal point anchored', () => {

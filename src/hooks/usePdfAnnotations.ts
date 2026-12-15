@@ -311,6 +311,13 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
     [mutatePageStrokes]
   );
 
+  const replacePageStrokes = useCallback(
+    (pageNumber: number, nextStrokes: PdfAnnotationStroke[]) => {
+      mutatePageStrokes(pageNumber, () => nextStrokes);
+    },
+    [mutatePageStrokes]
+  );
+
   const clearPage = useCallback(
     (pageNumber: number) => {
       mutatePageStrokes(pageNumber, (prev) => (prev.length === 0 ? prev : []));
@@ -400,6 +407,7 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
     addStroke,
     eraseStroke,
     eraseStrokes,
+    replacePageStrokes,
     clearPage,
     undoPage,
     redoPage,

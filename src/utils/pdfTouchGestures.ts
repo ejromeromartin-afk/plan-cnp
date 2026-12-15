@@ -11,7 +11,54 @@ export interface PinchGeometry {
 }
 
 export const PDF_MIN_ZOOM = 0.6;
-export const PDF_MAX_ZOOM = 4.0;
+export const PDF_MAX_ZOOM = 8.0;
+
+/** Clean progressive zoom stops for effortless 1-tap zooming from 60% up to 800% */
+export const PDF_ZOOM_STEPS = [0.6, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8] as const;
+
+/**
+ * Steps cleanly to the next higher or lower zoom stop within [PDF_MIN_ZOOM, PDF_MAX_ZOOM].
+ */
+export function stepPdfZoom(currentZoom: number, direction: 'in' | 'out'): number {
+  const safe = Number.isFinite(currentZoom) ? currentZoom : 1;
+  if (direction === 'in') {
+    for (let i = 0; i < PDF_ZOOM_STEPS.length; i++) {
+      if (PDF_ZOOM_STEPS[i] > safe + 0.02) {
+        return PDF_ZOOM_STEPS[i];
+      }
+    }
+    return PDF_MAX_ZOOM;
+  }
+  for (let i = PDF_ZOOM_STEPS.length - 1; i >= 0; i--) {
+    if (PDF_ZOOM_STEPS[i] < safe - 0.02) {
+      return PDF_ZOOM_STEPS[i];
+    }
+  }
+  return PDF_MIN_ZOOM;
+}
+
+/**
+ * Computes a safe canvas backing scale factor (DPR) that stays within browser/GPU texture limits
+ * (max side & max pixel area) so deep zooming up to 800% never produces blank canvases or OOM crashes
+ * on tablets (Honor Pad / iPad) or desktop Chrome.
+ */
+export function computeSafeCanvasBackingScale(
+  cssWidth: number,
+  cssHeight: number,
+  desiredDpr = 2,
+  maxDimension = 4096,
+  maxArea = 14_500_000
+): number {
+  if (!Number.isFinite(cssWidth) || !Number.isFinite(cssHeight) || cssWidth <= 0 || cssHeight <= 0) {
+    return 1;
+  }
+  const baseDpr = Math.max(0.25, Math.min(3, Number.isFinite(desiredDpr) ? desiredDpr : 1));
+  const maxSide = Math.max(cssWidth, cssHeight);
+  const dimLimit = maxSide * baseDpr > maxDimension ? maxDimension / maxSide : baseDpr;
+  const area = cssWidth * cssHeight;
+  const areaLimit = area * dimLimit * dimLimit > maxArea ? Math.sqrt(maxArea / area) : dimLimit;
+  return Math.max(0.2, Math.min(baseDpr, dimLimit, areaLimit));
+}
 
 /**
  * Computes Euclidean distance and midpoint between two finger contacts.

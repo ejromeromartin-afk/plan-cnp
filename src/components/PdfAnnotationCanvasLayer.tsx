@@ -2,9 +2,9 @@ import React, { useCallback, useEffect, useRef } from 'react';
 import {
   appendNormalizedPoint,
   drawStrokeOnContext,
+  eraseStrokesAlongSegment,
   extractCoalescedPointerSamples,
   getLowLatency2DContext,
-  hitTestStroke,
   renderPageAnnotations,
   roundNormCoord,
   shouldAcceptPointerForDrawing,
@@ -12,7 +12,10 @@ import {
   type AnnotationTool,
   type PdfAnnotationStroke,
 } from '../utils/pdfAnnotations';
-import type { PalmRejectionTracker } from '../utils/pdfTouchGestures';
+import {
+  computeSafeCanvasBackingScale,
+  type PalmRejectionTracker,
+} from '../utils/pdfTouchGestures';
 
 interface PdfAnnotationCanvasLayerProps {
   pageNumber: number;
@@ -27,7 +30,8 @@ interface PdfAnnotationCanvasLayerProps {
   showAnnotations: boolean;
   palmTracker?: PalmRejectionTracker;
   onAddStroke: (pageNumber: number, stroke: PdfAnnotationStroke) => void;
-  onEraseStrokes: (pageNumber: number, strokeIds: string[]) => void;
+  onReplaceStrokes?: (pageNumber: number, nextStrokes: PdfAnnotationStroke[]) => void;
+  onEraseStrokes?: (pageNumber: number, strokeIds: string[]) => void;
   onInteractPage?: (pageNumber: number) => void;
 }
 
@@ -44,7 +48,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
   showAnnotations,
   palmTracker,
   onAddStroke,
-  onEraseStrokes,
+  onReplaceStrokes,
   onInteractPage,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -52,16 +56,19 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
   const committedBufferRef = useRef<HTMLCanvasElement | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
   const activeStrokeRef = useRef<PdfAnnotationStroke | null>(null);
-  const erasedIdsDuringDragRef = useRef<Set<string>>(new Set());
+  const eraserWorkingStrokesRef = useRef<PdfAnnotationStroke[] | null>(null);
+  const eraserDidChangeRef = useRef<boolean>(false);
+  const lastEraserPointRef = useRef<{ x: number; y: number } | null>(null);
   const strokesRef = useRef<PdfAnnotationStroke[]>(strokes);
   strokesRef.current = strokes;
 
   const interactive = isAnnotating && showAnnotations;
 
-  const getDpr = () => {
+  const getBackingScale = useCallback(() => {
     const raw = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    return Math.max(1, Math.min(3, Number.isFinite(raw) ? raw : 1));
-  };
+    const desired = Math.max(1, Math.min(2.5, Number.isFinite(raw) ? raw : 1));
+    return computeSafeCanvasBackingScale(cssWidth, cssHeight, desired);
+  }, [cssWidth, cssHeight]);
 
   const ensureMainContext = useCallback((): CanvasRenderingContext2D | null => {
     const canvas = canvasRef.current;
@@ -75,7 +82,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
   const syncCommittedBuffer = useCallback(
     (sourceStrokes: PdfAnnotationStroke[] = strokesRef.current) => {
       if (cssWidth <= 0 || cssHeight <= 0 || typeof document === 'undefined') return;
-      const dpr = getDpr();
+      const scale = getBackingScale();
       if (!committedBufferRef.current) {
         committedBufferRef.current = document.createElement('canvas');
       }
@@ -85,11 +92,11 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         null,
         cssWidth,
         cssHeight,
-        dpr,
+        scale,
         showAnnotations
       );
     },
-    [cssWidth, cssHeight, showAnnotations]
+    [cssWidth, cssHeight, getBackingScale, showAnnotations]
   );
 
   const blitCommittedBuffer = useCallback((): CanvasRenderingContext2D | null => {
@@ -97,9 +104,9 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     const ctx = ensureMainContext();
     if (!canvas || !ctx || cssWidth <= 0 || cssHeight <= 0) return null;
 
-    const dpr = getDpr();
-    const pixelWidth = Math.max(1, Math.floor(cssWidth * dpr));
-    const pixelHeight = Math.max(1, Math.floor(cssHeight * dpr));
+    const scale = getBackingScale();
+    const pixelWidth = Math.max(1, Math.floor(cssWidth * scale));
+    const pixelHeight = Math.max(1, Math.floor(cssHeight * scale));
     if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
       canvas.width = pixelWidth;
       canvas.height = pixelHeight;
@@ -113,7 +120,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     }
     ctx.restore();
     return ctx;
-  }, [cssWidth, cssHeight, ensureMainContext, showAnnotations]);
+  }, [cssWidth, cssHeight, ensureMainContext, getBackingScale, showAnnotations]);
 
   const redrawFull = useCallback(
     (
@@ -123,7 +130,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
       const canvas = canvasRef.current;
       if (!canvas || cssWidth <= 0 || cssHeight <= 0) return;
       const ctx = ensureMainContext();
-      const dpr = getDpr();
+      const scale = getBackingScale();
       syncCommittedBuffer(sourceStrokes);
       renderPageAnnotations(
         canvas,
@@ -131,12 +138,12 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         inProgress,
         cssWidth,
         cssHeight,
-        dpr,
+        scale,
         showAnnotations,
         ctx
       );
     },
-    [cssWidth, cssHeight, ensureMainContext, showAnnotations, syncCommittedBuffer]
+    [cssWidth, cssHeight, ensureMainContext, getBackingScale, showAnnotations, syncCommittedBuffer]
   );
 
   useEffect(() => {
@@ -164,61 +171,58 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     };
   }, [interactive]);
 
-  const tryEraseImperativelyAt = useCallback(
-    (localX: number, localY: number, width: number, height: number): boolean => {
-      if (width <= 0 || height <= 0) return false;
-      const normX = roundNormCoord(localX / width);
-      const normY = roundNormCoord(localY / height);
-      const aspectRatio = height / Math.max(1, width);
-      const current = strokesRef.current;
-      let hitNew = false;
+  const renderEraserPreview = useCallback(
+    (
+      workingStrokes: PdfAnnotationStroke[],
+      cursorLocalX?: number,
+      cursorLocalY?: number
+    ) => {
+      const canvas = canvasRef.current;
+      if (!canvas || cssWidth <= 0 || cssHeight <= 0) return;
+      const ctx = ensureMainContext();
+      if (!ctx) return;
+      const scale = getBackingScale();
 
-      // Scan top-most strokes first so overlapping marks erase naturally
-      for (let i = current.length - 1; i >= 0; i--) {
-        const stroke = current[i];
-        if (erasedIdsDuringDragRef.current.has(stroke.id)) continue;
-        if (hitTestStroke(stroke, normX, normY, aspectRatio)) {
-          erasedIdsDuringDragRef.current.add(stroke.id);
-          hitNew = true;
-        }
+      renderPageAnnotations(
+        canvas,
+        workingStrokes,
+        null,
+        cssWidth,
+        cssHeight,
+        scale,
+        showAnnotations,
+        ctx
+      );
+
+      // Draw crisp circular eraser tip indicator while actively erasing
+      if (typeof cursorLocalX === 'number' && typeof cursorLocalY === 'number') {
+        const radiusPx = Math.max(3, (activeWidth * cssWidth) / 2);
+        ctx.save();
+        ctx.setTransform(scale, 0, 0, scale, 0, 0);
+        ctx.beginPath();
+        ctx.arc(cursorLocalX, cursorLocalY, radiusPx, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(244, 63, 94, 0.14)';
+        ctx.fill();
+        ctx.lineWidth = Math.max(1, 1.5 / Math.max(0.5, scale));
+        ctx.strokeStyle = 'rgba(225, 29, 72, 0.85)';
+        ctx.stroke();
+        ctx.restore();
       }
-
-      return hitNew;
     },
-    []
+    [activeWidth, cssWidth, cssHeight, ensureMainContext, getBackingScale, showAnnotations]
   );
-
-  const renderEraserPreview = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || cssWidth <= 0 || cssHeight <= 0) return;
-    const ctx = ensureMainContext();
-    const dpr = getDpr();
-    const remaining = strokesRef.current.filter(
-      (s) => !erasedIdsDuringDragRef.current.has(s.id)
-    );
-    renderPageAnnotations(
-      canvas,
-      remaining,
-      null,
-      cssWidth,
-      cssHeight,
-      dpr,
-      showAnnotations,
-      ctx
-    );
-  }, [cssWidth, cssHeight, ensureMainContext, showAnnotations]);
 
   const drawActiveStrokeDirect = useCallback(
     (stroke: PdfAnnotationStroke) => {
       const targetCtx = blitCommittedBuffer();
       if (!targetCtx) return;
-      const dpr = getDpr();
+      const scale = getBackingScale();
       targetCtx.save();
-      targetCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      targetCtx.setTransform(scale, 0, 0, scale, 0, 0);
       drawStrokeOnContext(targetCtx, stroke, cssWidth, cssHeight);
       targetCtx.restore();
     },
-    [blitCommittedBuffer, cssHeight, cssWidth]
+    [blitCommittedBuffer, cssHeight, cssWidth, getBackingScale]
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -263,10 +267,23 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     const localY = e.clientY - rect.top;
 
     if (activeTool === 'eraser') {
-      erasedIdsDuringDragRef.current.clear();
-      if (tryEraseImperativelyAt(localX, localY, width, height)) {
-        renderEraserPreview();
-      }
+      const normX = roundNormCoord(localX / Math.max(1, width));
+      const normY = roundNormCoord(localY / Math.max(1, height));
+      const aspectRatio = height / Math.max(1, width);
+      const initialStrokes = strokesRef.current;
+      const res = eraseStrokesAlongSegment(
+        initialStrokes,
+        normX,
+        normY,
+        normX,
+        normY,
+        activeWidth,
+        aspectRatio
+      );
+      eraserWorkingStrokesRef.current = res.strokes;
+      eraserDidChangeRef.current = res.changed;
+      lastEraserPointRef.current = { x: normX, y: normY };
+      renderEraserPreview(res.strokes, localX, localY);
       return;
     }
 
@@ -323,16 +340,40 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     const samples = extractCoalescedPointerSamples(nativeEvent);
 
     if (activeTool === 'eraser') {
-      let anyErased = false;
+      let working = eraserWorkingStrokesRef.current ?? strokesRef.current;
+      const aspectRatio = height / Math.max(1, width);
+      let lastPt = lastEraserPointRef.current;
+      let cursorLocalX = e.clientX - rect.left;
+      let cursorLocalY = e.clientY - rect.top;
+
       for (let i = 0; i < samples.length; i++) {
         const s = samples[i];
-        if (tryEraseImperativelyAt(s.clientX - rect.left, s.clientY - rect.top, width, height)) {
-          anyErased = true;
+        cursorLocalX = s.clientX - rect.left;
+        cursorLocalY = s.clientY - rect.top;
+        const normX = roundNormCoord(cursorLocalX / Math.max(1, width));
+        const normY = roundNormCoord(cursorLocalY / Math.max(1, height));
+        const fromX = lastPt ? lastPt.x : normX;
+        const fromY = lastPt ? lastPt.y : normY;
+
+        const res = eraseStrokesAlongSegment(
+          working,
+          fromX,
+          fromY,
+          normX,
+          normY,
+          activeWidth,
+          aspectRatio
+        );
+        if (res.changed) {
+          working = res.strokes;
+          eraserDidChangeRef.current = true;
         }
+        lastPt = { x: normX, y: normY };
       }
-      if (anyErased) {
-        renderEraserPreview();
-      }
+
+      eraserWorkingStrokesRef.current = working;
+      lastEraserPointRef.current = lastPt;
+      renderEraserPreview(working, cursorLocalX, cursorLocalY);
       return;
     }
 
@@ -388,11 +429,17 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     activePointerIdRef.current = null;
 
     if (activeTool === 'eraser') {
-      const erasedIds = Array.from(erasedIdsDuringDragRef.current);
-      erasedIdsDuringDragRef.current.clear();
-      if (mode === 'up' && erasedIds.length > 0) {
+      const working = eraserWorkingStrokesRef.current;
+      const didChange = eraserDidChangeRef.current;
+      eraserWorkingStrokesRef.current = null;
+      eraserDidChangeRef.current = false;
+      lastEraserPointRef.current = null;
+
+      if (didChange && working) {
+        // Clear cursor ring immediately with updated strokes before committing to state
+        renderEraserPreview(working);
         onInteractPage?.(pageNumber);
-        onEraseStrokes(pageNumber, erasedIds);
+        onReplaceStrokes?.(pageNumber, working);
       } else {
         blitCommittedBuffer();
       }
@@ -451,8 +498,6 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
 
   const interactionClasses = !interactive
     ? 'pointer-events-none'
-    : activeTool === 'eraser'
-    ? 'pointer-events-auto cursor-cell'
     : 'pointer-events-auto cursor-crosshair';
 
   if (cssWidth <= 0 || cssHeight <= 0) {

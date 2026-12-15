@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   appendNormalizedPoint,
+  clampEraserWidth,
   clampHighlighterWidth,
   clampPenWidth,
   computeModulatedStrokeWidth,
+  ERASER_WIDTH_MAX,
+  ERASER_WIDTH_MIN,
+  eraseStrokeByCircle,
+  eraseStrokesAlongSegment,
   extractCoalescedPointerSamples,
   formatTipSizeMm,
   HIGHLIGHTER_COLORS,
@@ -113,7 +118,7 @@ test('computeModulatedStrokeWidth supports ultra-fine micro tips and smooth pres
   assert.equal(computeModulatedStrokeWidth(0.2, 0.1), MIN_RENDERED_STROKE_PX);
 });
 
-test('expanded palettes and adjustable tip bounds work for both pen and highlighter', () => {
+test('expanded palettes and adjustable tip bounds work for pen, highlighter, and eraser', () => {
   assert.ok(PEN_COLORS.length >= 8);
   assert.ok(HIGHLIGHTER_COLORS.length >= 8);
 
@@ -124,6 +129,10 @@ test('expanded palettes and adjustable tip bounds work for both pen and highligh
   assert.equal(clampHighlighterWidth(0.001), HIGHLIGHTER_WIDTH_MIN);
   assert.equal(clampHighlighterWidth(0.1), HIGHLIGHTER_WIDTH_MAX);
   assert.equal(clampHighlighterWidth(0.022), 0.022);
+
+  assert.equal(clampEraserWidth(0.0001), ERASER_WIDTH_MIN);
+  assert.equal(clampEraserWidth(0.2), ERASER_WIDTH_MAX);
+  assert.equal(clampEraserWidth(0.012), 0.012);
 
   assert.equal(formatTipSizeMm(0.001), '0.21 mm');
   assert.equal(formatTipSizeMm(0.022), '4.6 mm');
@@ -191,6 +200,103 @@ test('hitTestStroke detects touches along the full segment for smart stroke eras
   assert.equal(hitTestStroke(stroke, 0.35, 0.55, 1.414), false);
   // Beyond right endpoint -> miss!
   assert.equal(hitTestStroke(stroke, 0.8, 0.2, 1.414), false);
+});
+
+test('eraseStrokeByCircle splits pen and highlighter strokes cleanly instead of deleting the whole stroke', () => {
+  const penStroke: PdfAnnotationStroke = {
+    id: 'pen_1',
+    tool: 'pen',
+    color: '#1d4ed8',
+    width: 0.002,
+    opacity: 1,
+    points: [
+      { x: 0.1, y: 0.3, p: 0.5 },
+      { x: 0.7, y: 0.3, p: 0.5 },
+    ],
+  };
+
+  // Erase middle at x=0.4 with radius 0.02 -> should split into 2 surviving halves with a gap!
+  const splitPen = eraseStrokeByCircle(penStroke, 0.4, 0.3, 0.02, 1.414);
+  assert.equal(splitPen.changed, true);
+  assert.equal(splitPen.strokes.length, 2);
+  const [leftHalf, rightHalf] = splitPen.strokes;
+  assert.equal(leftHalf.points[0].x, 0.1);
+  assert.ok(leftHalf.points[leftHalf.points.length - 1].x < 0.39);
+  assert.ok(rightHalf.points[0].x > 0.41);
+  assert.equal(rightHalf.points[rightHalf.points.length - 1].x, 0.7);
+  assert.notEqual(leftHalf.id, rightHalf.id);
+
+  // Trim only right end -> should leave 1 shorter surviving stroke
+  const trimmed = eraseStrokeByCircle(penStroke, 0.69, 0.3, 0.025, 1.414);
+  assert.equal(trimmed.changed, true);
+  assert.equal(trimmed.strokes.length, 1);
+  assert.equal(trimmed.strokes[0].points[0].x, 0.1);
+  assert.ok(trimmed.strokes[0].points[trimmed.strokes[0].points.length - 1].x < 0.67);
+
+  // Highlighter stroke split cleanly
+  const hlStroke: PdfAnnotationStroke = {
+    id: 'hl_1',
+    tool: 'highlighter',
+    color: '#fde047',
+    width: 0.022,
+    opacity: 0.42,
+    points: [
+      { x: 0.2, y: 0.5, p: 0.5 },
+      { x: 0.8, y: 0.5, p: 0.5 },
+    ],
+  };
+  const splitHl = eraseStrokeByCircle(hlStroke, 0.5, 0.5, 0.015, 1.414);
+  assert.equal(splitHl.changed, true);
+  assert.equal(splitHl.strokes.length, 2);
+  assert.equal(splitHl.strokes[0].tool, 'highlighter');
+
+  // Single-point dot: miss keeps intact, hit removes
+  const dotStroke: PdfAnnotationStroke = {
+    id: 'dot_1',
+    tool: 'pen',
+    color: '#111827',
+    width: 0.002,
+    opacity: 1,
+    points: [{ x: 0.5, y: 0.5, p: 0.5 }],
+  };
+  assert.equal(eraseStrokeByCircle(dotStroke, 0.2, 0.2, 0.01, 1.414).changed, false);
+  const dotHit = eraseStrokeByCircle(dotStroke, 0.5, 0.5, 0.01, 1.414);
+  assert.equal(dotHit.changed, true);
+  assert.equal(dotHit.strokes.length, 0);
+});
+
+test('eraseStrokesAlongSegment continuously sweeps across thin strokes during fast drags without skipping', () => {
+  const strokes: PdfAnnotationStroke[] = [
+    {
+      id: 'h_line',
+      tool: 'pen',
+      color: '#dc2626',
+      width: 0.0015,
+      opacity: 1,
+      points: [
+        { x: 0.15, y: 0.4, p: 0.5 },
+        { x: 0.85, y: 0.4, p: 0.5 },
+      ],
+    },
+    {
+      id: 'untouched',
+      tool: 'pen',
+      color: '#15803d',
+      width: 0.0015,
+      opacity: 1,
+      points: [
+        { x: 0.15, y: 0.8, p: 0.5 },
+        { x: 0.85, y: 0.8, p: 0.5 },
+      ],
+    },
+  ];
+
+  // Fast vertical swipe from y=0.25 straight through y=0.40 down to y=0.55 at x=0.5
+  const swept = eraseStrokesAlongSegment(strokes, 0.5, 0.25, 0.5, 0.55, 0.014, 1.414);
+  assert.equal(swept.changed, true);
+  // h_line splits into 2 halves + untouched stays intact = 3 strokes total!
+  assert.equal(swept.strokes.length, 3);
+  assert.equal(swept.strokes.some((s) => s.id === 'untouched'), true);
 });
 
 test('serializePagesToJson and parsePagesJson preserve micro pen width and 5-decimal precision', () => {
