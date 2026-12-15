@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useId, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
@@ -34,6 +34,8 @@ interface PreparedShot {
   fileName: string;
 }
 
+const CLIENT_UPLOAD_TIMEOUT_MS = 35_000;
+
 export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshotCardProps> = ({
   currentWeightKg,
   fallbackLocation,
@@ -41,7 +43,7 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
   onDeleteWorkout,
   onToast,
 }) => {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inputId = useId();
   const [dragging, setDragging] = useState(false);
   const [preparedShot, setPreparedShot] = useState<PreparedShot | null>(null);
   const [processing, setProcessing] = useState(false);
@@ -56,11 +58,15 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
     setErrorMsg(null);
     setSavedResult(null);
 
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), CLIENT_UPLOAD_TIMEOUT_MS);
+
     try {
       const todayIso = getTodayISO();
       const resp = await fetch('/api/parse-workout-screenshot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           imageBase64: shot.base64,
           mimeType: shot.mimeType,
@@ -95,12 +101,16 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
       setSavedResult({ parsed: cleanParsed, log: createdLog });
       onToast(`Entrenamiento guardado: ${createdLog.title}`);
     } catch (err) {
-      const msg =
-        err instanceof Error && err.message && !/expected pattern/i.test(err.message)
+      const isAbort =
+        err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message));
+      const msg = isAbort
+        ? 'La conexión tardó demasiado en responder. Pulsa Reintentar.'
+        : err instanceof Error && err.message && !/expected pattern/i.test(err.message)
           ? err.message
           : 'No se pudo analizar la captura. Pulsa Reintentar o prueba con otra imagen.';
       setErrorMsg(msg);
     } finally {
+      window.clearTimeout(timer);
       setProcessing(false);
     }
   };
@@ -112,6 +122,11 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
 
     try {
       const compressed = await compressScreenshotFile(file);
+      if (compressed.base64.length > 5_500_000) {
+        throw new Error(
+          'Esta imagen ocupa demasiado para enviarla sin comprimir. Haz una captura de pantalla normal y vuelve a subirla.'
+        );
+      }
       const shot: PreparedShot = {
         dataUrl: compressed.dataUrl,
         base64: compressed.base64,
@@ -180,16 +195,6 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
         dragging ? 'border-emerald-400 bg-emerald-500/5' : 'border-[#223047]'
       }`}
     >
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*,.heic,.heif,.png,.jpg,.jpeg,.webp"
-        onChange={handleInputChange}
-        className="hidden"
-        aria-label="Subir captura de cualquier entrenamiento"
-        data-testid="universal-workout-screenshot-input"
-      />
-
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="min-w-0">
           <h2 className="font-display text-lg sm:text-xl font-bold text-white flex items-center gap-2">
@@ -202,13 +207,25 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={processing}
+        {/* Native <label> + sr-only input guarantees iOS Safari PWA & Android WebAPK open the gallery directly */}
+        <label
+          htmlFor={inputId}
           data-testid="universal-workout-upload-btn"
-          className="min-h-[44px] px-4 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 shrink-0 disabled:opacity-60 cursor-pointer"
+          aria-disabled={processing}
+          className={`relative min-h-[44px] px-4 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 shrink-0 select-none ${
+            processing ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+          }`}
         >
+          <input
+            id={inputId}
+            type="file"
+            accept="image/*"
+            disabled={processing}
+            onChange={handleInputChange}
+            className="sr-only"
+            aria-label="Subir captura de cualquier entrenamiento"
+            data-testid="universal-workout-screenshot-input"
+          />
           {processing ? (
             <>
               <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -220,7 +237,7 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
               <span>{savedResult ? 'Subir otra captura' : 'Subir foto del entrene'}</span>
             </>
           )}
-        </button>
+        </label>
       </div>
 
       {processing && preparedShot && (
@@ -260,13 +277,12 @@ export const UniversalWorkoutScreenshotCard: React.FC<UniversalWorkoutScreenshot
                 <span>Reintentar</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="min-h-[38px] px-3 rounded-lg bg-[#090e17] border border-[#223047] text-xs font-semibold text-slate-200 hover:text-white cursor-pointer"
+            <label
+              htmlFor={inputId}
+              className="min-h-[38px] px-3 rounded-lg bg-[#090e17] border border-[#223047] text-xs font-semibold text-slate-200 hover:text-white inline-flex items-center justify-center cursor-pointer"
             >
               Otra foto
-            </button>
+            </label>
           </div>
         </div>
       )}

@@ -4,7 +4,7 @@ import {
   estimateWorkoutKcal,
   getDayKeyFromDate,
   getTodayISO,
-} from './trainingMath';
+} from './trainingMath.ts';
 
 export interface ParsedUniversalWorkout {
   modality: Modality;

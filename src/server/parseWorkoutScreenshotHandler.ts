@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import {
   extractFriendlyGeminiError,
   isTransientGeminiError,
@@ -27,6 +27,7 @@ export interface WorkoutScreenshotHandlerResponse {
   body: Record<string, unknown>;
 }
 
+const FAST_VISION_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const modelCooldownUntil = new Map<string, number>();
 
 function sleep(ms: number): Promise<void> {
@@ -56,144 +57,60 @@ function getTodayIsoServer(): string {
   return `${y}-${m}-${d}`;
 }
 
+function parseRawRequestBody(rawBody: unknown): Record<string, unknown> {
+  if (typeof rawBody === 'string') {
+    try {
+      const parsed = JSON.parse(rawBody) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  if (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)) {
+    return rawBody as Record<string, unknown>;
+  }
+  return {};
+}
+
+/**
+ * Calls fast multimodal Gemini Vision (`gemini-3.5-flash-lite` first for 2–4s latency,
+ * falling back to `gemini-4-hydrogen` with ThinkingLevel.LOW) using strict per-attempt
+ * AbortController timeouts so requests never hang or hit Vercel's 60s gateway limit.
+ * Intentionally omits constrained `responseMimeType` / `responseSchema` on multimodal
+ * requests (which currently triggers 503/hang spikes) and parses strict JSON safely.
+ */
 async function callGeminiWorkoutVision(
   ai: GoogleGenAI,
   imageBase64: string,
   mimeType: string,
   prompt: string
 ): Promise<{ text: string; modelUsed: string }> {
-  const modelsToTry = buildAvailableModelChain(undefined, modelCooldownUntil, Date.now());
+  const modelsToTry = buildAvailableModelChain(
+    FAST_VISION_GEMINI_MODEL,
+    modelCooldownUntil,
+    Date.now()
+  );
   let lastError: unknown = null;
 
   for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
     const model = modelsToTry[mIdx];
     const maxAttempts = mIdx === 0 ? 2 : 1;
-
-    const config: Record<string, unknown> = {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          modality: {
-            type: Type.STRING,
-            description:
-              'Modalidad principal del entrenamiento: "run" (carrera/running/series/trail/cinta/bici/cardio distancia), "strength" (fuerza/gimnasio/pesas/calistenia/dominadas/HIIT/CrossFit/funcional/core), o "recovery" (natación/piscina/sauna/estiramientos/movilidad/yoga/caminata suave/recuperación).',
-          },
-          appSource: {
-            type: Type.STRING,
-            description:
-              'Nombre de la app o reloj visible si se reconoce (ej. Apple Entreno, Strava, Garmin Connect, Samsung Health, Coros, Polar, Suunto, Nike Run Club, Zepp, Huawei Health, Hevy, Strong, Fitbod, GymRun) o cadena vacía.',
-          },
-          activityType: {
-            type: Type.STRING,
-            description:
-              'Tipo exacto de actividad en español (ej. Carrera exterior, Entrenamiento de fuerza, Natación en piscina, Ciclismo, HIIT, Caminata).',
-          },
-          date: {
-            type: Type.STRING,
-            description:
-              'Fecha del entrenamiento en formato YYYY-MM-DD si aparece visible; si no aparece el año usa el año actual; si no hay fecha devuelve cadena vacía.',
-          },
-          title: {
-            type: Type.STRING,
-            description:
-              'Título corto y claro en español del entrenamiento (ej. Carrera 7,2 km · Strava, Fuerza Torso · Hevy, Piscina 1.500 m).',
-          },
-          location: {
-            type: Type.STRING,
-            description: 'Ubicación o lugar si aparece en la captura, o cadena vacía.',
-          },
-          durationSec: {
-            type: Type.INTEGER,
-            description:
-              'Duración total del entrenamiento en segundos (convierte HH:MM:SS o MM:SS a segundos exactos; 0 si no aparece).',
-          },
-          distanceKm: {
-            type: Type.NUMBER,
-            description:
-              'Distancia total en kilómetros (si está en metros divídela entre 1000; si está en millas multiplica por 1.60934; 0 si no aplica).',
-          },
-          avgPaceSecPerKm: {
-            type: Type.INTEGER,
-            description:
-              'Ritmo medio en segundos por kilómetro (ej. 5:15/km = 315; 0 si no aplica o no aparece).',
-          },
-          cadenceSpm: {
-            type: Type.INTEGER,
-            description: 'Cadencia media en pasos por minuto (ppm/spm) o 0 si no aparece.',
-          },
-          avgHr: {
-            type: Type.INTEGER,
-            description: 'Frecuencia cardíaca media en lpm/bpm o 0 si no aparece.',
-          },
-          maxHr: {
-            type: Type.INTEGER,
-            description: 'Frecuencia cardíaca máxima en lpm/bpm o 0 si no aparece.',
-          },
-          activeKcal: {
-            type: Type.INTEGER,
-            description: 'Calorías activas o totales quemadas (kcal) o 0 si no aparece.',
-          },
-          elevationGainM: {
-            type: Type.INTEGER,
-            description: 'Desnivel positivo en metros o 0 si no aparece.',
-          },
-          pullupsTotal: {
-            type: Type.INTEGER,
-            description: 'Total de dominadas realizadas si aparecen en la captura, o 0.',
-          },
-          totalSets: {
-            type: Type.INTEGER,
-            description: 'Número total de series completadas si es fuerza/gimnasio, o 0.',
-          },
-          exercisesSummary: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description:
-              'Lista breve de ejercicios con series/reps/peso si es una captura de gimnasio o fuerza (ej. "Press banca 4x8 @ 70kg"), o array vacío.',
-          },
-          splits: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description:
-              'Lista de parciales por km/vuelta en formato corto (ej. "5\'12\\""), o array vacío.',
-          },
-          summaryNote: {
-            type: Type.STRING,
-            description:
-              'Resumen técnico en 1 frase corta en español con los datos más relevantes que no quepan en los campos numéricos.',
-          },
-        },
-        required: [
-          'modality',
-          'appSource',
-          'activityType',
-          'date',
-          'title',
-          'location',
-          'durationSec',
-          'distanceKm',
-          'avgPaceSecPerKm',
-          'cadenceSpm',
-          'avgHr',
-          'maxHr',
-          'activeKcal',
-          'elevationGainM',
-          'pullupsTotal',
-          'totalSets',
-          'exercisesSummary',
-          'splits',
-          'summaryNote',
-        ],
-      },
-    };
-
-    if (model === PRIMARY_GEMINI_MODEL) {
-      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-    }
+    const timeoutMs = model === FAST_VISION_GEMINI_MODEL ? 16_000 : 18_000;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
       try {
+        const config: Record<string, unknown> = {
+          abortSignal: controller.signal,
+        };
+        if (model === PRIMARY_GEMINI_MODEL) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
+
         const response = await ai.models.generateContent({
           model,
           contents: {
@@ -239,6 +156,8 @@ async function callGeminiWorkoutVision(
         if (attempt < maxAttempts) {
           await sleep(700 * attempt);
         }
+      } finally {
+        clearTimeout(timer);
       }
     }
   }
@@ -255,8 +174,7 @@ export async function handleParseWorkoutScreenshot(
   rawBody: unknown
 ): Promise<WorkoutScreenshotHandlerResponse> {
   try {
-    const body =
-      rawBody && typeof rawBody === 'object' ? (rawBody as Record<string, unknown>) : {};
+    const body = parseRawRequestBody(rawBody);
     const rawBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
     const imageBase64 = normalizeBase64ImagePayload(rawBase64);
 
@@ -301,17 +219,40 @@ export async function handleParseWorkoutScreenshot(
 
     const prompt = [
       'Eres un analizador universal de capturas de pantalla de entrenamientos deportivos de CUALQUIER aplicación (Apple Entreno/Fitness, Strava, Garmin Connect, Samsung Health, Coros, Polar, Suunto, Nike Run Club, Zepp/Amazfit, Huawei Health, Hevy, Strong, Fitbod, GymRun, relojes deportivos, máquinas de gimnasio, piscina o notas de entreno).',
-      'Extrae con precisión TODOS los datos visibles del entrenamiento en la captura.',
-      'Clasifica correctamente modality: "run" para carrera/running/series/cinta/trail/ciclismo, "strength" para gimnasio/pesas/fuerza/calistenia/dominadas/HIIT/CrossFit/funcional, "recovery" para natación/piscina/sauna/movilidad/estiramientos/yoga/caminata.',
-      'Si un campo numérico no aparece en la captura, devuelve 0. Si una lista no aparece, devuelve [].',
-      `Hoy es ${todayIso}. Si la captura muestra día y mes sin año (ej. "12 may" o "Ayer"), resuelve la fecha en formato YYYY-MM-DD usando el año actual (${todayIso.slice(0, 4)}). Si no hay fecha visible, devuelve cadena vacía.`,
-      'Convierte tiempos como "42:18" o "1:05:10" a segundos totales en durationSec.',
-      'Convierte ritmos como "4:52 /km" o "5\'10\\"" a segundos por km en avgPaceSecPerKm.',
-      'Si es un entrenamiento de fuerza con ejercicios listados, incluye cada ejercicio con series/reps/peso en exercisesSummary y suma totalSets (y pullupsTotal si aparecen dominadas).',
+      'Extrae TODOS los datos visibles del entrenamiento y devuelve ÚNICAMENTE un objeto JSON válido sin texto adicional ni bloques markdown, con exactamente estas claves:',
+      '{',
+      '  "modality": "run" | "strength" | "recovery",',
+      '  "appSource": "Nombre de la app si se reconoce o cadena vacía",',
+      '  "activityType": "Tipo de actividad en español (ej. Carrera exterior, Entrenamiento de fuerza, Natación)",',
+      '  "date": "YYYY-MM-DD si aparece fecha visible o cadena vacía",',
+      '  "title": "Título corto descriptivo en español",',
+      '  "location": "Ubicación si aparece o cadena vacía",',
+      '  "durationSec": 0,',
+      '  "distanceKm": 0,',
+      '  "avgPaceSecPerKm": 0,',
+      '  "cadenceSpm": 0,',
+      '  "avgHr": 0,',
+      '  "maxHr": 0,',
+      '  "activeKcal": 0,',
+      '  "elevationGainM": 0,',
+      '  "pullupsTotal": 0,',
+      '  "totalSets": 0,',
+      '  "exercisesSummary": [],',
+      '  "splits": [],',
+      '  "summaryNote": "Resumen breve en 1 frase en español"',
+      '}',
+      'Reglas:',
+      '- modality: "run" para carrera/running/series/cinta/trail/ciclismo; "strength" para fuerza/gimnasio/pesas/calistenia/dominadas/HIIT/CrossFit/funcional; "recovery" para natación/piscina/sauna/movilidad/estiramientos/yoga/caminata.',
+      `- Hoy es ${todayIso}. Si la fecha no muestra año, usa ${todayIso.slice(0, 4)}. Si no hay fecha visible, usa "".`,
+      '- Convierte tiempos (HH:MM:SS o MM:SS) a segundos enteros en durationSec.',
+      '- Convierte distancia en metros a km (ej. 1500m -> 1.5) y millas a km (* 1.60934).',
+      '- Convierte ritmo (ej. 5:15/km) a segundos por km enteros en avgPaceSecPerKm (ej. 315).',
+      '- Si es fuerza/gimnasio, lista ejercicios con series/reps/peso en exercisesSummary (ej. "Press banca 4x8 @ 70kg"), suma totalSets y cuenta pullupsTotal si hay dominadas.',
+      '- Si un campo numérico no aparece, devuelve 0. Si una lista no aparece, devuelve [].',
       safeNote ? `Nota adicional del atleta: "${safeNote}".` : '',
     ]
       .filter(Boolean)
-      .join(' ');
+      .join('\n');
 
     const { text, modelUsed } = await callGeminiWorkoutVision(ai, imageBase64, safeMime, prompt);
     const rawJson = extractJsonFromModelText(text);

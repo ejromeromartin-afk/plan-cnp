@@ -95,6 +95,8 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+const MAX_SAFE_BASE64_CHARS = 2_400_000;
+
 function drawCanvasJpeg(
   source: CanvasImageSource,
   rawWidth: number,
@@ -103,29 +105,40 @@ function drawCanvasJpeg(
   quality: number
 ): { dataUrl: string; base64: string; mimeType: string } | null {
   if (!rawWidth || !rawHeight) return null;
-  let w = rawWidth;
-  let h = rawHeight;
-  if (w > maxSide || h > maxSide) {
-    if (w >= h) {
-      h = Math.max(1, Math.round((h * maxSide) / w));
-      w = maxSide;
-    } else {
-      w = Math.max(1, Math.round((w * maxSide) / h));
-      h = maxSide;
+
+  const encode = (limit: number, q: number) => {
+    let w = rawWidth;
+    let h = rawHeight;
+    if (w > limit || h > limit) {
+      if (w >= h) {
+        h = Math.max(1, Math.round((h * limit) / w));
+        w = limit;
+      } else {
+        w = Math.max(1, Math.round((w * limit) / h));
+        h = limit;
+      }
     }
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = '#090e17';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(source, 0, 0, w, h);
+    const dataUrl = canvas.toDataURL('image/jpeg', q);
+    const base64 = normalizeBase64ImagePayload(dataUrl);
+    if (!base64) return null;
+    return { dataUrl, base64, mimeType: 'image/jpeg' };
+  };
+
+  const first = encode(maxSide, quality);
+  if (!first) return null;
+  if (first.base64.length <= MAX_SAFE_BASE64_CHARS) {
+    return first;
   }
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.fillStyle = '#090e17';
-  ctx.fillRect(0, 0, w, h);
-  ctx.drawImage(source, 0, 0, w, h);
-  const dataUrl = canvas.toDataURL('image/jpeg', quality);
-  const base64 = normalizeBase64ImagePayload(dataUrl);
-  if (!base64) return null;
-  return { dataUrl, base64, mimeType: 'image/jpeg' };
+
+  return encode(Math.min(maxSide, 960), Math.min(quality, 0.68)) ?? first;
 }
 
 function decodeViaHtmlImage(
@@ -156,8 +169,8 @@ function decodeViaHtmlImage(
  */
 export async function compressScreenshotFile(
   file: File,
-  maxSide = 1400,
-  quality = 0.82
+  maxSide = 1200,
+  quality = 0.78
 ): Promise<{ dataUrl: string; base64: string; mimeType: string }> {
   const inferredMime = inferSafeImageMimeType(file.name, file.type);
 

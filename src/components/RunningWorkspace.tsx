@@ -705,10 +705,13 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
   ) => {
     setParsingShot(true);
     setParseError(null);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 35_000);
     try {
       const resp = await fetch('/api/parse-apple-run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           imageBase64: base64,
           mimeType: mime,
@@ -739,12 +742,16 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
       });
       onToast('Captura leída correctamente');
     } catch (err) {
-      const msg =
-        err instanceof Error && err.message && !/expected pattern/i.test(err.message)
+      const isAbort =
+        err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message));
+      const msg = isAbort
+        ? 'La conexión tardó demasiado en responder. Pulsa Reintentar.'
+        : err instanceof Error && err.message && !/expected pattern/i.test(err.message)
           ? err.message
           : 'Error analizando la captura. Pulsa Reintentar o prueba con otra imagen.';
       setParseError(msg);
     } finally {
+      window.clearTimeout(timer);
       setParsingShot(false);
     }
   };
@@ -1182,29 +1189,24 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                 </p>
               </div>
 
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*,.heic,.heif,.png,.jpg,.jpeg,.webp"
-                onChange={handleSelectScreenshot}
-                className="hidden"
-                aria-label="Seleccionar captura de entrenamiento"
-              />
-
               {!shotPreview ? (
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="w-full min-h-[124px] rounded-2xl border border-dashed border-[#304363] bg-[#090e17] hover:border-emerald-400/60 transition-colors p-6 flex flex-col items-center justify-center gap-2 text-center cursor-pointer"
-                >
+                <label className="relative w-full min-h-[124px] rounded-2xl border border-dashed border-[#304363] bg-[#090e17] hover:border-emerald-400/60 transition-colors p-6 flex flex-col items-center justify-center gap-2 text-center cursor-pointer">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleSelectScreenshot}
+                    className="sr-only"
+                    aria-label="Seleccionar captura de entrenamiento"
+                  />
                   <Upload className="w-6 h-6 text-emerald-400" />
                   <span className="text-sm font-semibold text-white">
-                    Subir captura de pantalla de Apple Entreno
+                    Subir captura de pantalla (Apple, Strava, Garmin...)
                   </span>
                   <span className="text-xs text-slate-400">
-                    JPG, PNG o captura directa de tu galería de iPhone
+                    Cualquier captura directa de tu galería del móvil
                   </span>
-                </button>
+                </label>
               ) : (
                 <div className="space-y-3">
                   <div className="relative rounded-xl overflow-hidden border border-[#223047] bg-[#090e17]">
