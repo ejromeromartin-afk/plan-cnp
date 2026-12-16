@@ -4,8 +4,11 @@ import {
   appendNormalizedPoint,
   clampEraserWidth,
   clampHighlighterWidth,
+  clampImageBox,
   clampPenWidth,
+  computeAdaptiveCommitEpsilon,
   computeModulatedStrokeWidth,
+  createCenteredImagePlacement,
   ERASER_WIDTH_MAX,
   ERASER_WIDTH_MIN,
   eraseStrokeByCircle,
@@ -17,17 +20,25 @@ import {
   HIGHLIGHTER_WIDTH_MIN,
   hitTestStroke,
   MAX_PAGES_JSON_LENGTH,
+  MIN_IMAGE_WIDTH_NORM,
   MIN_RENDERED_STROKE_PX,
+  moveImageBox,
   normalizePressure,
+  parseAnnotationsPayload,
   parsePagesJson,
   PEN_COLORS,
   PEN_WIDTH_MAX,
   PEN_WIDTH_MIN,
+  resizeImageBoxFromCorner,
   roundNormCoord,
   sanitizeAnnotationDocId,
+  sanitizeAnnotationImage,
+  scaleImageBoxCentered,
+  serializeAnnotationsPayload,
   serializePagesToJson,
   shouldAcceptPointerForDrawing,
   simplifyStrokePoints,
+  type PdfAnnotationImage,
   type PdfAnnotationStroke,
 } from './pdfAnnotations';
 
@@ -46,12 +57,18 @@ test('sanitizeAnnotationDocId enforces strict ^[a-zA-Z0-9_\\-]+$ and prefers tem
   assert.match(fromEmptySymbols, /^[a-zA-Z0-9_-]+$/);
 });
 
-test('roundNormCoord clamps to [0, 1] and rounds strictly to 5 decimals for micro-writing precision', () => {
+test('roundNormCoord clamps to [0, 1] and rounds strictly to 6 decimals for 800% micro-writing precision', () => {
   assert.equal(roundNormCoord(-0.2), 0);
   assert.equal(roundNormCoord(1.5), 1);
-  assert.equal(roundNormCoord(0.123456), 0.12346);
+  assert.equal(roundNormCoord(0.1234567), 0.123457);
   assert.equal(roundNormCoord(0.5), 0.5);
   assert.equal(roundNormCoord(Number.NaN), 0);
+
+  // Adaptive commit epsilon tightens at 800% zoom so sub-pixel handwriting hooks stay sharp
+  const eps100 = computeAdaptiveCommitEpsilon('pen', 900);
+  const eps800 = computeAdaptiveCommitEpsilon('pen', 8000);
+  assert.ok(eps800 < eps100);
+  assert.ok(eps800 * 8000 <= 0.3);
 });
 
 test('appendNormalizedPoint supports pixel-aware micro-sampling at high zoom and legacy norm delta', () => {
@@ -299,17 +316,17 @@ test('eraseStrokesAlongSegment continuously sweeps across thin strokes during fa
   assert.equal(swept.strokes.some((s) => s.id === 'untouched'), true);
 });
 
-test('serializePagesToJson and parsePagesJson preserve micro pen width and 5-decimal precision', () => {
+test('serializePagesToJson and parsePagesJson preserve ultra-micro pen width and 6-decimal precision', () => {
   const pages = {
     '1': [
       {
         id: 'st_1',
         tool: 'pen' as const,
         color: '#15803d',
-        width: 0.0007,
+        width: 0.00045,
         opacity: 0.98,
         points: [
-          { x: 0.123456, y: 0.25, p: 0.6 },
+          { x: 0.1234567, y: 0.25, p: 0.6 },
           { x: 0.75, y: 0.25, p: 0.65 },
         ],
       },
@@ -324,7 +341,125 @@ test('serializePagesToJson and parsePagesJson preserve micro pen width and 5-dec
   // Empty page 2 should be omitted
   assert.equal(parsed['2'], undefined);
   assert.equal(parsed['1'].length, 1);
-  assert.equal(parsed['1'][0].width, 0.0007);
-  assert.equal(parsed['1'][0].points[0].x, 0.12346);
+  assert.equal(parsed['1'][0].width, 0.00045);
+  assert.equal(parsed['1'][0].points[0].x, 0.123457);
   assert.deepEqual(parsePagesJson('invalid-json'), {});
 });
+
+test('image box geometry clamps, moves, scales centered, and resizes from corners with locked aspect ratio', () => {
+  const pageRatio = 1.414;
+  // 4:3 diagram (naturalRatio = 0.75)
+  const initial = createCenteredImagePlacement(800, 600, pageRatio, { x: 0.5, y: 0.4 });
+  assert.ok(initial.width >= 0.3 && initial.width <= 0.4);
+  assert.ok(Math.abs(initial.height - (initial.width * 0.75) / pageRatio) < 0.001);
+  assert.ok(initial.x >= 0 && initial.x + initial.width <= 1);
+  assert.ok(initial.y >= 0 && initial.y + initial.height <= 1);
+
+  // Shrink via SE corner inward: top-left anchor (x, y) MUST stay pinned
+  const shrunkSe = resizeImageBoxFromCorner(initial, 'se', -0.15, -0.05, pageRatio);
+  assert.ok(shrunkSe.width < initial.width);
+  assert.ok(Math.abs(shrunkSe.x - initial.x) < 1e-4);
+  assert.ok(Math.abs(shrunkSe.y - initial.y) < 1e-4);
+  assert.ok(Math.abs((shrunkSe.height * pageRatio) / shrunkSe.width - 0.75) < 0.002);
+
+  // Shrink via NW corner inward: bottom-right anchor MUST stay pinned
+  const origRight = initial.x + initial.width;
+  const origBottom = initial.y + initial.height;
+  const shrunkNw = resizeImageBoxFromCorner(initial, 'nw', 0.12, 0.05, pageRatio);
+  assert.ok(shrunkNw.width < initial.width);
+  assert.ok(Math.abs(shrunkNw.x + shrunkNw.width - origRight) < 1e-4);
+  assert.ok(Math.abs(shrunkNw.y + shrunkNw.height - origBottom) < 1e-4);
+
+  // Extreme shrink respects MIN_IMAGE_WIDTH_NORM (5% of page width)
+  const tiny = resizeImageBoxFromCorner(initial, 'se', -0.9, -0.9, pageRatio);
+  assert.equal(tiny.width, MIN_IMAGE_WIDTH_NORM);
+
+  // Centered shrink button (0.8x) keeps center aligned
+  const cxBefore = initial.x + initial.width / 2;
+  const cyBefore = initial.y + initial.height / 2;
+  const centeredSmaller = scaleImageBoxCentered(initial, 0.8, pageRatio);
+  assert.ok(centeredSmaller.width < initial.width);
+  assert.ok(Math.abs(centeredSmaller.x + centeredSmaller.width / 2 - cxBefore) < 0.001);
+  assert.ok(Math.abs(centeredSmaller.y + centeredSmaller.height / 2 - cyBefore) < 0.001);
+
+  // Move clamps cleanly inside [0, 1]
+  const movedOffEdge = moveImageBox(initial, 2.0, -2.0, pageRatio);
+  assert.ok(Math.abs(movedOffEdge.x + movedOffEdge.width - 1) < 1e-4);
+  assert.equal(movedOffEdge.y, 0);
+
+  // clampImageBox guards tall portraits
+  const tallClamped = clampImageBox(
+    { x: 0.2, y: 0.2, width: 0.9, height: 1.5, naturalRatio: 3.0 },
+    pageRatio
+  );
+  assert.ok(tallClamped.height <= 0.96);
+  assert.ok(tallClamped.y + tallClamped.height <= 1);
+});
+
+test('serializeAnnotationsPayload and parseAnnotationsPayload round-trip strokes and _images with backwards compatibility', () => {
+  const validPngDataUrl =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  // Rejects non-image or javascript: data URLs
+  assert.equal(
+    sanitizeAnnotationImage({
+      id: 'bad',
+      dataUrl: 'data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==',
+      x: 0.1,
+      y: 0.1,
+      width: 0.3,
+      height: 0.2,
+      naturalRatio: 1,
+    }),
+    null
+  );
+
+  const pages = {
+    '1': [
+      {
+        id: 'st_1',
+        tool: 'pen' as const,
+        color: '#1d4ed8',
+        width: 0.0015,
+        opacity: 1,
+        points: [
+          { x: 0.1, y: 0.1, p: 0.5 },
+          { x: 0.2, y: 0.2, p: 0.5 },
+        ],
+      },
+    ],
+  };
+  const images: Record<string, PdfAnnotationImage[]> = {
+    '1': [
+      {
+        id: 'img_esquema_1',
+        dataUrl: validPngDataUrl,
+        x: 0.55,
+        y: 0.12,
+        width: 0.24,
+        height: 0.15,
+        naturalRatio: 0.88,
+      },
+    ],
+  };
+
+  const json = serializeAnnotationsPayload(pages, images);
+  assert.ok(json.length <= MAX_PAGES_JSON_LENGTH);
+
+  // Legacy stroke-only parser still reads strokes cleanly without breaking on _images
+  const legacyParsed = parsePagesJson(json);
+  assert.equal(legacyParsed['1'].length, 1);
+  assert.equal((legacyParsed as Record<string, unknown>)._images, undefined);
+
+  // Full payload parser recovers both strokes and images
+  const full = parseAnnotationsPayload(json);
+  assert.equal(full.pages['1'].length, 1);
+  assert.equal(full.images['1'].length, 1);
+  assert.equal(full.images['1'][0].id, 'img_esquema_1');
+  assert.equal(full.images['1'][0].width, 0.24);
+
+  // When there are no images, `_images` key is omitted completely
+  const strokesOnlyJson = serializeAnnotationsPayload(pages, {});
+  assert.equal(strokesOnlyJson.includes('_images'), false);
+});
+

@@ -9,8 +9,10 @@ import {
   Eye,
   EyeOff,
   Highlighter,
+  ImagePlus,
   Loader2,
   Minus,
+  Move,
   Palette,
   PenTool,
   Pencil,
@@ -18,6 +20,7 @@ import {
   Redo2,
   Trash2,
   Undo2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -28,6 +31,8 @@ import {
   clampEraserWidth,
   clampHighlighterWidth,
   clampPenWidth,
+  compressImageFileForPdf,
+  createCenteredImagePlacement,
   ERASER_THICKNESS_VALUES,
   ERASER_WIDTH_MAX,
   ERASER_WIDTH_MIN,
@@ -40,6 +45,7 @@ import {
   HIGHLIGHTER_WIDTH_MIN,
   HIGHLIGHTER_WIDTH_STEP,
   loadAnnotationToolPrefs,
+  MAX_IMAGES_PER_PAGE,
   PEN_COLORS,
   PEN_THICKNESS_VALUES,
   PEN_WIDTH_MAX,
@@ -49,6 +55,7 @@ import {
   type AnnotationTool,
   type EraserThicknessPreset,
   type HighlighterThicknessPreset,
+  type PdfAnnotationImage,
   type PdfAnnotationStroke,
   type PenThicknessPreset,
 } from '../utils/pdfAnnotations';
@@ -58,13 +65,21 @@ import {
   computeClampedPinchZoom,
   computePinchGeometry,
   computeSafeCanvasBackingScale,
+  computeViewportTileRect,
   computeZoomedScrollPosition,
   createPalmRejectionTracker,
+  shouldUpdateViewportTile,
   stepPdfZoom,
   type PalmRejectionTracker,
   type TouchPoint,
+  type ViewportTileRect,
 } from '../utils/pdfTouchGestures';
 import { PdfAnnotationCanvasLayer } from './PdfAnnotationCanvasLayer';
+import {
+  PdfImageControlsLayer,
+  PdfImageVisualLayer,
+  type ActiveImageDraft,
+} from './PdfImageAnnotationsLayer';
 
 const ZOOM_MENU_PRESETS = [1, 1.5, 2.5, 4, 6, 8] as const;
 
@@ -83,16 +98,28 @@ interface PdfPageCanvasProps {
   zoom: number;
   maxPageWidth: number;
   strokes: PdfAnnotationStroke[];
+  images: PdfAnnotationImage[];
   isAnnotating: boolean;
   activeTool: AnnotationTool;
   activeColor: string;
   activeWidth: number;
   activeOpacity: number;
   showAnnotations: boolean;
+  isManagingImages: boolean;
+  selectedImageId: string | null;
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   palmTracker: PalmRejectionTracker;
   onAddStroke: (pageNumber: number, stroke: PdfAnnotationStroke) => void;
   onReplaceStrokes: (pageNumber: number, nextStrokes: PdfAnnotationStroke[]) => void;
   onEraseStrokes: (pageNumber: number, strokeIds: string[]) => void;
+  onSelectImage: (imageId: string | null) => void;
+  onDoneEditingImages: () => void;
+  onUpdateImage: (
+    pageNumber: number,
+    imageId: string,
+    patch: Partial<Pick<PdfAnnotationImage, 'x' | 'y' | 'width' | 'height' | 'naturalRatio'>>
+  ) => void;
+  onRemoveImage: (pageNumber: number, imageId: string) => void;
   onInteractPage: (pageNumber: number) => void;
   onBecomeVisible: (pageNumber: number) => void;
 }
@@ -104,21 +131,32 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   zoom,
   maxPageWidth,
   strokes,
+  images,
   isAnnotating,
   activeTool,
   activeColor,
   activeWidth,
   activeOpacity,
   showAnnotations,
+  isManagingImages,
+  selectedImageId,
+  scrollContainerRef,
   palmTracker,
   onAddStroke,
   onReplaceStrokes,
   onEraseStrokes,
+  onSelectImage,
+  onDoneEditingImages,
+  onUpdateImage,
+  onRemoveImage,
   onInteractPage,
   onBecomeVisible,
 }) => {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const pageBoxRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const detailCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const baseCssScaleRef = useRef<number>(1);
   const [inView, setInView] = useState(pageNumber <= 2);
   const [rendered, setRendered] = useState(false);
   const [pageRatio, setPageRatio] = useState(1.414);
@@ -126,6 +164,14 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     width: 0,
     height: 0,
   });
+  const [activeImageDraft, setActiveImageDraft] = useState<ActiveImageDraft | null>(null);
+  const [detailTile, setDetailTile] = useState<ViewportTileRect | null>(null);
+  const detailTileRef = useRef<ViewportTileRect | null>(null);
+  detailTileRef.current = detailTile;
+  const [committedDetailState, setCommittedDetailState] = useState<{
+    tile: ViewportTileRect;
+    scale: number;
+  } | null>(null);
 
   useEffect(() => {
     const el = wrapperRef.current;
@@ -152,6 +198,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     return () => observer.disconnect();
   }, [pageNumber, onBecomeVisible]);
 
+  // Base full-page PDF render (supersampled 2x–2.5x at normal zoom, safely capped at deep zoom)
   useEffect(() => {
     if (!inView || containerWidth <= 0) return;
 
@@ -168,8 +215,9 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
         const targetCssWidth = Math.max(240, Math.min(containerWidth - 20, maxPageWidth)) * zoom;
         const cssScale = targetCssWidth / Math.max(1, baseViewport.width);
-        const rawOutputScale = Math.min(window.devicePixelRatio || 1, 2);
+        baseCssScaleRef.current = cssScale;
 
+        const rawOutputScale = Math.max(2, Math.min(window.devicePixelRatio || 1, 2.5));
         const viewport = page.getViewport({ scale: cssScale });
         const outputScale = computeSafeCanvasBackingScale(
           viewport.width,
@@ -228,6 +276,198 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     };
   }, [pdfDoc, pageNumber, containerWidth, zoom, maxPageWidth, inView]);
 
+  // Determine whether deep zoom needs a Retina PDF detail tile over the visible viewport
+  const desiredDetailDpr = Math.max(
+    2,
+    Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 2, 2.5)
+  );
+  const needsDetailTile =
+    rendered &&
+    renderedSize.width > 0 &&
+    renderedSize.height > 0 &&
+    computeSafeCanvasBackingScale(renderedSize.width, renderedSize.height, desiredDetailDpr) <
+      desiredDetailDpr - 0.08;
+
+  const refreshDetailTile = useCallback(
+    (force: boolean) => {
+      if (!needsDetailTile) {
+        if (detailTileRef.current !== null) {
+          detailTileRef.current = null;
+          setDetailTile(null);
+          setCommittedDetailState(null);
+        }
+        return;
+      }
+
+      const pageBox = pageBoxRef.current;
+      const scrollEl = scrollContainerRef.current;
+      if (!pageBox || !scrollEl) return;
+
+      const pRect = pageBox.getBoundingClientRect();
+      const cRect = scrollEl.getBoundingClientRect();
+      const vis = {
+        visibleLeft: cRect.left - pRect.left,
+        visibleTop: cRect.top - pRect.top,
+        visibleWidth: cRect.width,
+        visibleHeight: cRect.height,
+      };
+
+      if (
+        !force &&
+        !shouldUpdateViewportTile({
+          currentTile: detailTileRef.current,
+          pageWidth: renderedSize.width,
+          pageHeight: renderedSize.height,
+          ...vis,
+          edgeBufferPx: 100,
+        })
+      ) {
+        return;
+      }
+
+      const nextTile = computeViewportTileRect({
+        pageWidth: renderedSize.width,
+        pageHeight: renderedSize.height,
+        ...vis,
+        desiredDpr: desiredDetailDpr,
+        marginPx: 260,
+      });
+
+      const prev = detailTileRef.current;
+      if (
+        (!prev && !nextTile) ||
+        (prev &&
+          nextTile &&
+          prev.x === nextTile.x &&
+          prev.y === nextTile.y &&
+          prev.width === nextTile.width &&
+          prev.height === nextTile.height)
+      ) {
+        return;
+      }
+
+      detailTileRef.current = nextTile;
+      setDetailTile(nextTile);
+    },
+    [desiredDetailDpr, needsDetailTile, renderedSize.height, renderedSize.width, scrollContainerRef]
+  );
+
+  // Sync Retina PDF detail tile on zoom/size change and scroll
+  useEffect(() => {
+    if (!needsDetailTile) {
+      detailTileRef.current = null;
+      setDetailTile(null);
+      setCommittedDetailState(null);
+      return;
+    }
+
+    refreshDetailTile(true);
+    const raf1 = requestAnimationFrame(() => refreshDetailTile(true));
+    const raf2 = requestAnimationFrame(() =>
+      requestAnimationFrame(() => refreshDetailTile(false))
+    );
+
+    const scrollEl = scrollContainerRef.current;
+    let scrollTimer: number | null = null;
+    const onScrollOrResize = () => {
+      if (scrollTimer !== null) window.clearTimeout(scrollTimer);
+      scrollTimer = window.setTimeout(() => {
+        scrollTimer = null;
+        refreshDetailTile(false);
+      }, 45);
+    };
+
+    scrollEl?.addEventListener('scroll', onScrollOrResize, { passive: true });
+    window.addEventListener('resize', onScrollOrResize, { passive: true });
+
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      if (scrollTimer !== null) window.clearTimeout(scrollTimer);
+      scrollEl?.removeEventListener('scroll', onScrollOrResize);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  }, [needsDetailTile, refreshDetailTile, scrollContainerRef, zoom]);
+
+  // Render crisp 2x–2.5x Retina PDF detail tile into an offscreen buffer and swap atomically
+  useEffect(() => {
+    if (!needsDetailTile || !detailTile || detailTile.isFullPage) return;
+
+    let cancelled = false;
+    let renderTask: RenderTask | null = null;
+
+    const renderDetailTile = async () => {
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+
+        const cssScale = baseCssScaleRef.current;
+        const viewport = page.getViewport({ scale: cssScale });
+        const tileScale = computeSafeCanvasBackingScale(
+          detailTile.width,
+          detailTile.height,
+          desiredDetailDpr
+        );
+
+        const offscreen = document.createElement('canvas');
+        offscreen.width = Math.max(1, Math.round(detailTile.width * tileScale));
+        offscreen.height = Math.max(1, Math.round(detailTile.height * tileScale));
+        const offCtx = offscreen.getContext('2d');
+        if (!offCtx) return;
+
+        offCtx.fillStyle = '#ffffff';
+        offCtx.fillRect(0, 0, offscreen.width, offscreen.height);
+
+        renderTask = page.render({
+          canvasContext: offCtx,
+          viewport,
+          transform: [
+            tileScale,
+            0,
+            0,
+            tileScale,
+            -detailTile.x * tileScale,
+            -detailTile.y * tileScale,
+          ],
+          canvas: offscreen,
+        });
+
+        await renderTask.promise;
+        if (cancelled) return;
+
+        const targetCanvas = detailCanvasRef.current;
+        if (!targetCanvas) return;
+        targetCanvas.width = offscreen.width;
+        targetCanvas.height = offscreen.height;
+        const targetCtx = targetCanvas.getContext('2d');
+        if (!targetCtx) return;
+        targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+        targetCtx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+        targetCtx.drawImage(offscreen, 0, 0);
+
+        setCommittedDetailState({ tile: detailTile, scale: tileScale });
+      } catch (err: unknown) {
+        const name = (err as { name?: string })?.name;
+        if (name !== 'RenderingCancelledException' && !cancelled) {
+          // Ignore transient cancellations during fast scroll/zoom
+        }
+      }
+    };
+
+    void renderDetailTile();
+
+    return () => {
+      cancelled = true;
+      if (renderTask) {
+        try {
+          renderTask.cancel();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+  }, [desiredDetailDpr, detailTile, needsDetailTile, pageNumber, pdfDoc, renderedSize.width, renderedSize.height]);
+
   const estimatedWidth = Math.max(240, Math.min(containerWidth - 20, maxPageWidth)) * zoom;
   const estimatedHeight = Math.round(estimatedWidth * pageRatio);
 
@@ -238,7 +478,8 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       className="mx-auto flex flex-col items-center"
     >
       <div
-        className={`relative rounded-lg overflow-hidden bg-white shadow-xl border border-[#223047] ${
+        ref={pageBoxRef}
+        className={`relative rounded-lg overflow-visible bg-white shadow-xl border border-[#223047] ${
           isAnnotating ? 'touch-none' : '[touch-action:pan-x_pan-y_pinch-zoom]'
         }`}
         style={
@@ -255,40 +496,93 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               }
         }
       >
-        <canvas
-          ref={canvasRef}
-          data-testid={`pdf-page-canvas-${pageNumber}`}
-          className="relative z-0 block bg-white"
-        />
+        <div className="relative w-full h-full rounded-lg overflow-hidden">
+          <canvas
+            ref={canvasRef}
+            data-testid={`pdf-page-canvas-${pageNumber}`}
+            className="relative z-0 block bg-white"
+          />
+          {needsDetailTile && (
+            <canvas
+              ref={detailCanvasRef}
+              data-testid={`pdf-page-detail-canvas-${pageNumber}`}
+              data-backing-scale={committedDetailState ? committedDetailState.scale.toFixed(2) : '0.00'}
+              style={
+                committedDetailState
+                  ? {
+                      left: `${committedDetailState.tile.x}px`,
+                      top: `${committedDetailState.tile.y}px`,
+                      width: `${committedDetailState.tile.width}px`,
+                      height: `${committedDetailState.tile.height}px`,
+                    }
+                  : { left: 0, top: 0, width: 0, height: 0 }
+              }
+              className={`absolute z-10 block pointer-events-none bg-white ${
+                committedDetailState ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+          )}
+          {rendered && renderedSize.width > 0 && renderedSize.height > 0 && (
+            <>
+              <PdfImageVisualLayer
+                pageNumber={pageNumber}
+                cssWidth={renderedSize.width}
+                cssHeight={renderedSize.height}
+                images={images}
+                showAnnotations={showAnnotations}
+                activeDraft={activeImageDraft}
+              />
+              <PdfAnnotationCanvasLayer
+                pageNumber={pageNumber}
+                cssWidth={renderedSize.width}
+                cssHeight={renderedSize.height}
+                strokes={strokes}
+                isAnnotating={isAnnotating}
+                activeTool={activeTool}
+                activeColor={activeColor}
+                activeWidth={activeWidth}
+                activeOpacity={activeOpacity}
+                showAnnotations={showAnnotations}
+                scrollContainerRef={scrollContainerRef}
+                palmTracker={palmTracker}
+                onAddStroke={onAddStroke}
+                onReplaceStrokes={onReplaceStrokes}
+                onEraseStrokes={onEraseStrokes}
+                onInteractPage={onInteractPage}
+              />
+            </>
+          )}
+          {!rendered && (
+            <div className="absolute inset-0 flex items-center justify-center bg-[#111927]/85 text-slate-300 text-xs gap-2">
+              <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+              <span>Cargando página {pageNumber}...</span>
+            </div>
+          )}
+        </div>
         {rendered && renderedSize.width > 0 && renderedSize.height > 0 && (
-          <PdfAnnotationCanvasLayer
+          <PdfImageControlsLayer
             pageNumber={pageNumber}
             cssWidth={renderedSize.width}
             cssHeight={renderedSize.height}
-            strokes={strokes}
+            images={images}
             isAnnotating={isAnnotating}
-            activeTool={activeTool}
-            activeColor={activeColor}
-            activeWidth={activeWidth}
-            activeOpacity={activeOpacity}
             showAnnotations={showAnnotations}
-            palmTracker={palmTracker}
-            onAddStroke={onAddStroke}
-            onReplaceStrokes={onReplaceStrokes}
-            onEraseStrokes={onEraseStrokes}
+            isManagingImages={isManagingImages}
+            selectedImageId={selectedImageId}
+            activeDraft={activeImageDraft}
+            onDraftChange={setActiveImageDraft}
+            onSelectImage={onSelectImage}
+            onDoneEditing={onDoneEditingImages}
+            onUpdateImage={onUpdateImage}
+            onRemoveImage={onRemoveImage}
             onInteractPage={onInteractPage}
           />
-        )}
-        {!rendered && (
-          <div className="absolute inset-0 flex items-center justify-center bg-[#111927]/85 text-slate-300 text-xs gap-2">
-            <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-            <span>Cargando página {pageNumber}...</span>
-          </div>
         )}
       </div>
       <span className="mt-1.5 text-[11px] font-mono-num text-slate-400">
         Página {pageNumber}
         {strokes.length > 0 ? ` · ${strokes.length} ${strokes.length === 1 ? 'marca' : 'marcas'}` : ''}
+        {images.length > 0 ? ` · ${images.length} ${images.length === 1 ? 'imagen' : 'imágenes'}` : ''}
       </span>
     </div>
   );
@@ -352,6 +646,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [eraserWidth, setEraserWidth] = useState<number>(initialPrefsRef.current.eraserWidth);
   const [showAnnotations, setShowAnnotations] = useState(true);
   const [confirmClearPage, setConfirmClearPage] = useState<number | null>(null);
+  const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
+  const [isManagingImages, setIsManagingImages] = useState(false);
+  const [isInsertingImage, setIsInsertingImage] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const imageFileInputRef = useRef<HTMLInputElement | null>(null);
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
   const zoomMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -386,9 +685,13 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const {
     docId,
     pages: annotationsByPage,
+    imagesByPage,
     addStroke,
     eraseStrokes,
     replacePageStrokes,
+    addImage,
+    updateImage,
+    removeImage,
     clearPage,
     undoPage,
     redoPage,
@@ -414,6 +717,17 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     setCurrentPage((prev) => (prev !== pageNum ? pageNum : prev));
   }, []);
 
+  const handleDoneEditingImages = useCallback(() => {
+    setSelectedImageId(null);
+    setIsManagingImages(false);
+  }, []);
+
+  const selectDrawingTool = useCallback((tool: AnnotationTool) => {
+    setActiveTool(tool);
+    setSelectedImageId(null);
+    setIsManagingImages(false);
+  }, []);
+
   const toggleAnnotating = () => {
     setIsAnnotating((prev) => {
       const next = !prev;
@@ -421,6 +735,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         setShowAnnotations(true);
       } else {
         setConfirmClearPage(null);
+        setSelectedImageId(null);
+        setIsManagingImages(false);
+        setImageError(null);
         flushNow();
       }
       return next;
@@ -430,8 +747,118 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const exitToReadOnly = () => {
     setIsAnnotating(false);
     setConfirmClearPage(null);
+    setSelectedImageId(null);
+    setIsManagingImages(false);
+    setImageError(null);
     flushNow();
   };
+
+  const handleInsertImageBlob = useCallback(
+    async (blob: Blob) => {
+      const pageKey = String(currentPage);
+      const existing = imagesByPage[pageKey] ?? [];
+      if (existing.length >= MAX_IMAGES_PER_PAGE) {
+        setImageError(
+          `Máximo ${MAX_IMAGES_PER_PAGE} imágenes en la página ${currentPage}. Elimina alguna para añadir otra.`
+        );
+        return;
+      }
+
+      setIsInsertingImage(true);
+      setImageError(null);
+      try {
+        const compressed = await compressImageFileForPdf(blob);
+
+        // Compute page aspect ratio and visible viewport center on current page
+        let pageAspectRatio = 1.414;
+        let visibleCenter: { x: number; y: number } | undefined;
+        const scrollEl = scrollContainerRef.current;
+        const canvasEl = scrollEl?.querySelector<HTMLCanvasElement>(
+          `[data-testid="pdf-page-canvas-${currentPage}"]`
+        );
+        if (scrollEl && canvasEl) {
+          const pRect = canvasEl.getBoundingClientRect();
+          const cRect = scrollEl.getBoundingClientRect();
+          if (pRect.width > 40 && pRect.height > 40) {
+            pageAspectRatio = pRect.height / pRect.width;
+            const visLeft = Math.max(pRect.left, cRect.left);
+            const visRight = Math.min(pRect.right, cRect.right);
+            const visTop = Math.max(pRect.top, cRect.top);
+            const visBottom = Math.min(pRect.bottom, cRect.bottom);
+            if (visRight > visLeft && visBottom > visTop) {
+              visibleCenter = {
+                x: ((visLeft + visRight) / 2 - pRect.left) / pRect.width,
+                y: ((visTop + visBottom) / 2 - pRect.top) / pRect.height,
+              };
+            }
+          }
+        }
+
+        const box = createCenteredImagePlacement(
+          compressed.naturalWidth,
+          compressed.naturalHeight,
+          pageAspectRatio,
+          visibleCenter
+        );
+        const newImage: PdfAnnotationImage = {
+          id: `img_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          dataUrl: compressed.dataUrl,
+          x: box.x,
+          y: box.y,
+          width: box.width,
+          height: box.height,
+          naturalRatio: box.naturalRatio,
+        };
+
+        setShowAnnotations(true);
+        addImage(currentPage, newImage);
+        setSelectedImageId(newImage.id);
+        setIsManagingImages(false);
+      } catch (err: unknown) {
+        setImageError(
+          err instanceof Error
+            ? err.message
+            : 'No se pudo insertar la imagen. Prueba con PNG, JPG o WebP.'
+        );
+      } finally {
+        setIsInsertingImage(false);
+      }
+    },
+    [addImage, currentPage, imagesByPage]
+  );
+
+  const handleImageFileChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      void handleInsertImageBlob(file);
+    },
+    [handleInsertImageBlob]
+  );
+
+  // Support direct Ctrl+V / clipboard image paste while annotating
+  useEffect(() => {
+    if (!isAnnotating || parseError) return;
+    const handlePaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type.startsWith('image/')) {
+          const blob = items[i].getAsFile();
+          if (blob) {
+            e.preventDefault();
+            void handleInsertImageBlob(blob);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [handleInsertImageBlob, isAnnotating, parseError]);
 
   const activeColor = activeTool === 'highlighter' ? highlighterColor : penColor;
   const activeWidth =
@@ -450,10 +877,17 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   );
 
   const currentPageStrokes = annotationsByPage[String(currentPage)] ?? [];
+  const currentPageImages = imagesByPage[String(currentPage)] ?? [];
+  const currentPageMarksCount = currentPageStrokes.length + currentPageImages.length;
   const totalDocStrokes = Object.values(annotationsByPage).reduce(
     (sum, list) => sum + list.length,
     0
   );
+  const totalDocImages = Object.values(imagesByPage).reduce(
+    (sum, list) => sum + list.length,
+    0
+  );
+  const totalDocMarks = totalDocStrokes + totalDocImages;
 
   useEffect(() => {
     const el = scrollContainerRef.current;
@@ -1045,14 +1479,14 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               >
                 <Pencil className="w-3.5 h-3.5 shrink-0" />
                 <span>{isAnnotating ? 'Anotando' : 'Anotar'}</span>
-                {!isAnnotating && totalDocStrokes > 0 && (
+                {!isAnnotating && totalDocMarks > 0 && (
                   <span className="px-1 py-0.5 rounded bg-amber-400/20 text-[10px] font-mono-num text-amber-200 leading-none">
-                    {totalDocStrokes}
+                    {totalDocMarks}
                   </span>
                 )}
               </button>
 
-              {!isAnnotating && totalDocStrokes > 0 && (
+              {!isAnnotating && totalDocMarks > 0 && (
                 <button
                   type="button"
                   onClick={() => setShowAnnotations((v) => !v)}
@@ -1087,54 +1521,111 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           data-doc-id={docId}
           className="w-full max-w-full overflow-x-hidden px-2.5 sm:px-3 py-1.5 bg-[#0a101c] border-b border-[#223047] flex flex-col gap-1.5 shrink-0"
         >
-          {/* Row 1: Primary Tools + Page History Actions */}
+          {/* Row 1: Primary Tools + Image Insert + Page History Actions */}
           <div className="flex flex-wrap items-center justify-between gap-1.5 w-full max-w-full">
-            <div className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5">
+            <div className="inline-flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => selectDrawingTool('highlighter')}
+                  aria-pressed={activeTool === 'highlighter' && !isManagingImages && !selectedImageId}
+                  aria-label="Subrayador translúcido"
+                  data-testid="pdf-tool-highlighter"
+                  className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                    activeTool === 'highlighter' && !isManagingImages && !selectedImageId
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Highlighter className="w-3.5 h-3.5 shrink-0" />
+                  <span>Subrayar</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectDrawingTool('pen')}
+                  aria-pressed={activeTool === 'pen' && !isManagingImages && !selectedImageId}
+                  aria-label="Bolígrafo de precisión"
+                  data-testid="pdf-tool-pen"
+                  className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                    activeTool === 'pen' && !isManagingImages && !selectedImageId
+                      ? 'bg-sky-400 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <PenTool className="w-3.5 h-3.5 shrink-0" />
+                  <span>Bolígrafo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectDrawingTool('eraser')}
+                  aria-pressed={activeTool === 'eraser' && !isManagingImages && !selectedImageId}
+                  aria-label="Goma de precisión por punta"
+                  data-testid="pdf-tool-eraser"
+                  className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                    activeTool === 'eraser' && !isManagingImages && !selectedImageId
+                      ? 'bg-rose-400 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Eraser className="w-3.5 h-3.5 shrink-0" />
+                  <span>Goma</span>
+                </button>
+              </div>
+
+              <input
+                ref={imageFileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleImageFileChange}
+                aria-label="Seleccionar imagen o esquema para insertar en el PDF"
+                data-testid="pdf-image-file-input"
+                className="sr-only"
+              />
               <button
                 type="button"
-                onClick={() => setActiveTool('highlighter')}
-                aria-pressed={activeTool === 'highlighter'}
-                aria-label="Subrayador translúcido"
-                data-testid="pdf-tool-highlighter"
-                className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                  activeTool === 'highlighter'
-                    ? 'bg-amber-400 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
+                disabled={isInsertingImage}
+                onClick={() => imageFileInputRef.current?.click()}
+                aria-label="Insertar imagen o esquema en el PDF"
+                title="Insertar imagen o esquema (también puedes pegar con Ctrl+V)"
+                data-testid="pdf-tool-insert-image"
+                className="min-h-[30px] px-2.5 rounded-lg bg-[#111927] border border-[#223047] hover:border-emerald-400/70 text-emerald-300 hover:text-emerald-200 disabled:opacity-50 text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
               >
-                <Highlighter className="w-3.5 h-3.5 shrink-0" />
-                <span>Subrayar</span>
+                {isInsertingImage ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <ImagePlus className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>Imagen</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setActiveTool('pen')}
-                aria-pressed={activeTool === 'pen'}
-                aria-label="Bolígrafo de precisión"
-                data-testid="pdf-tool-pen"
-                className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                  activeTool === 'pen'
-                    ? 'bg-sky-400 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <PenTool className="w-3.5 h-3.5 shrink-0" />
-                <span>Bolígrafo</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTool('eraser')}
-                aria-pressed={activeTool === 'eraser'}
-                aria-label="Goma de precisión por punta"
-                data-testid="pdf-tool-eraser"
-                className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                  activeTool === 'eraser'
-                    ? 'bg-rose-400 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <Eraser className="w-3.5 h-3.5 shrink-0" />
-                <span>Goma</span>
-              </button>
+
+              {currentPageImages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isManagingImages || selectedImageId) {
+                      handleDoneEditingImages();
+                    } else {
+                      setShowAnnotations(true);
+                      setIsManagingImages(true);
+                      if (currentPageImages.length === 1) {
+                        setSelectedImageId(currentPageImages[0].id);
+                      }
+                    }
+                  }}
+                  aria-pressed={isManagingImages || Boolean(selectedImageId)}
+                  aria-label="Mover o cambiar tamaño de imágenes en esta página"
+                  title="Mover, encoger o eliminar imágenes insertadas"
+                  data-testid="pdf-edit-images-btn"
+                  className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
+                    isManagingImages || selectedImageId
+                      ? 'bg-sky-400 border-sky-300 text-slate-950'
+                      : 'bg-[#111927] border-[#223047] text-sky-300 hover:border-sky-400/60'
+                  }`}
+                >
+                  <Move className="w-3.5 h-3.5 shrink-0" />
+                  <span>Ajustar ({currentPageImages.length})</span>
+                </button>
+              )}
             </div>
 
             {/* Right controls: Read-only + Per-page Undo / Redo / Visibility / Clear */}
@@ -1155,7 +1646,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 disabled={!canUndoPage(currentPage)}
                 onClick={() => undoPage(currentPage)}
                 aria-label={`Deshacer en página ${currentPage}`}
-                title="Deshacer último trazo de esta página"
+                title="Deshacer último cambio de esta página"
                 data-testid="pdf-undo-btn"
                 className="min-h-[30px] min-w-[30px] rounded-lg bg-[#111927] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
               >
@@ -1190,10 +1681,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               </button>
               <button
                 type="button"
-                disabled={currentPageStrokes.length === 0}
+                disabled={currentPageMarksCount === 0}
                 onClick={() => setConfirmClearPage(currentPage)}
                 aria-label={`Limpiar anotaciones de página ${currentPage}`}
-                title={`Limpiar todas las marcas de la página ${currentPage}`}
+                title={`Limpiar todas las marcas e imágenes de la página ${currentPage}`}
                 data-testid="pdf-clear-page-btn"
                 className="min-h-[30px] px-2 rounded-lg bg-[#111927] border border-[#223047] hover:border-rose-400/60 text-rose-300 hover:text-rose-200 disabled:opacity-35 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
@@ -1202,6 +1693,24 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               </button>
             </div>
           </div>
+
+          {imageError && (
+            <div
+              role="alert"
+              data-testid="pdf-image-error-banner"
+              className="flex items-center justify-between gap-2 rounded-lg bg-rose-500/15 border border-rose-400/40 px-2.5 py-1.5 text-xs text-rose-100"
+            >
+              <span>{imageError}</span>
+              <button
+                type="button"
+                onClick={() => setImageError(null)}
+                aria-label="Cerrar aviso de imagen"
+                className="p-0.5 rounded hover:bg-rose-400/20 text-rose-200 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Row 2: Expanded Color Palette + Adjustable Tip Control (Pen & Highlighter) */}
           {activeTool === 'highlighter' && (
@@ -1416,7 +1925,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 >
                   {(['micro', 'thin', 'medium', 'thick'] as PenThicknessPreset[]).map((preset) => {
                     const presetWidth = PEN_THICKNESS_VALUES[preset].width;
-                    const selected = Math.abs(penWidth - presetWidth) < 0.00018;
+                    const selected = Math.abs(penWidth - presetWidth) < 0.00012;
                     const dotSize =
                       preset === 'micro'
                         ? 'w-1 h-1'
@@ -1474,7 +1983,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     type="range"
                     min={PEN_WIDTH_MIN}
                     max={PEN_WIDTH_MAX}
-                    step={0.0001}
+                    step={0.00005}
                     value={penWidth}
                     onChange={(e) => setPenWidth(clampPenWidth(Number(e.target.value)))}
                     aria-label="Ajustar punta del bolígrafo"
@@ -1600,14 +2109,14 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           )}
 
           {/* Inline Confirmation for Clear Page (never window.confirm) */}
-          {confirmClearPage === currentPage && currentPageStrokes.length > 0 && (
+          {confirmClearPage === currentPage && currentPageMarksCount > 0 && (
             <div
               data-testid="pdf-clear-confirm-bar"
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-rose-500/10 border border-rose-400/40 px-2.5 py-1.5 text-xs text-rose-100"
             >
               <span>
-                ¿Borrar las <strong>{currentPageStrokes.length}</strong>{' '}
-                {currentPageStrokes.length === 1 ? 'marca' : 'marcas'} de la página {currentPage}?
+                ¿Borrar las <strong>{currentPageMarksCount}</strong>{' '}
+                {currentPageMarksCount === 1 ? 'anotación' : 'anotaciones'} de la página {currentPage}?
               </span>
               <div className="flex items-center gap-1.5">
                 <button
@@ -1615,6 +2124,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                   onClick={() => {
                     clearPage(currentPage);
                     setConfirmClearPage(null);
+                    setSelectedImageId(null);
+                    setIsManagingImages(false);
                   }}
                   data-testid="pdf-confirm-clear-btn"
                   className="min-h-[28px] px-2.5 rounded-md bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-bold cursor-pointer"
@@ -1724,16 +2235,24 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 zoom={zoom}
                 maxPageWidth={maxPageWidth}
                 strokes={annotationsByPage[String(pageNum)] ?? []}
+                images={imagesByPage[String(pageNum)] ?? []}
                 isAnnotating={isAnnotating}
                 activeTool={activeTool}
                 activeColor={activeColor}
                 activeWidth={activeWidth}
                 activeOpacity={activeOpacity}
                 showAnnotations={showAnnotations}
+                isManagingImages={isManagingImages}
+                selectedImageId={selectedImageId}
+                scrollContainerRef={scrollContainerRef}
                 palmTracker={palmTrackerRef.current}
                 onAddStroke={addStroke}
                 onReplaceStrokes={replacePageStrokes}
                 onEraseStrokes={eraseStrokes}
+                onSelectImage={setSelectedImageId}
+                onDoneEditingImages={handleDoneEditingImages}
+                onUpdateImage={updateImage}
+                onRemoveImage={removeImage}
                 onInteractPage={handleInteractPage}
                 onBecomeVisible={handlePageVisible}
               />

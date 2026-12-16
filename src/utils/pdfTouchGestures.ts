@@ -60,6 +60,164 @@ export function computeSafeCanvasBackingScale(
   return Math.max(0.2, Math.min(baseDpr, dimLimit, areaLimit));
 }
 
+export interface ViewportTileRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** True when the tile covers the entire page without needing viewport clipping */
+  isFullPage: boolean;
+}
+
+/**
+ * Computes a GPU-safe viewport-clipped tile rectangle in page-local CSS coordinates so that
+ * deep zooming (300%–800%) can render BOTH PDF text and stylus ink at full native Retina DPR (2x–3x)
+ * without ever exceeding browser canvas texture limits.
+ */
+export function computeViewportTileRect(params: {
+  pageWidth: number;
+  pageHeight: number;
+  visibleLeft: number;
+  visibleTop: number;
+  visibleWidth: number;
+  visibleHeight: number;
+  desiredDpr?: number;
+  marginPx?: number;
+  maxDimension?: number;
+  maxArea?: number;
+}): ViewportTileRect | null {
+  const {
+    pageWidth,
+    pageHeight,
+    visibleLeft,
+    visibleTop,
+    visibleWidth,
+    visibleHeight,
+    desiredDpr = 2,
+    marginPx = 280,
+    maxDimension = 4096,
+    maxArea = 14_500_000,
+  } = params;
+
+  if (
+    !Number.isFinite(pageWidth) ||
+    !Number.isFinite(pageHeight) ||
+    pageWidth <= 0 ||
+    pageHeight <= 0
+  ) {
+    return null;
+  }
+
+  const targetDpr = Math.max(1, Math.min(3, Number.isFinite(desiredDpr) ? desiredDpr : 2));
+  const fullSafeScale = computeSafeCanvasBackingScale(
+    pageWidth,
+    pageHeight,
+    targetDpr,
+    maxDimension,
+    maxArea
+  );
+
+  // When the whole page already fits at full Retina resolution, keep a single full-page canvas
+  if (fullSafeScale >= targetDpr - 0.02) {
+    return {
+      x: 0,
+      y: 0,
+      width: Math.ceil(pageWidth),
+      height: Math.ceil(pageHeight),
+      isFullPage: true,
+    };
+  }
+
+  const visW = Math.max(1, Number.isFinite(visibleWidth) ? visibleWidth : pageWidth);
+  const visH = Math.max(1, Number.isFinite(visibleHeight) ? visibleHeight : pageHeight);
+  const visL = Number.isFinite(visibleLeft) ? visibleLeft : 0;
+  const visT = Number.isFinite(visibleTop) ? visibleTop : 0;
+
+  // Check if page intersects viewport (with overscan margin)
+  const rawLeft = Math.max(0, Math.floor(visL - marginPx));
+  const rawTop = Math.max(0, Math.floor(visT - marginPx));
+  const rawRight = Math.min(Math.ceil(pageWidth), Math.ceil(visL + visW + marginPx));
+  const rawBottom = Math.min(Math.ceil(pageHeight), Math.ceil(visT + visH + marginPx));
+
+  if (rawRight <= rawLeft || rawBottom <= rawTop) {
+    return null;
+  }
+
+  // Cap tile CSS dimensions so even on huge displays the tile renders at full targetDpr
+  const maxTileCssSide = Math.max(256, Math.floor(maxDimension / targetDpr));
+  let x = rawLeft;
+  let y = rawTop;
+  let width = rawRight - rawLeft;
+  let height = rawBottom - rawTop;
+
+  if (width > maxTileCssSide) {
+    const centerX = Math.max(0, Math.min(pageWidth, visL + visW / 2));
+    x = Math.max(0, Math.min(Math.ceil(pageWidth) - maxTileCssSide, Math.floor(centerX - maxTileCssSide / 2)));
+    width = Math.min(maxTileCssSide, Math.ceil(pageWidth) - x);
+  }
+  if (height > maxTileCssSide) {
+    const centerY = Math.max(0, Math.min(pageHeight, visT + visH / 2));
+    y = Math.max(0, Math.min(Math.ceil(pageHeight) - maxTileCssSide, Math.floor(centerY - maxTileCssSide / 2)));
+    height = Math.min(maxTileCssSide, Math.ceil(pageHeight) - y);
+  }
+
+  return {
+    x,
+    y,
+    width: Math.max(1, width),
+    height: Math.max(1, height),
+    isFullPage: false,
+  };
+}
+
+/**
+ * Returns true only when the visible viewport approaches the overscan boundary of `currentTile`,
+ * preventing needless tile re-renders during micro-writing or small pans.
+ */
+export function shouldUpdateViewportTile(params: {
+  currentTile: ViewportTileRect | null;
+  pageWidth: number;
+  pageHeight: number;
+  visibleLeft: number;
+  visibleTop: number;
+  visibleWidth: number;
+  visibleHeight: number;
+  edgeBufferPx?: number;
+}): boolean {
+  const {
+    currentTile,
+    pageWidth,
+    pageHeight,
+    visibleLeft,
+    visibleTop,
+    visibleWidth,
+    visibleHeight,
+    edgeBufferPx = 96,
+  } = params;
+
+  if (!currentTile) return true;
+  if (currentTile.isFullPage) return false;
+
+  const visLeft = Math.max(0, visibleLeft);
+  const visTop = Math.max(0, visibleTop);
+  const visRight = Math.min(pageWidth, visibleLeft + visibleWidth);
+  const visBottom = Math.min(pageHeight, visibleTop + visibleHeight);
+
+  if (visRight <= visLeft || visBottom <= visTop) {
+    return false;
+  }
+
+  const tileRight = currentTile.x + currentTile.width;
+  const tileBottom = currentTile.y + currentTile.height;
+
+  const needLeft = currentTile.x > 0 && visLeft < currentTile.x + edgeBufferPx;
+  const needTop = currentTile.y > 0 && visTop < currentTile.y + edgeBufferPx;
+  const needRight = tileRight < pageWidth - 2 && visRight > tileRight - edgeBufferPx;
+  const needBottom = tileBottom < pageHeight - 2 && visBottom > tileBottom - edgeBufferPx;
+
+  return needLeft || needTop || needRight || needBottom;
+}
+
 /**
  * Computes Euclidean distance and midpoint between two finger contacts.
  */

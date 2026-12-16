@@ -25,6 +25,31 @@ export interface PdfAnnotationStroke {
 
 export type PdfAnnotationsByPage = Record<string, PdfAnnotationStroke[]>;
 
+export type ImageResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
+
+export interface PdfAnnotationImage {
+  id: string;
+  /** Compressed data:image/(webp|jpeg|png);base64,... URL */
+  dataUrl: string;
+  /** Normalized top-left X in [0, 1] */
+  x: number;
+  /** Normalized top-left Y in [0, 1] */
+  y: number;
+  /** Normalized width relative to page width in [0.05, 0.96] */
+  width: number;
+  /** Normalized height relative to page height in [0.02, 0.96] */
+  height: number;
+  /** Original naturalHeight / naturalWidth ratio for aspect-locked resizing */
+  naturalRatio: number;
+}
+
+export type PdfAnnotationImagesByPage = Record<string, PdfAnnotationImage[]>;
+
+export interface PdfAnnotationsPayload {
+  pages: PdfAnnotationsByPage;
+  images: PdfAnnotationImagesByPage;
+}
+
 export interface HighlighterColorOption {
   id: string;
   label: string;
@@ -62,9 +87,9 @@ export const PEN_COLORS: PenColorOption[] = [
 ];
 
 /** Continuous adjustable tip ranges (fraction of page width; A4 width ≈ 210 mm) */
-export const PEN_WIDTH_MIN = 0.0006;
+export const PEN_WIDTH_MIN = 0.00035;
 export const PEN_WIDTH_MAX = 0.0095;
-export const PEN_WIDTH_STEP = 0.0002;
+export const PEN_WIDTH_STEP = 0.00015;
 export const PEN_DEFAULT_WIDTH = 0.0014;
 
 export const HIGHLIGHTER_WIDTH_MIN = 0.009;
@@ -79,10 +104,10 @@ export const ERASER_DEFAULT_WIDTH = 0.012;
 
 /** Normalized stroke width (fraction of page width) for quick pen tip presets */
 export const PEN_THICKNESS_VALUES: Record<PenThicknessPreset, { label: string; width: number }> = {
-  micro: { label: 'Micro', width: 0.0009 },
-  thin: { label: 'Fino', width: 0.0018 },
-  medium: { label: 'Medio', width: 0.0036 },
-  thick: { label: 'Grueso', width: 0.0066 },
+  micro: { label: 'Micro', width: 0.00065 },
+  thin: { label: 'Fino', width: 0.0015 },
+  medium: { label: 'Medio', width: 0.0032 },
+  thick: { label: 'Grueso', width: 0.0064 },
 };
 
 /** Normalized stroke width (fraction of page width) for quick highlighter tip presets */
@@ -114,15 +139,21 @@ export const MIN_RENDERED_STROKE_PX = 0.45;
 
 /** Maximum serialized pagesJson byte/character length synced to Firestore (safe under 1 MiB doc limit) */
 export const MAX_PAGES_JSON_LENGTH = 780_000;
+export const MIN_IMAGE_WIDTH_NORM = 0.05;
+export const MAX_IMAGE_WIDTH_NORM = 0.96;
+export const MAX_IMAGE_HEIGHT_NORM = 0.96;
+export const MAX_IMAGES_PER_PAGE = 12;
+export const MAX_IMAGE_DATA_URL_LENGTH = 180_000;
 const MAX_STROKES_PER_PAGE = 450;
 const MAX_POINTS_PER_STROKE = 1800;
 const DOC_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const SAFE_IMAGE_DATA_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
 const A4_WIDTH_MM = 210;
 
 export function clampPenWidth(width: number): number {
   if (!Number.isFinite(width)) return PEN_DEFAULT_WIDTH;
   const clamped = Math.max(PEN_WIDTH_MIN, Math.min(PEN_WIDTH_MAX, width));
-  return Math.round(clamped * 10000) / 10000;
+  return Math.round(clamped * 100000) / 100000;
 }
 
 export function clampHighlighterWidth(width: number): number {
@@ -203,13 +234,23 @@ export function saveAnnotationToolPrefs(prefs: AnnotationToolPrefs): void {
 }
 
 /**
- * Clamps a normalized coordinate to [0, 1] and rounds strictly to 5 decimal places
- * (0.00001 precision = ~0.05 px even at 400% zoom, eliminating micro-handwriting stair-stepping).
+ * Clamps a normalized coordinate to [0, 1] and rounds strictly to 6 decimal places
+ * (0.000001 precision = ~0.01 px even at 800% zoom, eliminating micro-handwriting stair-stepping).
  */
 export function roundNormCoord(value: number): number {
   if (!Number.isFinite(value)) return 0;
   const clamped = Math.max(0, Math.min(1, value));
-  return Math.round(clamped * 100000) / 100000;
+  return Math.round(clamped * 1000000) / 1000000;
+}
+
+/**
+ * Computes a zoom-aware RDP commit simplification tolerance so tiny handwriting curves
+ * written at 400%–800% zoom never lose sub-pixel detail on pointerup.
+ */
+export function computeAdaptiveCommitEpsilon(tool: 'pen' | 'highlighter', cssWidth: number): number {
+  if (tool === 'highlighter') return 0.00045;
+  const safeWidth = Number.isFinite(cssWidth) && cssWidth > 200 ? cssWidth : 800;
+  return Math.max(0.00002, Math.min(0.00008, 0.28 / safeWidth));
 }
 
 /**
@@ -772,7 +813,7 @@ export function sanitizeStroke(raw: unknown): PdfAnnotationStroke | null {
       : PEN_COLORS[0].hex;
 
   const widthRaw = typeof obj.width === 'number' && Number.isFinite(obj.width) ? obj.width : 0.004;
-  const width = Math.max(0.0005, Math.min(0.08, Math.round(widthRaw * 10000) / 10000));
+  const width = Math.max(0.0003, Math.min(0.08, Math.round(widthRaw * 100000) / 100000));
 
   const opacityRaw =
     typeof obj.opacity === 'number' && Number.isFinite(obj.opacity)
@@ -826,46 +867,341 @@ export function sanitizePagesMap(raw: unknown): PdfAnnotationsByPage {
   return result;
 }
 
+export interface ImageBoxRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  naturalRatio: number;
+}
+
+function roundBoxCoord(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 100000) / 100000;
+}
+
 /**
- * Parses a Firestore/localStorage `pagesJson` string safely.
+ * Clamps an image box strictly within the normalized [0, 1] x [0, 1] PDF page bounds
+ * while preserving exact natural aspect ratio (`height = width * naturalRatio / pageAspectRatio`).
  */
-export function parsePagesJson(rawJson: unknown): PdfAnnotationsByPage {
-  if (typeof rawJson !== 'string' || !rawJson.trim()) return {};
+export function clampImageBox(box: ImageBoxRect, pageAspectRatio = 1.414): ImageBoxRect {
+  const safePageRatio =
+    Number.isFinite(pageAspectRatio) && pageAspectRatio > 0.2 ? pageAspectRatio : 1.414;
+  const safeNaturalRatio =
+    Number.isFinite(box.naturalRatio) && box.naturalRatio > 0.05 && box.naturalRatio < 20
+      ? box.naturalRatio
+      : box.width > 0 && box.height > 0
+      ? (box.height * safePageRatio) / box.width
+      : 1;
+
+  const maxWByHeight = (MAX_IMAGE_HEIGHT_NORM * safePageRatio) / safeNaturalRatio;
+  const maxWidth = Math.max(MIN_IMAGE_WIDTH_NORM, Math.min(MAX_IMAGE_WIDTH_NORM, maxWByHeight));
+  const rawW = Number.isFinite(box.width) ? box.width : 0.35;
+  const width = roundBoxCoord(Math.max(MIN_IMAGE_WIDTH_NORM, Math.min(maxWidth, rawW)));
+  const height = roundBoxCoord(
+    Math.max(0.015, Math.min(MAX_IMAGE_HEIGHT_NORM, (width * safeNaturalRatio) / safePageRatio))
+  );
+
+  const rawX = Number.isFinite(box.x) ? box.x : 0.5 - width / 2;
+  const rawY = Number.isFinite(box.y) ? box.y : 0.5 - height / 2;
+  const x = roundBoxCoord(Math.max(0, Math.min(1 - width, rawX)));
+  const y = roundBoxCoord(Math.max(0, Math.min(1 - height, rawY)));
+
+  return { x, y, width, height, naturalRatio: roundBoxCoord(safeNaturalRatio) };
+}
+
+/**
+ * Moves an image box by normalized deltas while keeping it fully inside the PDF page.
+ */
+export function moveImageBox(
+  box: ImageBoxRect,
+  deltaXNorm: number,
+  deltaYNorm: number,
+  pageAspectRatio = 1.414
+): ImageBoxRect {
+  return clampImageBox(
+    {
+      ...box,
+      x: box.x + deltaXNorm,
+      y: box.y + deltaYNorm,
+    },
+    pageAspectRatio
+  );
+}
+
+/**
+ * Resizes an image box from one of its 4 corners while keeping the opposite anchor corner
+ * strictly pinned and preserving the exact natural aspect ratio.
+ */
+export function resizeImageBoxFromCorner(
+  box: ImageBoxRect,
+  corner: ImageResizeCorner,
+  deltaXNorm: number,
+  deltaYNorm: number,
+  pageAspectRatio = 1.414
+): ImageBoxRect {
+  const safePageRatio =
+    Number.isFinite(pageAspectRatio) && pageAspectRatio > 0.2 ? pageAspectRatio : 1.414;
+  const safeNaturalRatio =
+    Number.isFinite(box.naturalRatio) && box.naturalRatio > 0.05 && box.naturalRatio < 20
+      ? box.naturalRatio
+      : box.width > 0 && box.height > 0
+      ? (box.height * safePageRatio) / box.width
+      : 1;
+
+  // Sign of outward growth for each corner
+  const sx = corner === 'ne' || corner === 'se' ? 1 : -1;
+  const sy = corner === 'sw' || corner === 'se' ? 1 : -1;
+
+  // Convert vertical drag into equivalent width delta so diagonal or vertical drags feel natural
+  const dwFromX = sx * deltaXNorm;
+  const dwFromY = (sy * deltaYNorm * safePageRatio) / safeNaturalRatio;
+  const dw = Math.abs(dwFromX) >= Math.abs(dwFromY) ? dwFromX : dwFromY;
+
+  // Pinned opposite anchor point
+  const anchorX = sx === 1 ? box.x : box.x + box.width;
+  const anchorY = sy === 1 ? box.y : box.y + box.height;
+
+  // Maximum width that still keeps the image strictly inside [0, 1] without shifting the anchor
+  const availW = sx === 1 ? 1 - anchorX : anchorX;
+  const availH = sy === 1 ? 1 - anchorY : anchorY;
+  const maxWByAvailH = (availH * safePageRatio) / safeNaturalRatio;
+  const maxAllowedW = Math.min(MAX_IMAGE_WIDTH_NORM, availW, maxWByAvailH);
+  const minAllowedW = Math.min(MIN_IMAGE_WIDTH_NORM, maxAllowedW);
+
+  const nextWidth = roundBoxCoord(
+    Math.max(minAllowedW, Math.min(maxAllowedW, box.width + dw))
+  );
+  const nextHeight = roundBoxCoord((nextWidth * safeNaturalRatio) / safePageRatio);
+
+  const nextX = roundBoxCoord(sx === 1 ? anchorX : anchorX - nextWidth);
+  const nextY = roundBoxCoord(sy === 1 ? anchorY : anchorY - nextHeight);
+
+  return {
+    x: Math.max(0, Math.min(1 - nextWidth, nextX)),
+    y: Math.max(0, Math.min(1 - nextHeight, nextY)),
+    width: nextWidth,
+    height: nextHeight,
+    naturalRatio: roundBoxCoord(safeNaturalRatio),
+  };
+}
+
+/**
+ * Scales an image box up or down around its center point (used for quick − / + shrink/grow buttons).
+ */
+export function scaleImageBoxCentered(
+  box: ImageBoxRect,
+  factor: number,
+  pageAspectRatio = 1.414
+): ImageBoxRect {
+  const safeFactor = Number.isFinite(factor) && factor > 0.1 && factor < 10 ? factor : 1;
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+  const safePageRatio =
+    Number.isFinite(pageAspectRatio) && pageAspectRatio > 0.2 ? pageAspectRatio : 1.414;
+  const safeNaturalRatio =
+    Number.isFinite(box.naturalRatio) && box.naturalRatio > 0.05 && box.naturalRatio < 20
+      ? box.naturalRatio
+      : 1;
+
+  const targetWidth = box.width * safeFactor;
+  const targetHeight = (targetWidth * safeNaturalRatio) / safePageRatio;
+
+  return clampImageBox(
+    {
+      x: cx - targetWidth / 2,
+      y: cy - targetHeight / 2,
+      width: targetWidth,
+      height: targetHeight,
+      naturalRatio: safeNaturalRatio,
+    },
+    safePageRatio
+  );
+}
+
+/**
+ * Computes a comfortable initial placement for a newly inserted image/esquema centered
+ * in the currently visible part of the PDF page.
+ */
+export function createCenteredImagePlacement(
+  naturalWidth: number,
+  naturalHeight: number,
+  pageAspectRatio = 1.414,
+  visibleCenterNorm?: { x: number; y: number }
+): ImageBoxRect {
+  const safeNW = Number.isFinite(naturalWidth) && naturalWidth > 0 ? naturalWidth : 400;
+  const safeNH = Number.isFinite(naturalHeight) && naturalHeight > 0 ? naturalHeight : 300;
+  const naturalRatio = safeNH / safeNW;
+  const safePageRatio =
+    Number.isFinite(pageAspectRatio) && pageAspectRatio > 0.2 ? pageAspectRatio : 1.414;
+
+  let initialWidth = 0.36;
+  let initialHeight = (initialWidth * naturalRatio) / safePageRatio;
+  if (initialHeight > 0.42) {
+    initialHeight = 0.42;
+    initialWidth = (initialHeight * safePageRatio) / naturalRatio;
+  }
+
+  const cx =
+    visibleCenterNorm && Number.isFinite(visibleCenterNorm.x)
+      ? Math.max(0.15, Math.min(0.85, visibleCenterNorm.x))
+      : 0.5;
+  const cy =
+    visibleCenterNorm && Number.isFinite(visibleCenterNorm.y)
+      ? Math.max(0.15, Math.min(0.85, visibleCenterNorm.y))
+      : 0.35;
+
+  return clampImageBox(
+    {
+      x: cx - initialWidth / 2,
+      y: cy - initialHeight / 2,
+      width: initialWidth,
+      height: initialHeight,
+      naturalRatio,
+    },
+    safePageRatio
+  );
+}
+
+/**
+ * Sanitizes a raw inserted image object loaded from localStorage or Firestore.
+ */
+export function sanitizeAnnotationImage(raw: unknown): PdfAnnotationImage | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.dataUrl !== 'string') return null;
+  const dataUrl = obj.dataUrl.trim();
+  if (
+    dataUrl.length < 32 ||
+    dataUrl.length > MAX_IMAGE_DATA_URL_LENGTH ||
+    !SAFE_IMAGE_DATA_URL_REGEX.test(dataUrl)
+  ) {
+    return null;
+  }
+
+  const widthRaw = typeof obj.width === 'number' && Number.isFinite(obj.width) ? obj.width : 0.35;
+  const heightRaw = typeof obj.height === 'number' && Number.isFinite(obj.height) ? obj.height : 0.25;
+  const width = roundBoxCoord(Math.max(MIN_IMAGE_WIDTH_NORM, Math.min(MAX_IMAGE_WIDTH_NORM, widthRaw)));
+  const height = roundBoxCoord(Math.max(0.015, Math.min(MAX_IMAGE_HEIGHT_NORM, heightRaw)));
+
+  const xRaw = typeof obj.x === 'number' && Number.isFinite(obj.x) ? obj.x : 0.5 - width / 2;
+  const yRaw = typeof obj.y === 'number' && Number.isFinite(obj.y) ? obj.y : 0.35;
+  const x = roundBoxCoord(Math.max(0, Math.min(1 - width, xRaw)));
+  const y = roundBoxCoord(Math.max(0, Math.min(1 - height, yRaw)));
+
+  const naturalRatioRaw =
+    typeof obj.naturalRatio === 'number' && Number.isFinite(obj.naturalRatio)
+      ? obj.naturalRatio
+      : (height * 1.414) / Math.max(0.01, width);
+  const naturalRatio = roundBoxCoord(Math.max(0.05, Math.min(20, naturalRatioRaw)));
+
+  const id =
+    typeof obj.id === 'string' && obj.id.trim().length > 0
+      ? obj.id.trim().slice(0, 48)
+      : `img_${Math.random().toString(36).slice(2, 10)}`;
+
+  return { id, dataUrl, x, y, width, height, naturalRatio };
+}
+
+/**
+ * Sanitizes an entire page-keyed inserted images map and omits empty pages.
+ */
+export function sanitizeImagesMap(raw: unknown): PdfAnnotationImagesByPage {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: PdfAnnotationImagesByPage = {};
+  for (const [pageKey, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^\d{1,4}$/.test(pageKey) || !Array.isArray(list)) continue;
+    const cleanImages: PdfAnnotationImage[] = [];
+    for (let i = 0; i < list.length && cleanImages.length < MAX_IMAGES_PER_PAGE; i++) {
+      const img = sanitizeAnnotationImage(list[i]);
+      if (img) cleanImages.push(img);
+    }
+    if (cleanImages.length > 0) {
+      result[pageKey] = cleanImages;
+    }
+  }
+  return result;
+}
+
+/**
+ * Parses a Firestore/localStorage `pagesJson` string into both strokes (`pages`)
+ * and inserted images (`images` stored under the backwards-compatible `_images` key).
+ */
+export function parseAnnotationsPayload(rawJson: unknown): PdfAnnotationsPayload {
+  if (typeof rawJson !== 'string' || !rawJson.trim()) {
+    return { pages: {}, images: {} };
+  }
   try {
-    const parsed = JSON.parse(rawJson) as unknown;
-    return sanitizePagesMap(parsed);
+    const parsed = JSON.parse(rawJson) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { pages: {}, images: {} };
+    }
+    return {
+      pages: sanitizePagesMap(parsed),
+      images: sanitizeImagesMap(parsed._images),
+    };
   } catch {
-    return {};
+    return { pages: {}, images: {} };
   }
 }
 
 /**
- * Serializes a pages map to a compact JSON string strictly bounded to `MAX_PAGES_JSON_LENGTH`.
- * If an unusually dense document exceeds the byte cap, it trims oldest points/strokes gracefully
- * rather than failing the Firestore write.
+ * Parses a Firestore/localStorage `pagesJson` string safely (strokes only).
  */
-export function serializePagesToJson(pages: PdfAnnotationsByPage): string {
-  const clean = sanitizePagesMap(pages);
-  let json = JSON.stringify(clean);
+export function parsePagesJson(rawJson: unknown): PdfAnnotationsByPage {
+  return parseAnnotationsPayload(rawJson).pages;
+}
+
+/**
+ * Serializes both strokes and optional inserted images into a single backwards-compatible
+ * JSON string strictly bounded to `MAX_PAGES_JSON_LENGTH` (780 KB, safe under Firestore 1 MiB limit).
+ * Numeric keys remain page stroke arrays; inserted images live under `_images` (omitted when empty).
+ */
+export function serializeAnnotationsPayload(
+  pages: PdfAnnotationsByPage,
+  images?: PdfAnnotationImagesByPage
+): string {
+  const cleanPages = sanitizePagesMap(pages);
+  const cleanImages = images ? sanitizeImagesMap(images) : {};
+
+  const buildJson = (
+    p: PdfAnnotationsByPage,
+    imgs: PdfAnnotationImagesByPage
+  ): string => {
+    const out: Record<string, unknown> = { ...p };
+    if (Object.keys(imgs).length > 0) {
+      out._images = imgs;
+    }
+    return JSON.stringify(out);
+  };
+
+  let json = buildJson(cleanPages, cleanImages);
   if (json.length <= MAX_PAGES_JSON_LENGTH) {
     return json;
   }
 
   // Graceful downsampling fallback: halve intermediate points on long strokes
   const thinned: PdfAnnotationsByPage = {};
-  for (const [pageKey, strokes] of Object.entries(clean)) {
+  for (const [pageKey, strokes] of Object.entries(cleanPages)) {
     thinned[pageKey] = strokes.map((s) => {
       if (s.points.length <= 4) return s;
-      const kept = s.points.filter((_, idx) => idx === 0 || idx === s.points.length - 1 || idx % 2 === 0);
+      const kept = s.points.filter(
+        (_, idx) => idx === 0 || idx === s.points.length - 1 || idx % 2 === 0
+      );
       return { ...s, points: kept };
     });
   }
-  json = JSON.stringify(thinned);
+  json = buildJson(thinned, cleanImages);
   if (json.length <= MAX_PAGES_JSON_LENGTH) {
     return json;
   }
 
-  // Final safety cap: drop oldest strokes across pages until under Firestore limit
+  // Next safety cap: drop oldest strokes across pages before touching images
+  const workingImages: PdfAnnotationImagesByPage = {};
+  for (const [k, list] of Object.entries(cleanImages)) {
+    workingImages[k] = [...list];
+  }
+
   const pageKeys = Object.keys(thinned);
   while (json.length > MAX_PAGES_JSON_LENGTH && pageKeys.length > 0) {
     let trimmedAny = false;
@@ -880,10 +1216,118 @@ export function serializePagesToJson(pages: PdfAnnotationsByPage): string {
       if (trimmedAny) break;
     }
     if (!trimmedAny) break;
-    json = JSON.stringify(thinned);
+    json = buildJson(thinned, workingImages);
+  }
+
+  // Final safety cap: drop oldest images if still above Firestore limit
+  const imgKeys = Object.keys(workingImages);
+  while (json.length > MAX_PAGES_JSON_LENGTH && imgKeys.length > 0) {
+    let trimmedAny = false;
+    for (const k of imgKeys) {
+      if (workingImages[k] && workingImages[k].length > 1) {
+        workingImages[k] = workingImages[k].slice(1);
+        trimmedAny = true;
+      } else if (workingImages[k] && workingImages[k].length === 1) {
+        delete workingImages[k];
+        trimmedAny = true;
+      }
+      if (trimmedAny) break;
+    }
+    if (!trimmedAny) break;
+    json = buildJson(thinned, workingImages);
   }
 
   return json.length <= MAX_PAGES_JSON_LENGTH ? json : '{}';
+}
+
+/**
+ * Serializes a pages map to a compact JSON string strictly bounded to `MAX_PAGES_JSON_LENGTH`.
+ */
+export function serializePagesToJson(pages: PdfAnnotationsByPage): string {
+  return serializeAnnotationsPayload(pages);
+}
+
+export interface CompressedPdfImageResult {
+  dataUrl: string;
+  naturalWidth: number;
+  naturalHeight: number;
+  naturalRatio: number;
+}
+
+/**
+ * Browser-side image processor for inserting diagrams/esquemas onto PDF pages.
+ * Resizes proportionally and compresses cleanly to WebP/JPEG so images remain razor-sharp
+ * at high zoom while fitting comfortably inside localStorage and Firestore sync caps.
+ */
+export async function compressImageFileForPdf(file: Blob): Promise<CompressedPdfImageResult> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    throw new Error('El procesado de imágenes requiere navegador.');
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('No se pudo leer esta imagen. Prueba con PNG, JPG o WebP.'));
+      el.src = objectUrl;
+    });
+
+    const naturalWidth = Math.max(1, img.naturalWidth || img.width);
+    const naturalHeight = Math.max(1, img.naturalHeight || img.height);
+    const naturalRatio = naturalHeight / naturalWidth;
+
+    const attempts: Array<{ maxSide: number; quality: number; preferWebp: boolean }> = [
+      { maxSide: 960, quality: 0.84, preferWebp: true },
+      { maxSide: 780, quality: 0.74, preferWebp: true },
+      { maxSide: 640, quality: 0.68, preferWebp: false },
+      { maxSide: 480, quality: 0.6, preferWebp: false },
+    ];
+
+    for (const attempt of attempts) {
+      const scale = Math.min(1, attempt.maxSide / Math.max(naturalWidth, naturalHeight));
+      const targetW = Math.max(1, Math.round(naturalWidth * scale));
+      const targetH = Math.max(1, Math.round(naturalHeight * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('No se pudo inicializar el lienzo para procesar la imagen.');
+      }
+
+      ctx.imageSmoothingEnabled = true;
+      if ('imageSmoothingQuality' in ctx) {
+        ctx.imageSmoothingQuality = 'high';
+      }
+
+      if (attempt.preferWebp) {
+        ctx.clearRect(0, 0, targetW, targetH);
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        const webpUrl = canvas.toDataURL('image/webp', attempt.quality);
+        if (
+          webpUrl.startsWith('data:image/webp;base64,') &&
+          webpUrl.length <= MAX_IMAGE_DATA_URL_LENGTH
+        ) {
+          return { dataUrl: webpUrl, naturalWidth, naturalHeight, naturalRatio };
+        }
+      }
+
+      // Fallback to crisp white-backed JPEG (works across all browsers including older Safari)
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      const jpegUrl = canvas.toDataURL('image/jpeg', attempt.quality);
+      if (jpegUrl.length <= MAX_IMAGE_DATA_URL_LENGTH) {
+        return { dataUrl: jpegUrl, naturalWidth, naturalHeight, naturalRatio };
+      }
+    }
+
+    throw new Error('La imagen es demasiado pesada incluso comprimida. Prueba con una captura más pequeña.');
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 /**
@@ -1092,8 +1536,45 @@ export function drawStrokeOnContext(
   ctx.restore();
 }
 
+export interface RenderAnnotationTile {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function strokeIntersectsTile(
+  stroke: PdfAnnotationStroke,
+  cssWidth: number,
+  cssHeight: number,
+  tile: RenderAnnotationTile
+): boolean {
+  const pts = stroke.points;
+  if (pts.length === 0) return false;
+  const pad = Math.max(8, stroke.width * cssWidth * 1.5);
+  const minX = tile.x - pad;
+  const maxX = tile.x + tile.width + pad;
+  const minY = tile.y - pad;
+  const maxY = tile.y + tile.height + pad;
+
+  let sMinX = Infinity;
+  let sMaxX = -Infinity;
+  let sMinY = Infinity;
+  let sMaxY = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const px = pts[i].x * cssWidth;
+    const py = pts[i].y * cssHeight;
+    if (px < sMinX) sMinX = px;
+    if (px > sMaxX) sMaxX = px;
+    if (py < sMinY) sMinY = py;
+    if (py > sMaxY) sMaxY = py;
+  }
+  return !(sMaxX < minX || sMinX > maxX || sMaxY < minY || sMinY > maxY);
+}
+
 /**
- * Renders all strokes (committed + optional active in-progress stroke) onto a Retina-scaled canvas.
+ * Renders all strokes (committed + optional active in-progress stroke) onto a Retina-scaled canvas,
+ * optionally clipped to a high-DPI viewport tile so ink remains razor-sharp at 400%–800% zoom.
  */
 export function renderPageAnnotations(
   canvas: HTMLCanvasElement,
@@ -1103,11 +1584,17 @@ export function renderPageAnnotations(
   cssHeight: number,
   dpr: number,
   visible: boolean,
-  existingCtx?: CanvasRenderingContext2D | null
+  existingCtx?: CanvasRenderingContext2D | null,
+  tile?: RenderAnnotationTile | null
 ): void {
   const safeDpr = Math.max(0.2, Math.min(3, Number.isFinite(dpr) ? dpr : 1));
-  const pixelWidth = Math.max(1, Math.floor(cssWidth * safeDpr));
-  const pixelHeight = Math.max(1, Math.floor(cssHeight * safeDpr));
+  const tileX = tile ? tile.x : 0;
+  const tileY = tile ? tile.y : 0;
+  const targetW = tile ? tile.width : cssWidth;
+  const targetH = tile ? tile.height : cssHeight;
+
+  const pixelWidth = Math.max(1, Math.round(targetW * safeDpr));
+  const pixelHeight = Math.max(1, Math.round(targetH * safeDpr));
 
   if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
     canvas.width = pixelWidth;
@@ -1120,13 +1607,19 @@ export function renderPageAnnotations(
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+  ctx.imageSmoothingEnabled = true;
+  if ('imageSmoothingQuality' in ctx) {
+    ctx.imageSmoothingQuality = 'high';
+  }
 
   if (visible) {
-    ctx.setTransform(safeDpr, 0, 0, safeDpr, 0, 0);
+    ctx.setTransform(safeDpr, 0, 0, safeDpr, -tileX * safeDpr, -tileY * safeDpr);
     for (let i = 0; i < strokes.length; i++) {
-      drawStrokeOnContext(ctx, strokes[i], cssWidth, cssHeight);
+      if (!tile || strokeIntersectsTile(strokes[i], cssWidth, cssHeight, tile)) {
+        drawStrokeOnContext(ctx, strokes[i], cssWidth, cssHeight);
+      }
     }
-    if (activeStroke) {
+    if (activeStroke && (!tile || strokeIntersectsTile(activeStroke, cssWidth, cssHeight, tile))) {
       drawStrokeOnContext(ctx, activeStroke, cssWidth, cssHeight);
     }
   }

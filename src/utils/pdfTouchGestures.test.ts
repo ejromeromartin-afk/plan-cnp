@@ -4,10 +4,12 @@ import {
   computeClampedPinchZoom,
   computePinchGeometry,
   computeSafeCanvasBackingScale,
+  computeViewportTileRect,
   computeZoomedScrollPosition,
   createPalmRejectionTracker,
   PDF_MAX_ZOOM,
   PDF_MIN_ZOOM,
+  shouldUpdateViewportTile,
   stepPdfZoom,
 } from './pdfTouchGestures';
 
@@ -47,6 +49,68 @@ test('computeSafeCanvasBackingScale preserves sharp Retina scale at 100% and pro
   assert.ok(Math.floor(10240 * deepZoomScale) <= 4096);
   assert.ok(Math.floor(14480 * deepZoomScale) <= 4096);
   assert.ok(Math.floor(10240 * deepZoomScale) * Math.floor(14480 * deepZoomScale) <= 14_500_000);
+});
+
+test('computeViewportTileRect keeps full-page at 100% and switches to full-Retina clipped tile at 800%', () => {
+  // At 100% zoom (800x1131), full page fits at 2x DPR -> isFullPage = true
+  const normalTile = computeViewportTileRect({
+    pageWidth: 800,
+    pageHeight: 1131,
+    visibleLeft: 0,
+    visibleTop: 0,
+    visibleWidth: 1200,
+    visibleHeight: 800,
+    desiredDpr: 2,
+  });
+  assert.ok(normalTile);
+  assert.equal(normalTile.isFullPage, true);
+  assert.equal(normalTile.width, 800);
+
+  // At 800% zoom (7600x10746), tile clips cleanly around viewport so 2x Retina backing scale stays 100% sharp!
+  const deepTile = computeViewportTileRect({
+    pageWidth: 7600,
+    pageHeight: 10746,
+    visibleLeft: 2500,
+    visibleTop: 3200,
+    visibleWidth: 1200,
+    visibleHeight: 700,
+    desiredDpr: 2,
+    marginPx: 250,
+  });
+  assert.ok(deepTile);
+  assert.equal(deepTile.isFullPage, false);
+  const tileBackingScale = computeSafeCanvasBackingScale(deepTile.width, deepTile.height, 2);
+  assert.equal(tileBackingScale, 2);
+  assert.ok(deepTile.width * tileBackingScale <= 4096);
+  assert.ok(deepTile.height * tileBackingScale <= 4096);
+
+  // Hysteresis: small pan inside overscan margin does NOT trigger tile re-render
+  assert.equal(
+    shouldUpdateViewportTile({
+      currentTile: deepTile,
+      pageWidth: 7600,
+      pageHeight: 10746,
+      visibleLeft: 2550,
+      visibleTop: 3240,
+      visibleWidth: 1200,
+      visibleHeight: 700,
+    }),
+    false
+  );
+
+  // Panning close to tile edge DOES trigger tile re-render
+  assert.equal(
+    shouldUpdateViewportTile({
+      currentTile: deepTile,
+      pageWidth: 7600,
+      pageHeight: 10746,
+      visibleLeft: 2950,
+      visibleTop: 3240,
+      visibleWidth: 1200,
+      visibleHeight: 700,
+    }),
+    true
+  );
 });
 
 test('computeZoomedScrollPosition keeps the pinch focal point anchored', () => {

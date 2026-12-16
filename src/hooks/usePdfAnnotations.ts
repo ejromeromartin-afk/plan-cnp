@@ -11,9 +11,11 @@ import {
   reportFirestoreError,
 } from '../lib/firebase';
 import {
-  parsePagesJson,
+  parseAnnotationsPayload,
   sanitizeAnnotationDocId,
-  serializePagesToJson,
+  serializeAnnotationsPayload,
+  type PdfAnnotationImage,
+  type PdfAnnotationImagesByPage,
   type PdfAnnotationsByPage,
   type PdfAnnotationStroke,
 } from '../utils/pdfAnnotations';
@@ -26,6 +28,11 @@ interface LocalAnnotationCache {
   pagesJson: string;
   updatedAtMs: number;
   dirty?: boolean;
+}
+
+interface PageUndoSnapshot {
+  strokes: PdfAnnotationStroke[];
+  images: PdfAnnotationImage[];
 }
 
 function getStorageKey(docId: string): string {
@@ -74,15 +81,25 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
   const docKey = docId.slice(0, 160);
 
   const [user, setUser] = useState<User | null>(() => auth.currentUser);
-  const [pages, setPages] = useState<PdfAnnotationsByPage>(() => {
-    const cached = readLocalCache(docId);
-    return cached ? parsePagesJson(cached.pagesJson) : {};
-  });
-  const [undoStacks, setUndoStacks] = useState<Record<string, PdfAnnotationStroke[][]>>({});
-  const [redoStacks, setRedoStacks] = useState<Record<string, PdfAnnotationStroke[][]>>({});
+  const initialPayloadRef = useRef(
+    (() => {
+      const cached = readLocalCache(docId);
+      return cached ? parseAnnotationsPayload(cached.pagesJson) : { pages: {}, images: {} };
+    })()
+  );
+
+  const [pages, setPages] = useState<PdfAnnotationsByPage>(() => initialPayloadRef.current.pages);
+  const [imagesByPage, setImagesByPage] = useState<PdfAnnotationImagesByPage>(
+    () => initialPayloadRef.current.images
+  );
+  const [undoStacks, setUndoStacks] = useState<Record<string, PageUndoSnapshot[]>>({});
+  const [redoStacks, setRedoStacks] = useState<Record<string, PageUndoSnapshot[]>>({});
 
   const pagesRef = useRef<PdfAnnotationsByPage>(pages);
   pagesRef.current = pages;
+
+  const imagesRef = useRef<PdfAnnotationImagesByPage>(imagesByPage);
+  imagesRef.current = imagesByPage;
 
   const userRef = useRef<User | null>(user);
   userRef.current = user;
@@ -108,67 +125,76 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
   // Reload local cache when switching to a different PDF document
   useEffect(() => {
     const cached = readLocalCache(docId);
-    const initialPages = cached ? parsePagesJson(cached.pagesJson) : {};
-    setPages(initialPages);
-    pagesRef.current = initialPages;
+    const parsed = cached ? parseAnnotationsPayload(cached.pagesJson) : { pages: {}, images: {} };
+    setPages(parsed.pages);
+    pagesRef.current = parsed.pages;
+    setImagesByPage(parsed.images);
+    imagesRef.current = parsed.images;
     setUndoStacks({});
     setRedoStacks({});
     dirtyRef.current = Boolean(cached?.dirty);
     lastSyncedJsonRef.current = null;
   }, [docId]);
 
-  const persistToFirestoreNow = useCallback(async (overridePages?: PdfAnnotationsByPage) => {
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
+  const persistToFirestoreNow = useCallback(
+    async (
+      overridePages?: PdfAnnotationsByPage,
+      overrideImages?: PdfAnnotationImagesByPage
+    ) => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
 
-    const activeUser = userRef.current || auth.currentUser;
-    const activeDocId = docIdRef.current;
-    const activeDocKey = docKeyRef.current;
-    const currentPages = overridePages ?? pagesRef.current;
-    const pagesJson = serializePagesToJson(currentPages);
+      const activeUser = userRef.current || auth.currentUser;
+      const activeDocId = docIdRef.current;
+      const activeDocKey = docKeyRef.current;
+      const currentPages = overridePages ?? pagesRef.current;
+      const currentImages = overrideImages ?? imagesRef.current;
+      const pagesJson = serializeAnnotationsPayload(currentPages, currentImages);
 
-    if (!dirtyRef.current && lastSyncedJsonRef.current === pagesJson) {
-      return;
-    }
+      if (!dirtyRef.current && lastSyncedJsonRef.current === pagesJson) {
+        return;
+      }
 
-    // Always persist locally immediately
-    writeLocalCache(activeDocId, pagesJson, true);
+      // Always persist locally immediately
+      writeLocalCache(activeDocId, pagesJson, true);
 
-    if (!activeUser || isFirestoreQuotaPaused()) {
-      return;
-    }
+      if (!activeUser || isFirestoreQuotaPaused()) {
+        return;
+      }
 
-    if (lastSyncedJsonRef.current === pagesJson) {
-      dirtyRef.current = false;
-      writeLocalCache(activeDocId, pagesJson, false);
-      return;
-    }
+      if (lastSyncedJsonRef.current === pagesJson) {
+        dirtyRef.current = false;
+        writeLocalCache(activeDocId, pagesJson, false);
+        return;
+      }
 
-    const path = `users/${activeUser.uid}/pdfAnnotations/${activeDocId}`;
-    try {
-      await raceWithFirestoreQuotaPause(
-        setDoc(doc(db, `users/${activeUser.uid}/pdfAnnotations`, activeDocId), {
-          userId: activeUser.uid,
-          docKey: activeDocKey,
-          pagesJson,
-          updatedAt: serverTimestamp(),
-        })
-      );
-      lastSyncedJsonRef.current = pagesJson;
-      dirtyRef.current = false;
-      writeLocalCache(activeDocId, pagesJson, false);
-      clearFirestoreSyncError();
-    } catch (error) {
-      reportFirestoreError(error, OperationType.WRITE, path);
-    }
-  }, []);
+      const path = `users/${activeUser.uid}/pdfAnnotations/${activeDocId}`;
+      try {
+        await raceWithFirestoreQuotaPause(
+          setDoc(doc(db, `users/${activeUser.uid}/pdfAnnotations`, activeDocId), {
+            userId: activeUser.uid,
+            docKey: activeDocKey,
+            pagesJson,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        lastSyncedJsonRef.current = pagesJson;
+        dirtyRef.current = false;
+        writeLocalCache(activeDocId, pagesJson, false);
+        clearFirestoreSyncError();
+      } catch (error) {
+        reportFirestoreError(error, OperationType.WRITE, path);
+      }
+    },
+    []
+  );
 
   const scheduleDebouncedSave = useCallback(
-    (nextPages: PdfAnnotationsByPage) => {
+    (nextPages: PdfAnnotationsByPage, nextImages: PdfAnnotationImagesByPage) => {
       const activeDocId = docIdRef.current;
-      const pagesJson = serializePagesToJson(nextPages);
+      const pagesJson = serializeAnnotationsPayload(nextPages, nextImages);
       dirtyRef.current = true;
       writeLocalCache(activeDocId, pagesJson, true);
 
@@ -192,10 +218,13 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
     void getDoc(doc(db, `users/${user.uid}/pdfAnnotations`, docId))
       .then((snap) => {
         if (!active) return;
+        const hasLocalContent =
+          Object.keys(pagesRef.current).length > 0 || Object.keys(imagesRef.current).length > 0;
+
         if (!snap.exists()) {
-          // If we already have local unsynced strokes, push them up once
-          if (dirtyRef.current && Object.keys(pagesRef.current).length > 0) {
-            void persistToFirestoreNow(pagesRef.current);
+          // If we already have local unsynced strokes/images, push them up once
+          if (dirtyRef.current && hasLocalContent) {
+            void persistToFirestoreNow(pagesRef.current, imagesRef.current);
           }
           return;
         }
@@ -204,17 +233,23 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
         const cloudJson = typeof data?.pagesJson === 'string' ? data.pagesJson : '{}';
         lastSyncedJsonRef.current = cloudJson;
 
-        // Respect unsynced local edits if user drew offline before sign-in; otherwise hydrate from cloud
-        if (dirtyRef.current && Object.keys(pagesRef.current).length > 0) {
-          void persistToFirestoreNow(pagesRef.current);
+        // Respect unsynced local edits if user edited offline before sign-in; otherwise hydrate from cloud
+        if (dirtyRef.current && hasLocalContent) {
+          void persistToFirestoreNow(pagesRef.current, imagesRef.current);
           return;
         }
 
-        const cloudPages = parsePagesJson(cloudJson);
-        setPages(cloudPages);
-        pagesRef.current = cloudPages;
+        const cloudPayload = parseAnnotationsPayload(cloudJson);
+        setPages(cloudPayload.pages);
+        pagesRef.current = cloudPayload.pages;
+        setImagesByPage(cloudPayload.images);
+        imagesRef.current = cloudPayload.images;
         dirtyRef.current = false;
-        writeLocalCache(docId, serializePagesToJson(cloudPages), false);
+        writeLocalCache(
+          docId,
+          serializeAnnotationsPayload(cloudPayload.pages, cloudPayload.images),
+          false
+        );
       })
       .catch((error) => {
         if (active) {
@@ -235,22 +270,31 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
         debounceTimerRef.current = null;
       }
       if (dirtyRef.current) {
-        void persistToFirestoreNow(pagesRef.current);
+        void persistToFirestoreNow(pagesRef.current, imagesRef.current);
       }
     };
   }, [persistToFirestoreNow]);
 
-  const mutatePageStrokes = useCallback(
+  const mutatePageState = useCallback(
     (
       pageNumber: number,
-      updater: (prevPageStrokes: PdfAnnotationStroke[]) => PdfAnnotationStroke[]
+      updater: (prev: PageUndoSnapshot) => PageUndoSnapshot
     ) => {
       const key = String(pageNumber);
-      const prevMap = pagesRef.current;
-      const prevStrokes = prevMap[key] ?? [];
-      const nextStrokes = updater(prevStrokes);
+      const prevPagesMap = pagesRef.current;
+      const prevImagesMap = imagesRef.current;
+      const prevSnapshot: PageUndoSnapshot = {
+        strokes: prevPagesMap[key] ?? [],
+        images: prevImagesMap[key] ?? [],
+      };
 
-      if (nextStrokes === prevStrokes) return;
+      const nextSnapshot = updater(prevSnapshot);
+      if (
+        nextSnapshot.strokes === prevSnapshot.strokes &&
+        nextSnapshot.images === prevSnapshot.images
+      ) {
+        return;
+      }
 
       // Push snapshot to per-page undo stack
       setUndoStacks((prev) => {
@@ -259,7 +303,7 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
           stack.length >= MAX_UNDO_HISTORY_PER_PAGE
             ? stack.slice(stack.length - MAX_UNDO_HISTORY_PER_PAGE + 1)
             : stack;
-        return { ...prev, [key]: [...trimmed, prevStrokes] };
+        return { ...prev, [key]: [...trimmed, prevSnapshot] };
       });
 
       // Clear per-page redo stack on new mutation
@@ -268,61 +312,131 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
         return { ...prev, [key]: [] };
       });
 
-      const nextMap: PdfAnnotationsByPage = { ...prevMap };
-      if (nextStrokes.length > 0) {
-        nextMap[key] = nextStrokes;
+      const nextPagesMap: PdfAnnotationsByPage = { ...prevPagesMap };
+      if (nextSnapshot.strokes.length > 0) {
+        nextPagesMap[key] = nextSnapshot.strokes;
       } else {
-        delete nextMap[key];
+        delete nextPagesMap[key];
       }
 
-      pagesRef.current = nextMap;
-      setPages(nextMap);
-      scheduleDebouncedSave(nextMap);
+      const nextImagesMap: PdfAnnotationImagesByPage = { ...prevImagesMap };
+      if (nextSnapshot.images.length > 0) {
+        nextImagesMap[key] = nextSnapshot.images;
+      } else {
+        delete nextImagesMap[key];
+      }
+
+      pagesRef.current = nextPagesMap;
+      imagesRef.current = nextImagesMap;
+      setPages(nextPagesMap);
+      setImagesByPage(nextImagesMap);
+      scheduleDebouncedSave(nextPagesMap, nextImagesMap);
     },
     [scheduleDebouncedSave]
   );
 
   const addStroke = useCallback(
     (pageNumber: number, stroke: PdfAnnotationStroke) => {
-      mutatePageStrokes(pageNumber, (prev) => [...prev, stroke]);
+      mutatePageState(pageNumber, (prev) => ({
+        ...prev,
+        strokes: [...prev.strokes, stroke],
+      }));
     },
-    [mutatePageStrokes]
+    [mutatePageState]
   );
 
   const eraseStroke = useCallback(
     (pageNumber: number, strokeId: string) => {
-      mutatePageStrokes(pageNumber, (prev) => {
-        if (!prev.some((s) => s.id === strokeId)) return prev;
-        return prev.filter((s) => s.id !== strokeId);
+      mutatePageState(pageNumber, (prev) => {
+        if (!prev.strokes.some((s) => s.id === strokeId)) return prev;
+        return {
+          ...prev,
+          strokes: prev.strokes.filter((s) => s.id !== strokeId),
+        };
       });
     },
-    [mutatePageStrokes]
+    [mutatePageState]
   );
 
   const eraseStrokes = useCallback(
     (pageNumber: number, strokeIds: string[]) => {
       if (strokeIds.length === 0) return;
       const idSet = new Set(strokeIds);
-      mutatePageStrokes(pageNumber, (prev) => {
-        const next = prev.filter((s) => !idSet.has(s.id));
-        return next.length === prev.length ? prev : next;
+      mutatePageState(pageNumber, (prev) => {
+        const next = prev.strokes.filter((s) => !idSet.has(s.id));
+        return next.length === prev.strokes.length ? prev : { ...prev, strokes: next };
       });
     },
-    [mutatePageStrokes]
+    [mutatePageState]
   );
 
   const replacePageStrokes = useCallback(
     (pageNumber: number, nextStrokes: PdfAnnotationStroke[]) => {
-      mutatePageStrokes(pageNumber, () => nextStrokes);
+      mutatePageState(pageNumber, (prev) => ({ ...prev, strokes: nextStrokes }));
     },
-    [mutatePageStrokes]
+    [mutatePageState]
+  );
+
+  const addImage = useCallback(
+    (pageNumber: number, image: PdfAnnotationImage) => {
+      mutatePageState(pageNumber, (prev) => ({
+        ...prev,
+        images: [...prev.images, image],
+      }));
+    },
+    [mutatePageState]
+  );
+
+  const updateImage = useCallback(
+    (
+      pageNumber: number,
+      imageId: string,
+      patch: Partial<Pick<PdfAnnotationImage, 'x' | 'y' | 'width' | 'height' | 'naturalRatio'>>
+    ) => {
+      mutatePageState(pageNumber, (prev) => {
+        let changed = false;
+        const nextImages = prev.images.map((img) => {
+          if (img.id !== imageId) return img;
+          const updated = { ...img, ...patch };
+          if (
+            updated.x === img.x &&
+            updated.y === img.y &&
+            updated.width === img.width &&
+            updated.height === img.height
+          ) {
+            return img;
+          }
+          changed = true;
+          return updated;
+        });
+        return changed ? { ...prev, images: nextImages } : prev;
+      });
+    },
+    [mutatePageState]
+  );
+
+  const removeImage = useCallback(
+    (pageNumber: number, imageId: string) => {
+      mutatePageState(pageNumber, (prev) => {
+        if (!prev.images.some((img) => img.id === imageId)) return prev;
+        return {
+          ...prev,
+          images: prev.images.filter((img) => img.id !== imageId),
+        };
+      });
+    },
+    [mutatePageState]
   );
 
   const clearPage = useCallback(
     (pageNumber: number) => {
-      mutatePageStrokes(pageNumber, (prev) => (prev.length === 0 ? prev : []));
+      mutatePageState(pageNumber, (prev) =>
+        prev.strokes.length === 0 && prev.images.length === 0
+          ? prev
+          : { strokes: [], images: [] }
+      );
     },
-    [mutatePageStrokes]
+    [mutatePageState]
   );
 
   const undoPage = useCallback(
@@ -331,23 +445,36 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
       setUndoStacks((prevUndo) => {
         const stack = prevUndo[key] ?? [];
         if (stack.length === 0) return prevUndo;
-        const previousStrokes = stack[stack.length - 1];
-        const currentStrokes = pagesRef.current[key] ?? [];
+        const previousSnap = stack[stack.length - 1];
+        const currentSnap: PageUndoSnapshot = {
+          strokes: pagesRef.current[key] ?? [],
+          images: imagesRef.current[key] ?? [],
+        };
 
         setRedoStacks((prevRedo) => ({
           ...prevRedo,
-          [key]: [...(prevRedo[key] ?? []), currentStrokes],
+          [key]: [...(prevRedo[key] ?? []), currentSnap],
         }));
 
-        const nextMap: PdfAnnotationsByPage = { ...pagesRef.current };
-        if (previousStrokes.length > 0) {
-          nextMap[key] = previousStrokes;
+        const nextPagesMap: PdfAnnotationsByPage = { ...pagesRef.current };
+        if (previousSnap.strokes.length > 0) {
+          nextPagesMap[key] = previousSnap.strokes;
         } else {
-          delete nextMap[key];
+          delete nextPagesMap[key];
         }
-        pagesRef.current = nextMap;
-        setPages(nextMap);
-        scheduleDebouncedSave(nextMap);
+
+        const nextImagesMap: PdfAnnotationImagesByPage = { ...imagesRef.current };
+        if (previousSnap.images.length > 0) {
+          nextImagesMap[key] = previousSnap.images;
+        } else {
+          delete nextImagesMap[key];
+        }
+
+        pagesRef.current = nextPagesMap;
+        imagesRef.current = nextImagesMap;
+        setPages(nextPagesMap);
+        setImagesByPage(nextImagesMap);
+        scheduleDebouncedSave(nextPagesMap, nextImagesMap);
 
         return { ...prevUndo, [key]: stack.slice(0, -1) };
       });
@@ -361,23 +488,36 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
       setRedoStacks((prevRedo) => {
         const stack = prevRedo[key] ?? [];
         if (stack.length === 0) return prevRedo;
-        const restoredStrokes = stack[stack.length - 1];
-        const currentStrokes = pagesRef.current[key] ?? [];
+        const restoredSnap = stack[stack.length - 1];
+        const currentSnap: PageUndoSnapshot = {
+          strokes: pagesRef.current[key] ?? [],
+          images: imagesRef.current[key] ?? [],
+        };
 
         setUndoStacks((prevUndo) => ({
           ...prevUndo,
-          [key]: [...(prevUndo[key] ?? []), currentStrokes],
+          [key]: [...(prevUndo[key] ?? []), currentSnap],
         }));
 
-        const nextMap: PdfAnnotationsByPage = { ...pagesRef.current };
-        if (restoredStrokes.length > 0) {
-          nextMap[key] = restoredStrokes;
+        const nextPagesMap: PdfAnnotationsByPage = { ...pagesRef.current };
+        if (restoredSnap.strokes.length > 0) {
+          nextPagesMap[key] = restoredSnap.strokes;
         } else {
-          delete nextMap[key];
+          delete nextPagesMap[key];
         }
-        pagesRef.current = nextMap;
-        setPages(nextMap);
-        scheduleDebouncedSave(nextMap);
+
+        const nextImagesMap: PdfAnnotationImagesByPage = { ...imagesRef.current };
+        if (restoredSnap.images.length > 0) {
+          nextImagesMap[key] = restoredSnap.images;
+        } else {
+          delete nextImagesMap[key];
+        }
+
+        pagesRef.current = nextPagesMap;
+        imagesRef.current = nextImagesMap;
+        setPages(nextPagesMap);
+        setImagesByPage(nextImagesMap);
+        scheduleDebouncedSave(nextPagesMap, nextImagesMap);
 
         return { ...prevRedo, [key]: stack.slice(0, -1) };
       });
@@ -387,7 +527,7 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
 
   const flushNow = useCallback(() => {
     if (dirtyRef.current) {
-      void persistToFirestoreNow(pagesRef.current);
+      void persistToFirestoreNow(pagesRef.current, imagesRef.current);
     }
   }, [persistToFirestoreNow]);
 
@@ -404,10 +544,14 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
   return {
     docId,
     pages,
+    imagesByPage,
     addStroke,
     eraseStroke,
     eraseStrokes,
     replacePageStrokes,
+    addImage,
+    updateImage,
+    removeImage,
     clearPage,
     undoPage,
     redoPage,

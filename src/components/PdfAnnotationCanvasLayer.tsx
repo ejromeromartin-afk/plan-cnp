@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   appendNormalizedPoint,
+  computeAdaptiveCommitEpsilon,
   drawStrokeOnContext,
   eraseStrokesAlongSegment,
   extractCoalescedPointerSamples,
@@ -14,7 +15,10 @@ import {
 } from '../utils/pdfAnnotations';
 import {
   computeSafeCanvasBackingScale,
+  computeViewportTileRect,
+  shouldUpdateViewportTile,
   type PalmRejectionTracker,
+  type ViewportTileRect,
 } from '../utils/pdfTouchGestures';
 
 interface PdfAnnotationCanvasLayerProps {
@@ -28,6 +32,7 @@ interface PdfAnnotationCanvasLayerProps {
   activeWidth: number;
   activeOpacity: number;
   showAnnotations: boolean;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
   palmTracker?: PalmRejectionTracker;
   onAddStroke: (pageNumber: number, stroke: PdfAnnotationStroke) => void;
   onReplaceStrokes?: (pageNumber: number, nextStrokes: PdfAnnotationStroke[]) => void;
@@ -46,11 +51,13 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
   activeWidth,
   activeOpacity,
   showAnnotations,
+  scrollContainerRef,
   palmTracker,
   onAddStroke,
   onReplaceStrokes,
   onInteractPage,
 }) => {
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const committedBufferRef = useRef<HTMLCanvasElement | null>(null);
@@ -64,11 +71,135 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
 
   const interactive = isAnnotating && showAnnotations;
 
-  const getBackingScale = useCallback(() => {
+  // Always supersample vector ink at >= 2x (up to 3x on Retina tablets) for crisp micro-writing
+  const getDesiredDpr = useCallback(() => {
     const raw = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const desired = Math.max(1, Math.min(2.5, Number.isFinite(raw) ? raw : 1));
-    return computeSafeCanvasBackingScale(cssWidth, cssHeight, desired);
-  }, [cssWidth, cssHeight]);
+    return Math.max(2, Math.min(3, Number.isFinite(raw) ? raw : 1));
+  }, []);
+
+  const [tile, setTile] = useState<ViewportTileRect>(() => ({
+    x: 0,
+    y: 0,
+    width: Math.max(1, Math.ceil(cssWidth)),
+    height: Math.max(1, Math.ceil(cssHeight)),
+    isFullPage: true,
+  }));
+  const tileRef = useRef<ViewportTileRect>(tile);
+  tileRef.current = tile;
+
+  const getTileBackingScale = useCallback(
+    (activeTile: ViewportTileRect = tileRef.current) => {
+      return computeSafeCanvasBackingScale(
+        activeTile.width,
+        activeTile.height,
+        getDesiredDpr()
+      );
+    },
+    [getDesiredDpr]
+  );
+
+  const measureVisibleRegion = useCallback(() => {
+    const surfaceEl = surfaceRef.current;
+    const scrollEl = scrollContainerRef?.current;
+    if (surfaceEl && scrollEl) {
+      const sRect = surfaceEl.getBoundingClientRect();
+      const cRect = scrollEl.getBoundingClientRect();
+      return {
+        visibleLeft: cRect.left - sRect.left,
+        visibleTop: cRect.top - sRect.top,
+        visibleWidth: cRect.width,
+        visibleHeight: cRect.height,
+      };
+    }
+    return {
+      visibleLeft: 0,
+      visibleTop: 0,
+      visibleWidth: cssWidth,
+      visibleHeight: cssHeight,
+    };
+  }, [cssHeight, cssWidth, scrollContainerRef]);
+
+  const updateViewportTile = useCallback(
+    (force: boolean) => {
+      if (cssWidth <= 0 || cssHeight <= 0) return;
+      const desiredDpr = getDesiredDpr();
+      const vis = measureVisibleRegion();
+
+      if (
+        !force &&
+        !shouldUpdateViewportTile({
+          currentTile: tileRef.current,
+          pageWidth: cssWidth,
+          pageHeight: cssHeight,
+          ...vis,
+          edgeBufferPx: 110,
+        })
+      ) {
+        return;
+      }
+
+      const computed = computeViewportTileRect({
+        pageWidth: cssWidth,
+        pageHeight: cssHeight,
+        ...vis,
+        desiredDpr,
+        marginPx: 320,
+      });
+
+      if (!computed) return;
+
+      const prev = tileRef.current;
+      if (
+        prev.x === computed.x &&
+        prev.y === computed.y &&
+        prev.width === computed.width &&
+        prev.height === computed.height &&
+        prev.isFullPage === computed.isFullPage
+      ) {
+        return;
+      }
+
+      tileRef.current = computed;
+      setTile(computed);
+    },
+    [cssHeight, cssWidth, getDesiredDpr, measureVisibleRegion]
+  );
+
+  // Recompute Retina tile whenever zoom/page size changes (plus post-scroll-anchor frame)
+  useEffect(() => {
+    updateViewportTile(true);
+    const raf1 = requestAnimationFrame(() => updateViewportTile(true));
+    const raf2 = requestAnimationFrame(() =>
+      requestAnimationFrame(() => updateViewportTile(false))
+    );
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [cssWidth, cssHeight, updateViewportTile]);
+
+  // Track scroll container smoothly so deep-zoom Retina tile always covers the visible viewport
+  useEffect(() => {
+    const scrollEl = scrollContainerRef?.current;
+    if (!scrollEl) return;
+
+    let rafId: number | null = null;
+    const onScrollOrResize = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        updateViewportTile(false);
+      });
+    };
+
+    scrollEl.addEventListener('scroll', onScrollOrResize, { passive: true });
+    window.addEventListener('resize', onScrollOrResize, { passive: true });
+    return () => {
+      scrollEl.removeEventListener('scroll', onScrollOrResize);
+      window.removeEventListener('resize', onScrollOrResize);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [scrollContainerRef, updateViewportTile]);
 
   const ensureMainContext = useCallback((): CanvasRenderingContext2D | null => {
     const canvas = canvasRef.current;
@@ -80,9 +211,12 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
   }, []);
 
   const syncCommittedBuffer = useCallback(
-    (sourceStrokes: PdfAnnotationStroke[] = strokesRef.current) => {
+    (
+      sourceStrokes: PdfAnnotationStroke[] = strokesRef.current,
+      activeTile: ViewportTileRect = tileRef.current
+    ) => {
       if (cssWidth <= 0 || cssHeight <= 0 || typeof document === 'undefined') return;
-      const scale = getBackingScale();
+      const scale = getTileBackingScale(activeTile);
       if (!committedBufferRef.current) {
         committedBufferRef.current = document.createElement('canvas');
       }
@@ -93,45 +227,51 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         cssWidth,
         cssHeight,
         scale,
-        showAnnotations
+        showAnnotations,
+        undefined,
+        activeTile
       );
     },
-    [cssWidth, cssHeight, getBackingScale, showAnnotations]
+    [cssWidth, cssHeight, getTileBackingScale, showAnnotations]
   );
 
-  const blitCommittedBuffer = useCallback((): CanvasRenderingContext2D | null => {
-    const canvas = canvasRef.current;
-    const ctx = ensureMainContext();
-    if (!canvas || !ctx || cssWidth <= 0 || cssHeight <= 0) return null;
+  const blitCommittedBuffer = useCallback(
+    (activeTile: ViewportTileRect = tileRef.current): CanvasRenderingContext2D | null => {
+      const canvas = canvasRef.current;
+      const ctx = ensureMainContext();
+      if (!canvas || !ctx || cssWidth <= 0 || cssHeight <= 0) return null;
 
-    const scale = getBackingScale();
-    const pixelWidth = Math.max(1, Math.floor(cssWidth * scale));
-    const pixelHeight = Math.max(1, Math.floor(cssHeight * scale));
-    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-      canvas.width = pixelWidth;
-      canvas.height = pixelHeight;
-    }
+      const scale = getTileBackingScale(activeTile);
+      const pixelWidth = Math.max(1, Math.round(activeTile.width * scale));
+      const pixelHeight = Math.max(1, Math.round(activeTile.height * scale));
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+      }
 
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, pixelWidth, pixelHeight);
-    if (showAnnotations && committedBufferRef.current) {
-      ctx.drawImage(committedBufferRef.current, 0, 0, pixelWidth, pixelHeight);
-    }
-    ctx.restore();
-    return ctx;
-  }, [cssWidth, cssHeight, ensureMainContext, getBackingScale, showAnnotations]);
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+      if (showAnnotations && committedBufferRef.current) {
+        ctx.drawImage(committedBufferRef.current, 0, 0, pixelWidth, pixelHeight);
+      }
+      ctx.restore();
+      return ctx;
+    },
+    [cssWidth, cssHeight, ensureMainContext, getTileBackingScale, showAnnotations]
+  );
 
   const redrawFull = useCallback(
     (
       sourceStrokes: PdfAnnotationStroke[] = strokesRef.current,
-      inProgress: PdfAnnotationStroke | null = activeStrokeRef.current
+      inProgress: PdfAnnotationStroke | null = activeStrokeRef.current,
+      activeTile: ViewportTileRect = tileRef.current
     ) => {
       const canvas = canvasRef.current;
       if (!canvas || cssWidth <= 0 || cssHeight <= 0) return;
       const ctx = ensureMainContext();
-      const scale = getBackingScale();
-      syncCommittedBuffer(sourceStrokes);
+      const scale = getTileBackingScale(activeTile);
+      syncCommittedBuffer(sourceStrokes, activeTile);
       renderPageAnnotations(
         canvas,
         sourceStrokes,
@@ -140,22 +280,23 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         cssHeight,
         scale,
         showAnnotations,
-        ctx
+        ctx,
+        activeTile
       );
     },
-    [cssWidth, cssHeight, ensureMainContext, getBackingScale, showAnnotations, syncCommittedBuffer]
+    [cssWidth, cssHeight, ensureMainContext, getTileBackingScale, showAnnotations, syncCommittedBuffer]
   );
 
   useEffect(() => {
-    redrawFull(strokes, activeStrokeRef.current);
-  }, [strokes, cssWidth, cssHeight, showAnnotations, redrawFull]);
+    redrawFull(strokes, activeStrokeRef.current, tile);
+  }, [strokes, cssWidth, cssHeight, showAnnotations, tile, redrawFull]);
 
   // Prevent Chromium/Android browser compositor from hijacking stylus drags into scrolling/selection.
   // Pointer Events fire before Touch Events, so touch pointers still bubble cleanly to PdfCanvasViewer
   // for smooth 1-finger pan and 2-finger pinch-zoom while stylus input stays 100% uninterrupted.
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !interactive) return;
+    const surface = surfaceRef.current;
+    if (!surface || !interactive) return;
 
     const preventNativeTouch = (ev: TouchEvent) => {
       if (ev.cancelable) {
@@ -163,11 +304,11 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
       }
     };
 
-    canvas.addEventListener('touchstart', preventNativeTouch, { passive: false });
-    canvas.addEventListener('touchmove', preventNativeTouch, { passive: false });
+    surface.addEventListener('touchstart', preventNativeTouch, { passive: false });
+    surface.addEventListener('touchmove', preventNativeTouch, { passive: false });
     return () => {
-      canvas.removeEventListener('touchstart', preventNativeTouch);
-      canvas.removeEventListener('touchmove', preventNativeTouch);
+      surface.removeEventListener('touchstart', preventNativeTouch);
+      surface.removeEventListener('touchmove', preventNativeTouch);
     };
   }, [interactive]);
 
@@ -181,7 +322,8 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
       if (!canvas || cssWidth <= 0 || cssHeight <= 0) return;
       const ctx = ensureMainContext();
       if (!ctx) return;
-      const scale = getBackingScale();
+      const activeTile = tileRef.current;
+      const scale = getTileBackingScale(activeTile);
 
       renderPageAnnotations(
         canvas,
@@ -191,41 +333,47 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         cssHeight,
         scale,
         showAnnotations,
-        ctx
+        ctx,
+        activeTile
       );
 
       // Draw crisp circular eraser tip indicator while actively erasing
       if (typeof cursorLocalX === 'number' && typeof cursorLocalY === 'number') {
         const radiusPx = Math.max(3, (activeWidth * cssWidth) / 2);
         ctx.save();
-        ctx.setTransform(scale, 0, 0, scale, 0, 0);
+        ctx.setTransform(scale, 0, 0, scale, -activeTile.x * scale, -activeTile.y * scale);
         ctx.beginPath();
         ctx.arc(cursorLocalX, cursorLocalY, radiusPx, 0, Math.PI * 2);
         ctx.fillStyle = 'rgba(244, 63, 94, 0.14)';
         ctx.fill();
-        ctx.lineWidth = Math.max(1, 1.5 / Math.max(0.5, scale));
+        ctx.lineWidth = Math.max(0.85, 1.4 / Math.max(0.75, scale));
         ctx.strokeStyle = 'rgba(225, 29, 72, 0.85)';
         ctx.stroke();
         ctx.restore();
       }
     },
-    [activeWidth, cssWidth, cssHeight, ensureMainContext, getBackingScale, showAnnotations]
+    [activeWidth, cssWidth, cssHeight, ensureMainContext, getTileBackingScale, showAnnotations]
   );
 
   const drawActiveStrokeDirect = useCallback(
     (stroke: PdfAnnotationStroke) => {
-      const targetCtx = blitCommittedBuffer();
+      const activeTile = tileRef.current;
+      const targetCtx = blitCommittedBuffer(activeTile);
       if (!targetCtx) return;
-      const scale = getBackingScale();
+      const scale = getTileBackingScale(activeTile);
       targetCtx.save();
-      targetCtx.setTransform(scale, 0, 0, scale, 0, 0);
+      targetCtx.imageSmoothingEnabled = true;
+      if ('imageSmoothingQuality' in targetCtx) {
+        targetCtx.imageSmoothingQuality = 'high';
+      }
+      targetCtx.setTransform(scale, 0, 0, scale, -activeTile.x * scale, -activeTile.y * scale);
       drawStrokeOnContext(targetCtx, stroke, cssWidth, cssHeight);
       targetCtx.restore();
     },
-    [blitCommittedBuffer, cssHeight, cssWidth, getBackingScale]
+    [blitCommittedBuffer, cssHeight, cssWidth, getTileBackingScale]
   );
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     // Touch (finger or palm): ignore drawing and let the event bubble cleanly to PdfCanvasViewer
     // for 1-finger scrolling, 2-finger pinch-zoom, and hardware-grade palm rejection.
     if (e.pointerType === 'touch') {
@@ -244,7 +392,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
       return;
     }
 
-    // Stylus or desktop left mouse: lock onto canvas immediately
+    // Stylus or desktop left mouse: lock onto surface immediately
     e.preventDefault();
     e.stopPropagation();
 
@@ -295,7 +443,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
       height,
       e.pressure,
       e.pointerType,
-      { minDistPx: activeTool === 'pen' ? 0.6 : 1.8 }
+      { minDistPx: activeTool === 'pen' ? 0.45 : 1.6 }
     );
     const stroke: PdfAnnotationStroke = {
       id: `st_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -307,11 +455,11 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     };
     activeStrokeRef.current = stroke;
 
-    // Draw immediately via synchronized offscreen blit + active stroke (zero flicker, zero setState)
+    // Draw immediately via synchronized offscreen Retina tile blit + active stroke
     drawActiveStrokeDirect(stroke);
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     // Touch (finger or palm): let event bubble untouched to PdfCanvasViewer
     if (e.pointerType === 'touch') {
       return;
@@ -381,7 +529,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     if (!currentStroke) return;
 
     let nextPoints = currentStroke.points;
-    const minDistPx = currentStroke.tool === 'pen' ? 0.6 : 1.8;
+    const minDistPx = currentStroke.tool === 'pen' ? 0.45 : 1.6;
     for (let i = 0; i < samples.length; i++) {
       const s = samples[i];
       nextPoints = appendNormalizedPoint(
@@ -398,12 +546,12 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
 
     if (nextPoints === currentStroke.points) return;
 
-    // Pure imperative mutation + offscreen blit redraw: ZERO React setState calls during pointermove
+    // Pure imperative mutation + offscreen Retina tile blit redraw: ZERO React setState calls during pointermove
     currentStroke.points = nextPoints;
     drawActiveStrokeDirect(currentStroke);
   };
 
-  const finishStroke = (e: React.PointerEvent<HTMLCanvasElement>, mode: 'up' | 'cancel') => {
+  const finishStroke = (e: React.PointerEvent<HTMLDivElement>, mode: 'up' | 'cancel') => {
     if (e.pointerType === 'touch') {
       return;
     }
@@ -464,7 +612,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         height,
         e.pressure,
         e.pointerType,
-        { minDistPx: 0.25 }
+        { minDistPx: 0.2 }
       );
     }
 
@@ -476,7 +624,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
 
     if (shouldCommit && completed) {
       const aspectRatio = height / Math.max(1, width);
-      const epsilon = completed.tool === 'pen' ? 0.0001 : 0.0005;
+      const epsilon = computeAdaptiveCommitEpsilon(completed.tool, width);
       const compactedPoints = simplifyStrokePoints(finalPoints, epsilon, aspectRatio);
       onInteractPage?.(pageNumber);
       onAddStroke(pageNumber, {
@@ -488,11 +636,11 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     finishStroke(e, 'up');
   };
 
-  const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
     finishStroke(e, 'cancel');
   };
 
@@ -504,14 +652,12 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     return null;
   }
 
+  const effectiveScale = getTileBackingScale(tile);
+
   return (
-    <canvas
-      ref={canvasRef}
-      data-testid={`pdf-annotation-canvas-${pageNumber}`}
-      data-stroke-count={strokes.length}
-      data-annotating={isAnnotating ? 'true' : 'false'}
-      data-tool={activeTool}
-      data-visible={showAnnotations ? 'true' : 'false'}
+    <div
+      ref={surfaceRef}
+      data-testid={`pdf-annotation-surface-${pageNumber}`}
       aria-label={`Capa de anotaciones de la página ${pageNumber}`}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -525,9 +671,27 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         height: `${cssHeight}px`,
         touchAction: interactive ? 'none' : 'pan-x pan-y pinch-zoom',
       }}
-      className={`absolute inset-0 z-30 block mix-blend-multiply select-none [-webkit-touch-callout:none] [-webkit-user-select:none] ${
+      className={`absolute inset-0 z-30 overflow-hidden mix-blend-multiply select-none [-webkit-touch-callout:none] [-webkit-user-select:none] ${
         interactive ? 'touch-none' : '[touch-action:pan-x_pan-y_pinch-zoom]'
       } ${interactionClasses}`}
-    />
+    >
+      <canvas
+        ref={canvasRef}
+        data-testid={`pdf-annotation-canvas-${pageNumber}`}
+        data-stroke-count={strokes.length}
+        data-annotating={isAnnotating ? 'true' : 'false'}
+        data-tool={activeTool}
+        data-visible={showAnnotations ? 'true' : 'false'}
+        data-tiled={tile.isFullPage ? 'false' : 'true'}
+        data-backing-scale={effectiveScale.toFixed(2)}
+        style={{
+          left: `${tile.x}px`,
+          top: `${tile.y}px`,
+          width: `${tile.width}px`,
+          height: `${tile.height}px`,
+        }}
+        className="absolute block pointer-events-none select-none"
+      />
+    </div>
   );
 };
