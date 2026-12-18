@@ -32,6 +32,7 @@ import {
   normalizeStudyBlock,
 } from './src/utils/studyQuestionV2.ts';
 import { handleReauditBankBatch } from './src/server/reauditBankBatchHandler.ts';
+import { handleVerifyTopicQuestions } from './src/server/verifyTopicQuestionsHandler.ts';
 import { handleParseSchedulePdf } from './src/server/parseSchedulePdfHandler.ts';
 import { handleAiSchedule } from './src/server/aiScheduleHandler.ts';
 import {
@@ -1162,6 +1163,13 @@ async function startServer() {
   // Uses shared handler also mounted at Vercel serverless `/api/study/reaudit-bank-batch`.
   app.post('/api/study/reaudit-bank-batch', async (req, res) => {
     const result = await handleReauditBankBatch(req.body);
+    res.status(result.status).json(result.body);
+  });
+
+  // Fast Topic Classification & Grouping Verifier (up to 30 questions per call)
+  // Uses shared handler also mounted at Vercel serverless `/api/study/verify-topic-questions`.
+  app.post('/api/study/verify-topic-questions', async (req, res) => {
+    const result = await handleVerifyTopicQuestions(req.body);
     res.status(result.status).json(result.body);
   });
 

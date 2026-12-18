@@ -251,7 +251,6 @@ function PlanCnpApp() {
   const [whatsappPayload, setWhatsappPayload] = useState<WhatsAppSharePayload | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const lastAutoPullAtRef = useRef<number>(0);
   const startupPullUidRef = useRef<string | null>(null);
 
   useEffect(() => subscribeFirestoreSyncErrors(setFirestoreAlert), []);
@@ -290,9 +289,25 @@ function PlanCnpApp() {
     );
   }, [studyStore.driveBankAutoUpdateNotice, showToast]);
 
+  const priorityTopicOrder = useMemo(() => {
+    const out: number[] = [];
+    const todayAssigned = customTopics[initialTodayDayKey];
+    if (typeof todayAssigned === 'number' && todayAssigned >= 1 && todayAssigned <= 45) {
+      out.push(todayAssigned);
+    }
+    for (const num of Object.values(customTopics)) {
+      if (typeof num === 'number' && num >= 1 && num <= 45 && !out.includes(num)) {
+        out.push(num);
+      }
+    }
+    return out;
+  }, [customTopics, initialTodayDayKey]);
+
   const autoReaudit = useAutoBankReaudit({
     allQuestions: studyStore.allQuestions,
     applyBankReauditBatch: studyStore.applyBankReauditBatch,
+    applyTopicVerificationUpdates: studyStore.applyTopicVerificationUpdates,
+    priorityTemas: priorityTopicOrder,
     onCompletedToast: showToast,
   });
 
@@ -355,6 +370,7 @@ function PlanCnpApp() {
 
     // Persist rescued read topics or local touches to Firestore once (prevents write loops)
     if (
+      !isFirestoreQuotaPaused() &&
       (rescued || (Object.keys(next).length > 0 && nextJson !== remoteJson)) &&
       lastSavedTouchesJsonRef.current !== nextJson
     ) {
@@ -918,19 +934,10 @@ function PlanCnpApp() {
     }
   }, [manualSyncing, runFullCloudSync]);
 
-  // Live onSnapshot listeners already synchronize Schedule, Training, Study, and Nutrition automatically on startup.
-  // Only trigger an automatic full sync when internet connectivity returns after being offline.
+  // Active onSnapshot listeners automatically reconnect and sync deltas when online;
+  // avoid running an extra 11-query full pull on every brief Wi-Fi/4G micro-drop.
   useEffect(() => {
     const handleOnline = () => {
-      if (isFirestoreQuotaPaused()) return;
-      lastAutoPullAtRef.current = Date.now();
-      if (store.user) {
-        void runFullCloudSync({ interactive: false }).then((ok) => {
-          if (ok) {
-            showToast('Conexión recuperada · Datos sincronizados con Firebase');
-          }
-        });
-      }
       if ('serviceWorker' in navigator) {
         void navigator.serviceWorker
           .getRegistration()
@@ -943,7 +950,7 @@ function PlanCnpApp() {
     return () => {
       window.removeEventListener('online', handleOnline);
     };
-  }, [store.user, runFullCloudSync, showToast]);
+  }, []);
 
   const computeBestProjected1000m = useCallback(() => {
     let projected = store.profile.target1000mSec;
@@ -2014,6 +2021,8 @@ function PlanCnpApp() {
             onDeleteQuestion={studyStore.deleteQuestion}
             onClearQuestionBank={studyStore.clearQuestionBank}
             onApplyBankReaudit={studyStore.applyBankReauditBatch}
+            onReclassifyBankTopicsLocally={studyStore.reclassifyBankTopicsLocally}
+            onApplyTopicVerificationUpdates={studyStore.applyTopicVerificationUpdates}
             autoReaudit={autoReaudit}
             onDeleteHistoryRecord={studyStore.deleteHistoryRecord}
             onBuildFullBackupPayload={studyStore.buildFullBackupPayload}

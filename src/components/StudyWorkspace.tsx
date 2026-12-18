@@ -105,6 +105,12 @@ import {
 } from '../utils/studyEngine';
 import { getCorrectOptionIndex } from '../utils/studyQuestionV2';
 import {
+  applyTopicVerificationVerdicts,
+  isTopicVerified,
+  pickPendingTopicVerificationBatch,
+  type TopicVerificationVerdict,
+} from '../utils/topicClassifier';
+import {
   buildForgettingCurveDataset,
   type TopicTouchMap,
   type TopicTouchSource,
@@ -196,6 +202,16 @@ interface StudyWorkspaceProps {
   onBatchUpdateQuestions: (
     updates: StudyQuestion[]
   ) => Promise<{ ok: boolean; updatedCount: number; syncedToCloud: boolean; errorMessage?: string }>;
+  onReclassifyBankTopicsLocally?: (options?: {
+    forceAll?: boolean;
+  }) => Promise<{
+    nextQuestions: StudyQuestion[];
+    movedCount: number;
+    locallyConfirmedCount: number;
+  }>;
+  onApplyTopicVerificationUpdates?: (
+    updates: StudyQuestion[]
+  ) => Promise<{ nextQuestions: StudyQuestion[]; updatedCount: number }>;
   onExcludeQuestion?: (q: StudyQuestion) => Promise<void>;
   onRestoreExcludedQuestion?: (questionId: string) => Promise<void>;
   onDeleteQuestion: (q: StudyQuestion) => Promise<void>;
@@ -279,6 +295,8 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   onImportUniversalText,
   onUpdateQuestion,
   onBatchUpdateQuestions,
+  onReclassifyBankTopicsLocally,
+  onApplyTopicVerificationUpdates,
   onExcludeQuestion,
   onRestoreExcludedQuestion,
   onDeleteQuestion,
@@ -312,6 +330,14 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   const [showTodayTestModal, setShowTodayTestModal] = useState(false);
   const [editingQuizQuestion, setEditingQuizQuestion] = useState<StudyQuestion | null>(null);
   const [activeQuiz, setActiveQuiz] = useState<ActiveStudyQuiz | null>(null);
+  const [topicVerifyGate, setTopicVerifyGate] = useState<{
+    active: boolean;
+    label: string;
+    checked: number;
+    total: number;
+    moved: number;
+  } | null>(null);
+  const topicVerifyInFlightRef = useRef(false);
 
   // Google Drive TEMARIO EDUPOL state (hydrated immediately from Firestore/local driveTemarioIndex)
   const [driveFiles, setDriveFiles] = useState<DrivePdfFile[]>(() =>
@@ -1724,8 +1750,158 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
     return { wrongCount, favCount, unseenCount };
   }, [allQuestions, studyState.wrongMap, studyState.favMap, studyState.qStats]);
 
-  const startQuizWithConfig = (cfg: StudyQuizConfig) => {
-    const { questions, label } = buildStudyQuizQuestions(allQuestions, cfg, studyState);
+  const startQuizWithConfig = async (cfg: StudyQuizConfig) => {
+    if (topicVerifyInFlightRef.current) return;
+
+    let latestQuestions = allQuestions;
+
+    const targetTemas: number[] =
+      cfg.scope === 'temas'
+        ? cfg.temas
+        : cfg.scope === 'bloque'
+          ? TEMARIO.filter((t) => t.bloque === cfg.bloque).map((t) => t.num)
+          : [];
+
+    if (targetTemas.length > 0 && latestQuestions.length > 0) {
+      topicVerifyInFlightRef.current = true;
+      const wasAutoRunning = Boolean(autoReaudit?.running);
+      if (wasAutoRunning) {
+        autoReaudit?.pause();
+      }
+
+      const scopeTitle =
+        cfg.scope === 'temas'
+          ? targetTemas.length === 1
+            ? `Tema ${targetTemas[0]}`
+            : `${targetTemas.length} temas seleccionados`
+          : `Bloque ${cfg.bloque}`;
+
+      let totalMoved = 0;
+
+      try {
+        // Phase 1 (<30ms): instant deterministic local reclassification across the entire bank
+        if (onReclassifyBankTopicsLocally) {
+          const localRes = await onReclassifyBankTopicsLocally();
+          latestQuestions = localRes.nextQuestions;
+          totalMoved += localRes.movedCount;
+        }
+
+        // Phase 2: Gemini verification of any remaining unverified/suspect questions in the requested topic(s)
+        // Guarantees out-of-topic questions are moved out BEFORE the quiz is assembled.
+        const targetSet = new Set(targetTemas);
+        const unverifiedInTarget = latestQuestions.filter(
+          (q) =>
+            q.bloque === 'TEORIA' &&
+            q.tema !== null &&
+            targetSet.has(q.tema) &&
+            !isTopicVerified(q)
+        );
+
+        const maxCandidatesToVerify =
+          cfg.scope === 'temas'
+            ? Math.min(unverifiedInTarget.length, Math.max(60, (cfg.count || 30) * 2))
+            : Math.min(unverifiedInTarget.length, 30);
+
+        if (maxCandidatesToVerify > 0 && onApplyTopicVerificationUpdates) {
+          setTopicVerifyGate({
+            active: true,
+            label: `Comprobando preguntas de ${scopeTitle} antes de empezar...`,
+            checked: 0,
+            total: maxCandidatesToVerify,
+            moved: totalMoved,
+          });
+
+          const triedIds = new Set<string>();
+          let checkedSoFar = 0;
+          const maxBatches = Math.min(3, Math.ceil(maxCandidatesToVerify / 30));
+
+          for (let b = 0; b < maxBatches; b += 1) {
+            const batch = pickPendingTopicVerificationBatch(latestQuestions, {
+              batchSize: 30,
+              priorityTemas: targetTemas,
+              restrictToPriorityTemas: true,
+              skipIds: triedIds,
+            });
+            if (batch.length === 0) break;
+            batch.forEach((q) => triedIds.add(q.id));
+
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), 14000);
+            try {
+              const resp = await fetch('/api/study/verify-topic-questions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
+                body: JSON.stringify({
+                  questions: batch.map((q) => ({
+                    id: q.id,
+                    bloque: q.bloque,
+                    tema: q.tema,
+                    enunciado: q.enunciado,
+                    opciones: q.opciones,
+                    retroalimentacion: q.retroalimentacion,
+                    ref: q.ref,
+                  })),
+                }),
+              });
+              window.clearTimeout(timer);
+              if (!resp.ok) break;
+              const json = (await resp.json().catch(() => null)) as {
+                ok?: boolean;
+                data?: { items?: TopicVerificationVerdict[] };
+              } | null;
+              if (!json?.ok || !Array.isArray(json.data?.items)) break;
+
+              const applied = applyTopicVerificationVerdicts(batch, json.data.items);
+              if (applied.updates.length > 0) {
+                const commitRes = await onApplyTopicVerificationUpdates(applied.updates);
+                latestQuestions = commitRes.nextQuestions;
+                totalMoved += applied.movedCount;
+              }
+              checkedSoFar += batch.length;
+              setTopicVerifyGate({
+                active: true,
+                label: `Comprobando preguntas de ${scopeTitle} (${Math.min(checkedSoFar, maxCandidatesToVerify)}/${maxCandidatesToVerify})...`,
+                checked: Math.min(checkedSoFar, maxCandidatesToVerify),
+                total: maxCandidatesToVerify,
+                moved: totalMoved,
+              });
+
+              // Stop early once we have plenty of verified questions for the requested count
+              const verifiedReady = latestQuestions.filter(
+                (q) =>
+                  q.bloque === 'TEORIA' &&
+                  q.tema !== null &&
+                  targetSet.has(q.tema) &&
+                  isTopicVerified(q)
+              ).length;
+              if (cfg.count > 0 && verifiedReady >= cfg.count) {
+                break;
+              }
+            } catch {
+              window.clearTimeout(timer);
+              break;
+            }
+          }
+        }
+
+        if (totalMoved > 0) {
+          onToast(
+            totalMoved === 1
+              ? `Comprobación previa (${scopeTitle}): 1 pregunta mal clasificada reubicada a su tema correcto.`
+              : `Comprobación previa (${scopeTitle}): ${totalMoved} preguntas mal clasificadas reubicadas a su tema correcto.`
+          );
+        }
+      } finally {
+        setTopicVerifyGate(null);
+        topicVerifyInFlightRef.current = false;
+        if (wasAutoRunning) {
+          autoReaudit?.resume();
+        }
+      }
+    }
+
+    const { questions, label } = buildStudyQuizQuestions(latestQuestions, cfg, studyState);
     if (questions.length === 0) {
       onToast('No hay preguntas disponibles para esta selección');
       return;
@@ -2743,8 +2919,19 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               )}
             </div>
 
+            {topicVerifyGate?.active && (
+              <div
+                data-testid="pretest-topic-verify-banner"
+                className="rounded-xl bg-sky-500/10 border border-sky-400/40 px-3.5 py-2.5 flex items-center gap-2.5 text-xs text-sky-200"
+              >
+                <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
+                <span className="font-medium">{topicVerifyGate.label}</span>
+              </div>
+            )}
+
             <button
               type="button"
+              disabled={Boolean(topicVerifyGate?.active)}
               onClick={() => {
                 if (customCountMode) {
                   const parsed = parseInt(customCountInput, 10);
@@ -2753,14 +2940,22 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                     return;
                   }
                   setCustomCountError(null);
-                  startQuizWithConfig({ ...config, count: parsed });
+                  void startQuizWithConfig({ ...config, count: parsed });
                   return;
                 }
-                startQuizWithConfig(config);
+                void startQuizWithConfig(config);
               }}
-              className="w-full min-h-[48px] rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full min-h-[48px] rounded-xl bg-sky-400 hover:bg-sky-300 disabled:opacity-65 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
             >
-              <Play className="w-4 h-4" /> Comenzar test ahora
+              {topicVerifyGate?.active ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" /> Comprobando tema...
+                </>
+              ) : (
+                <>
+                  <Play className="w-4 h-4" /> Comenzar test ahora
+                </>
+              )}
             </button>
           </section>
 
@@ -2942,6 +3137,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
             onDeleteQuestion={onDeleteQuestion}
             onClearQuestionBank={onClearQuestionBank}
             onApplyBankReaudit={onApplyBankReaudit}
+            onReclassifyBankTopicsLocally={onReclassifyBankTopicsLocally}
             autoReaudit={autoReaudit}
             onExportBackup={() =>
               handleExportJson(

@@ -125,6 +125,24 @@ export function useScheduleStore(
 
   const scheduleRef = useRef(schedule);
   scheduleRef.current = schedule;
+  const lastSyncedSigRef = useRef<string | null>(null);
+  const cloudDebounceRef = useRef<number | null>(null);
+
+  const buildCleanPayload = useCallback((next: WeeklyScheduleData, uid: string) => {
+    const cleanDays: Record<string, ScheduleBlock[]> = {};
+    for (const dk of ORDERED_DAY_KEYS) {
+      cleanDays[dk] = (next.days[dk] || []).slice(0, 24).map((b, i) =>
+        sanitizeScheduleBlock(b, `${dk}_${i + 1}`)
+      );
+    }
+    const cleanHistory = sanitizeDailyHistory(next.dailyHistory);
+    return {
+      userId: uid,
+      days: cleanDays,
+      aiSummary: (next.aiSummary || '').slice(0, 1450),
+      dailyHistory: cleanHistory,
+    };
+  }, []);
 
   // Persist locally
   useEffect(() => {
@@ -137,25 +155,27 @@ export function useScheduleStore(
 
   const persistToCloud = useCallback(
     async (next: WeeklyScheduleData): Promise<boolean> => {
+      if (cloudDebounceRef.current !== null) {
+        window.clearTimeout(cloudDebounceRef.current);
+        cloudDebounceRef.current = null;
+      }
       if (!user || isFirestoreQuotaPaused()) return false;
       const path = `users/${user.uid}/weeklySchedule/current`;
       try {
-        const cleanDays: Record<string, ScheduleBlock[]> = {};
-        for (const dk of ORDERED_DAY_KEYS) {
-          cleanDays[dk] = (next.days[dk] || []).slice(0, 24).map((b, i) =>
-            sanitizeScheduleBlock(b, `${dk}_${i + 1}`)
-          );
+        const cleanPayload = buildCleanPayload(next, user.uid);
+        const sig = JSON.stringify(cleanPayload);
+        if (lastSyncedSigRef.current === sig) {
+          metaRef.current = markScheduleSyncedInMeta(metaRef.current, Date.now());
+          saveScheduleMeta(metaRef.current);
+          return true;
         }
-        const cleanHistory = sanitizeDailyHistory(next.dailyHistory);
         await raceWithFirestoreQuotaPause(
           setDoc(doc(db, `users/${user.uid}/weeklySchedule`, 'current'), {
-            userId: user.uid,
-            days: cleanDays,
-            aiSummary: (next.aiSummary || '').slice(0, 1450),
-            dailyHistory: cleanHistory,
+            ...cleanPayload,
             updatedAt: serverTimestamp(),
           })
         );
+        lastSyncedSigRef.current = sig;
         metaRef.current = markScheduleSyncedInMeta(metaRef.current, Date.now());
         saveScheduleMeta(metaRef.current);
         clearFirestoreSyncError();
@@ -165,8 +185,36 @@ export function useScheduleStore(
         return false;
       }
     },
-    [user]
+    [user, buildCleanPayload]
   );
+
+  const scheduleCloudPersist = useCallback(() => {
+    if (cloudDebounceRef.current !== null) {
+      window.clearTimeout(cloudDebounceRef.current);
+    }
+    cloudDebounceRef.current = window.setTimeout(() => {
+      cloudDebounceRef.current = null;
+      void persistToCloud(scheduleRef.current);
+    }, 2500);
+  }, [persistToCloud]);
+
+  // Flush pending debounced schedule writes on pagehide or unmount
+  useEffect(() => {
+    const flushIfDirty = () => {
+      if (cloudDebounceRef.current !== null) {
+        window.clearTimeout(cloudDebounceRef.current);
+        cloudDebounceRef.current = null;
+      }
+      if (metaRef.current.dirtyLocal && user && !isFirestoreQuotaPaused()) {
+        void persistToCloud(scheduleRef.current);
+      }
+    };
+    window.addEventListener('pagehide', flushIfDirty);
+    return () => {
+      window.removeEventListener('pagehide', flushIfDirty);
+      flushIfDirty();
+    };
+  }, [user, persistToCloud]);
 
   // Real-time cloud listener (read-only: never write inside onSnapshot).
   // Only genuinely unsaved offline edits (`dirtyLocal === true`) stay protected until explicit Sync.
@@ -190,6 +238,9 @@ export function useScheduleStore(
         });
         if (merged.shouldPushLocalToCloud) return;
         if (merged.acceptedCloud) {
+          lastSyncedSigRef.current = JSON.stringify(
+            buildCleanPayload(merged.schedule, user.uid)
+          );
           scheduleRef.current = merged.schedule;
           setSchedule(merged.schedule);
           if (!snap.metadata.fromCache) {
@@ -215,9 +266,9 @@ export function useScheduleStore(
       metaRef.current = markDayEditedInMeta(metaRef.current, editedDay, Date.now());
       saveScheduleMeta(metaRef.current);
       setSchedule(next);
-      void persistToCloud(next);
+      scheduleCloudPersist();
     },
-    [persistToCloud]
+    [scheduleCloudPersist]
   );
 
   const setBlockStatus = useCallback(

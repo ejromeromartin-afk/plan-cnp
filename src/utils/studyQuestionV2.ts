@@ -287,6 +287,12 @@ export function isValidStudyQuestionV2(value: unknown): value is StudyQuestion {
   ) {
     return false;
   }
+  if (
+    q.topicVerifiedVersion !== undefined &&
+    (typeof q.topicVerifiedVersion !== 'string' || q.topicVerifiedVersion.trim().length > 32)
+  ) {
+    return false;
+  }
   if (typeof q.origen !== 'string' || q.origen.trim().length === 0) return false;
   if (q.fuente !== undefined && typeof q.fuente !== 'string') return false;
   if (q.ref !== undefined && typeof q.ref !== 'string') return false;
@@ -312,6 +318,7 @@ export interface StudyQuestionNormalizeInput {
   actualizadaBOE?: boolean;
   notaActualizacion?: string;
   auditVersion?: string;
+  topicVerifiedVersion?: string;
   origen?: string;
   fuente?: string;
   syncSource?: 'drive_apps_script';
@@ -471,11 +478,22 @@ export function normalizeStudyQuestionV2(
           .slice(0, 32)
       : undefined;
 
+  const topicVerifiedVersion =
+    typeof raw.topicVerifiedVersion === 'string' && raw.topicVerifiedVersion.trim().length > 0
+      ? raw.topicVerifiedVersion
+          .trim()
+          .replace(/[^a-zA-Z0-9._-]/g, '')
+          .slice(0, 32)
+      : undefined;
+
   if (nota) {
     result.notaActualizacion = nota;
   }
   if (auditVersion) {
     result.auditVersion = auditVersion;
+  }
+  if (topicVerifiedVersion) {
+    result.topicVerifiedVersion = topicVerifiedVersion;
   }
 
   return result;

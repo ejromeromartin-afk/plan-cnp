@@ -17,10 +17,17 @@ import {
   type BankReauditCommitPlan,
   type BankReauditServerItem,
 } from '../utils/bankReauditPipeline';
+import {
+  applyTopicVerificationVerdicts,
+  countPendingTopicVerification,
+  pickPendingTopicVerificationBatch,
+  type TopicVerificationVerdict,
+} from '../utils/topicClassifier';
 
 const AUTO_REAUDIT_ENABLED_KEY = 'plan_cnp_auto_reaudit_enabled_v1';
 const STARTUP_DELAY_MS = 4000;
-const INTER_BATCH_DELAY_MS = 1500;
+const INTER_BATCH_DELAY_MS = 1800;
+const TOPIC_BATCH_SIZE = 25;
 const MAX_BATCH_RETRIES = 2;
 
 export interface AutoBankReauditController {
@@ -34,6 +41,12 @@ export interface AutoBankReauditController {
   lastError: string | null;
   savedLocallyOnly: boolean;
   lastCompletedAt: string | null;
+  /** Continuous 45-topic verification & grouping stats (100% IndexedDB, zero Firestore writes) */
+  topicPendingCount: number;
+  topicVerifiedCount: number;
+  topicRunning: boolean;
+  topicMovedTotal: number;
+  topicCheckedSession: number;
   toggleEnabled: () => void;
   pause: () => void;
   resume: () => void;
@@ -42,6 +55,7 @@ export interface AutoBankReauditController {
 
 interface UseAutoBankReauditParams {
   allQuestions: StudyQuestion[];
+  priorityTemas?: number[];
   applyBankReauditBatch: (
     plan: BankReauditCommitPlan,
     options?: { skipCloudPull?: boolean }
@@ -52,6 +66,9 @@ interface UseAutoBankReauditParams {
     syncedToCloud: boolean;
     errorMessage?: string;
   }>;
+  applyTopicVerificationUpdates?: (
+    updates: StudyQuestion[]
+  ) => Promise<{ nextQuestions: StudyQuestion[]; updatedCount: number }>;
   onCompletedToast?: (msg: string) => void;
 }
 
@@ -86,14 +103,19 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 
 export function useAutoBankReaudit({
   allQuestions,
+  priorityTemas = [],
   applyBankReauditBatch,
+  applyTopicVerificationUpdates,
   onCompletedToast,
 }: UseAutoBankReauditParams): AutoBankReauditController {
   const [enabled, setEnabled] = useState<boolean>(() => loadInitialEnabled());
   const [running, setRunning] = useState(false);
+  const [topicRunning, setTopicRunning] = useState(false);
   const [paused, setPaused] = useState(false);
   const [sessionTargetCount, setSessionTargetCount] = useState(0);
   const [totals, setTotals] = useState<AutoReauditTotals>(EMPTY_AUTO_REAUDIT_TOTALS);
+  const [topicMovedTotal, setTopicMovedTotal] = useState(0);
+  const [topicCheckedSession, setTopicCheckedSession] = useState(0);
   const [lastError, setLastError] = useState<string | null>(null);
   const [savedLocallyOnly, setSavedLocallyOnly] = useState(false);
   const [lastCompletedAt, setLastCompletedAt] = useState<string | null>(null);
@@ -102,8 +124,14 @@ export function useAutoBankReaudit({
   const allQuestionsRef = useRef<StudyQuestion[]>(allQuestions);
   allQuestionsRef.current = allQuestions;
 
+  const priorityTemasRef = useRef<number[]>(priorityTemas);
+  priorityTemasRef.current = priorityTemas;
+
   const applyBatchRef = useRef(applyBankReauditBatch);
   applyBatchRef.current = applyBankReauditBatch;
+
+  const applyTopicUpdatesRef = useRef(applyTopicVerificationUpdates);
+  applyTopicUpdatesRef.current = applyTopicVerificationUpdates;
 
   const toastRef = useRef(onCompletedToast);
   toastRef.current = onCompletedToast;
@@ -112,8 +140,14 @@ export function useAutoBankReaudit({
   const stopRequestedRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const failedIdsRef = useRef<Set<string>>(new Set());
+  const failedTopicIdsRef = useRef<Set<string>>(new Set());
 
   const pendingCount = useMemo(() => countPendingReaudit(allQuestions), [allQuestions]);
+  const topicPendingCount = useMemo(
+    () => countPendingTopicVerification(allQuestions),
+    [allQuestions]
+  );
+  const topicVerifiedCount = Math.max(0, allQuestions.length - topicPendingCount);
 
   const stopActiveRun = useCallback(() => {
     stopRequestedRef.current = true;
@@ -125,19 +159,25 @@ export function useAutoBankReaudit({
     if (isRunningRef.current) return;
 
     const initialPending = countPendingReaudit(allQuestionsRef.current);
-    if (initialPending === 0) return;
+    const initialTopicPending = applyTopicUpdatesRef.current
+      ? countPendingTopicVerification(allQuestionsRef.current)
+      : 0;
+    if (initialPending === 0 && initialTopicPending === 0) return;
 
     isRunningRef.current = true;
     stopRequestedRef.current = false;
     setRunning(true);
     setLastError(null);
-    setSessionTargetCount((prev) => (prev > 0 ? Math.max(prev, initialPending) : initialPending));
+    if (initialPending > 0) {
+      setSessionTargetCount((prev) => (prev > 0 ? Math.max(prev, initialPending) : initialPending));
+    }
 
     let consecutiveErrors = 0;
     let runTotals: AutoReauditTotals = { ...EMPTY_AUTO_REAUDIT_TOTALS };
     let encounteredFatalError = false;
 
     try {
+      // PHASE 1: Full BOE 2026 audit + topic check for any questions without auditVersion
       while (!stopRequestedRef.current) {
         const batch = pickNextPendingBatch(
           allQuestionsRef.current,
@@ -293,7 +333,6 @@ export function useAutoBankReaudit({
 
         if (stopRequestedRef.current) break;
 
-        // Check if there are more pending items before sleeping
         const nextPreview = pickNextPendingBatch(
           allQuestionsRef.current,
           1,
@@ -327,16 +366,200 @@ export function useAutoBankReaudit({
           );
         }
       }
+
+      // PHASE 2: Continuous 45-topic grouping & verification for unverified questions
+      // Zero Firestore writes: persists strictly to IndexedDB via `applyTopicVerificationUpdates`.
+      if (
+        !stopRequestedRef.current &&
+        !encounteredFatalError &&
+        applyTopicUpdatesRef.current
+      ) {
+        setTopicRunning(true);
+        let topicConsecutiveErrors = 0;
+        let runTopicMoved = 0;
+        let runTopicChecked = 0;
+
+        while (!stopRequestedRef.current) {
+          const topicBatch = pickPendingTopicVerificationBatch(allQuestionsRef.current, {
+            batchSize: TOPIC_BATCH_SIZE,
+            priorityTemas: priorityTemasRef.current,
+            skipIds: failedTopicIdsRef.current,
+          });
+          if (topicBatch.length === 0) break;
+
+          let verdicts: TopicVerificationVerdict[] | null = null;
+          let lastStatus = 0;
+          let lastErrorCode: string | null = null;
+          let lastMsg = 'Error verificando temas del lote.';
+
+          for (let attempt = 0; attempt <= 1; attempt += 1) {
+            if (stopRequestedRef.current) break;
+            const controller = new AbortController();
+            abortControllerRef.current = controller;
+
+            try {
+              const res = await fetch('/api/study/verify-topic-questions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
+                body: JSON.stringify({
+                  questions: topicBatch.map((q) => ({
+                    id: q.id,
+                    bloque: q.bloque,
+                    tema: q.tema,
+                    enunciado: q.enunciado,
+                    opciones: q.opciones,
+                    retroalimentacion: q.retroalimentacion,
+                    ref: q.ref,
+                  })),
+                }),
+              });
+
+              lastStatus = res.status;
+              const rawBody = await res.text().catch(() => '');
+              let json: {
+                ok?: boolean;
+                error?: string;
+                errorCode?: string;
+                data?: { items?: TopicVerificationVerdict[] };
+              } | null = null;
+              if (rawBody) {
+                try {
+                  json = JSON.parse(rawBody) as {
+                    ok?: boolean;
+                    error?: string;
+                    errorCode?: string;
+                    data?: { items?: TopicVerificationVerdict[] };
+                  };
+                } catch {
+                  json = null;
+                }
+              }
+
+              if (res.ok && json?.ok && Array.isArray(json.data?.items)) {
+                verdicts = json.data.items;
+                break;
+              }
+
+              lastErrorCode = typeof json?.errorCode === 'string' ? json.errorCode : null;
+              lastMsg = formatReauditBatchHttpError({
+                status: res.status,
+                apiError: json?.error,
+                rawBody,
+              });
+
+              const isConfigError = isNonRetryableReauditConfigError({
+                status: res.status,
+                errorCode: lastErrorCode,
+                apiError: json?.error,
+              });
+              if (
+                !isConfigError &&
+                !isDailyQuotaStopError(res.status, lastMsg) &&
+                (res.status === 429 || res.status >= 500) &&
+                attempt < 1
+              ) {
+                await abortableSleep(3000, controller.signal);
+                continue;
+              }
+              break;
+            } catch (err) {
+              if (err instanceof DOMException && err.name === 'AbortError') {
+                break;
+              }
+              lastMsg =
+                err instanceof Error
+                  ? err.message
+                  : 'No se pudo conectar con el verificador de temas.';
+              break;
+            } finally {
+              if (abortControllerRef.current === controller) {
+                abortControllerRef.current = null;
+              }
+            }
+          }
+
+          if (stopRequestedRef.current) break;
+
+          if (!verdicts) {
+            topicConsecutiveErrors += 1;
+            for (const q of topicBatch) {
+              failedTopicIdsRef.current.add(q.id);
+            }
+            if (
+              shouldStopAutoReauditAfterError({
+                consecutiveErrors: topicConsecutiveErrors,
+                httpStatus: lastStatus,
+                errorCode: lastErrorCode,
+                errorMessage: lastMsg,
+              })
+            ) {
+              setLastError(lastMsg);
+              break;
+            }
+            continue;
+          }
+
+          topicConsecutiveErrors = 0;
+          const applied = applyTopicVerificationVerdicts(topicBatch, verdicts);
+          if (applied.updates.length > 0) {
+            await applyTopicUpdatesRef.current(applied.updates);
+            runTopicMoved += applied.movedCount;
+            runTopicChecked += applied.updates.length;
+            setTopicMovedTotal((prev) => prev + applied.movedCount);
+            setTopicCheckedSession((prev) => prev + applied.updates.length);
+          } else {
+            for (const q of topicBatch) {
+              failedTopicIdsRef.current.add(q.id);
+            }
+          }
+
+          if (stopRequestedRef.current) break;
+
+          const nextTopicPreview = pickPendingTopicVerificationBatch(allQuestionsRef.current, {
+            batchSize: 1,
+            priorityTemas: priorityTemasRef.current,
+            skipIds: failedTopicIdsRef.current,
+          });
+          if (nextTopicPreview.length === 0) break;
+
+          const sleepController = new AbortController();
+          abortControllerRef.current = sleepController;
+          try {
+            await abortableSleep(INTER_BATCH_DELAY_MS, sleepController.signal);
+          } catch {
+            break;
+          } finally {
+            if (abortControllerRef.current === sleepController) {
+              abortControllerRef.current = null;
+            }
+          }
+        }
+
+        if (!stopRequestedRef.current && runTopicChecked > 0) {
+          const remainingTopics = countPendingTopicVerification(allQuestionsRef.current);
+          if (remainingTopics === 0) {
+            setLastCompletedAt(new Date().toISOString());
+            toastRef.current?.(
+              `Banco agrupado por temas: ${runTopicChecked} comprobadas (${runTopicMoved} reubicadas a su tema correcto).`
+            );
+          }
+        }
+      }
     } finally {
       isRunningRef.current = false;
       abortControllerRef.current = null;
       setRunning(false);
+      setTopicRunning(false);
     }
   }, []);
 
-  // Automatically trigger background re-audit when enabled, not paused, no fatal error, and pending > 0
+  const hasAnyPendingWork =
+    pendingCount > 0 || (Boolean(applyTopicVerificationUpdates) && topicPendingCount > 0);
+
+  // Automatically trigger background re-audit + topic verification when enabled & work is pending
   useEffect(() => {
-    if (!enabled || paused || lastError || pendingCount === 0 || isRunningRef.current) {
+    if (!enabled || paused || lastError || !hasAnyPendingWork || isRunningRef.current) {
       return;
     }
 
@@ -348,7 +571,7 @@ export function useAutoBankReaudit({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [enabled, paused, lastError, pendingCount, manualTriggerNonce, runLoop]);
+  }, [enabled, paused, lastError, hasAnyPendingWork, manualTriggerNonce, runLoop]);
 
   // Clean abort on unmount
   useEffect(() => {
@@ -370,6 +593,7 @@ export function useAutoBankReaudit({
         stopActiveRun();
       } else {
         failedIdsRef.current.clear();
+        failedTopicIdsRef.current.clear();
         setPaused(false);
         setLastError(null);
       }
@@ -384,6 +608,7 @@ export function useAutoBankReaudit({
 
   const resume = useCallback(() => {
     failedIdsRef.current.clear();
+    failedTopicIdsRef.current.clear();
     setLastError(null);
     setPaused(false);
     setManualTriggerNonce((n) => n + 1);
@@ -391,6 +616,7 @@ export function useAutoBankReaudit({
 
   const runNow = useCallback(() => {
     failedIdsRef.current.clear();
+    failedTopicIdsRef.current.clear();
     setLastError(null);
     setPaused(false);
     if (!enabled) {
@@ -415,6 +641,11 @@ export function useAutoBankReaudit({
     lastError,
     savedLocallyOnly,
     lastCompletedAt,
+    topicPendingCount,
+    topicVerifiedCount,
+    topicRunning,
+    topicMovedTotal,
+    topicCheckedSession,
     toggleEnabled,
     pause,
     resume,

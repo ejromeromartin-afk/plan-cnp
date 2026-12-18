@@ -39,6 +39,7 @@ import {
 } from '../lib/localStudyBankDb';
 import { INTERNAL_COMPAT_CUTOFF } from '../utils/studyStats';
 import {
+  CURRENT_TOPIC_AUDIT_VERSION,
   STUDY_SCHEMA_VERSION,
   type DriveTemarioIndex,
   type StudyHistoryRecord,
@@ -79,6 +80,9 @@ import {
   PRINTABLE_SIM_COUNTER_STORAGE_KEY,
   sanitizePrintableSimCounter,
 } from '../utils/printableSimCounter';
+import { reclassifyQuestionBankLocally } from '../utils/topicClassifier';
+
+const STUDY_STATE_DEBOUNCE_MS = 2500;
 
 const LEGACY_LOCAL_STORAGE_KEY = 'plan_cnp_study_v1';
 const LOCAL_STORAGE_KEY = 'plan_cnp_study_v2';
@@ -369,6 +373,9 @@ export function useStudyStore(user: User | null, authReady: boolean) {
   historyRef.current = history;
   const pendingHistoryIdsRef = useRef<Set<string>>(loadIdSet(PENDING_H_UPLOADS_KEY));
   const dirtyStudyStateRef = useRef<boolean>(loadBoolFlag(DIRTY_STUDY_STATE_KEY));
+  const studyStateSaveTimerRef = useRef<number | null>(null);
+  const lastSyncedStudyStateSigRef = useRef<string | null>(null);
+  const pendingStudyStatePayloadRef = useRef<StudyStateData | null>(null);
 
   const syncBankFromDriveAppsScript = useCallback(async (): Promise<{
     ok: boolean;
@@ -400,10 +407,11 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     try {
       const parsed = await fetchDriveAppsScriptBank(DRIVE_APPS_SCRIPT_BANK_URL);
       const prevIds = new Set(customQuestionsRef.current.map((q) => q.id));
-      const { merged, duplicateCount } = mergeDriveBankQuestions(
+      const { merged: rawMerged, duplicateCount } = mergeDriveBankQuestions(
         customQuestionsRef.current,
         parsed.questions
       );
+      const { nextQuestions: merged } = reclassifyQuestionBankLocally(rawMerged);
       const excluded = excludedQuestionIdsRef.current;
       const activeAddedCount = merged.filter(
         (q) => !prevIds.has(q.id) && !excluded.has(q.id)
@@ -494,13 +502,18 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         }
       }
 
-      const localHydrated = Array.from(mergedMap.values()).sort(
+      const rawLocalHydrated = Array.from(mergedMap.values()).sort(
         (a, b) => (b.ts || 0) - (a.ts || 0)
       );
+      const localReclass = reclassifyQuestionBankLocally(rawLocalHydrated);
+      const localHydrated = localReclass.nextQuestions;
       customQuestionsRef.current = localHydrated;
       setCustomQuestions(localHydrated);
 
-      if (migratedFromLs && localHydrated.length > 0) {
+      if (
+        (migratedFromLs || localReclass.changedQuestions.length > 0) &&
+        localHydrated.length > 0
+      ) {
         await saveCustomQuestionsToIdb(localHydrated);
       }
 
@@ -525,10 +538,11 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       }
 
       const prevIds = new Set(customQuestionsRef.current.map((q) => q.id));
-      const { merged } = mergeDriveBankQuestions(
+      const { merged: rawMerged } = mergeDriveBankQuestions(
         customQuestionsRef.current,
         remoteBank.questions
       );
+      const { nextQuestions: merged } = reclassifyQuestionBankLocally(rawMerged);
       if (!active || driveBankMutationEpochRef.current !== startupEpoch) return;
 
       customQuestionsRef.current = merged;
@@ -574,26 +588,43 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     }
   }, [studyState, history]);
 
-  const persistStudyState = useCallback(
+  const buildStudyStateCloudPayload = useCallback(
+    (uid: string, next: StudyStateData) => ({
+      userId: uid,
+      cutoff: INTERNAL_COMPAT_CUTOFF,
+      wrongMap: trimBoolMap(next.wrongMap, 1000),
+      favMap: trimBoolMap(next.favMap, 1000),
+      qStats: trimStatsMap(next.qStats, 1500),
+      deletedQMap: trimBoolMap(next.deletedQMap, 500),
+      readTopics: sanitizeReadTopicsMap(next.readTopics),
+      topicTouches: serializeTopicTouchMap(next.topicTouches),
+      driveTemarioIndex: sanitizeDriveTemarioIndex(next.driveTemarioIndex),
+      printableSimCounter: sanitizePrintableSimCounter(next.printableSimCounter),
+    }),
+    []
+  );
+
+  const persistStudyStateNow = useCallback(
     async (next: StudyStateData): Promise<boolean> => {
       if (!user || isFirestoreQuotaPaused()) return false;
+      const payload = buildStudyStateCloudPayload(user.uid, next);
+      const sig = JSON.stringify(payload);
+      if (lastSyncedStudyStateSigRef.current === sig) {
+        dirtyStudyStateRef.current = false;
+        saveBoolFlag(DIRTY_STUDY_STATE_KEY, false);
+        pendingStudyStatePayloadRef.current = null;
+        return true;
+      }
       const path = `users/${user.uid}/studyState/current`;
       try {
         await raceWithFirestoreQuotaPause(
           setDoc(doc(db, `users/${user.uid}/studyState`, 'current'), {
-            userId: user.uid,
-            cutoff: INTERNAL_COMPAT_CUTOFF,
-            wrongMap: trimBoolMap(next.wrongMap, 1000),
-            favMap: trimBoolMap(next.favMap, 1000),
-            qStats: trimStatsMap(next.qStats, 1500),
-            deletedQMap: trimBoolMap(next.deletedQMap, 500),
-            readTopics: sanitizeReadTopicsMap(next.readTopics),
-            topicTouches: serializeTopicTouchMap(next.topicTouches),
-            driveTemarioIndex: sanitizeDriveTemarioIndex(next.driveTemarioIndex),
-            printableSimCounter: sanitizePrintableSimCounter(next.printableSimCounter),
+            ...payload,
             updatedAt: serverTimestamp(),
           })
         );
+        lastSyncedStudyStateSigRef.current = sig;
+        pendingStudyStatePayloadRef.current = null;
         dirtyStudyStateRef.current = false;
         saveBoolFlag(DIRTY_STUDY_STATE_KEY, false);
         clearFirestoreSyncError();
@@ -603,8 +634,44 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         return false;
       }
     },
-    [user]
+    [user, buildStudyStateCloudPayload]
   );
+
+  const schedulePersistStudyState = useCallback(
+    (next: StudyStateData) => {
+      pendingStudyStatePayloadRef.current = next;
+      if (!user || isFirestoreQuotaPaused()) return;
+      if (studyStateSaveTimerRef.current !== null) {
+        window.clearTimeout(studyStateSaveTimerRef.current);
+      }
+      studyStateSaveTimerRef.current = window.setTimeout(() => {
+        studyStateSaveTimerRef.current = null;
+        const latest = pendingStudyStatePayloadRef.current;
+        if (latest) {
+          void persistStudyStateNow(latest);
+        }
+      }, STUDY_STATE_DEBOUNCE_MS);
+    },
+    [user, persistStudyStateNow]
+  );
+
+  useEffect(() => {
+    const flushPending = () => {
+      if (studyStateSaveTimerRef.current !== null) {
+        window.clearTimeout(studyStateSaveTimerRef.current);
+        studyStateSaveTimerRef.current = null;
+      }
+      const latest = pendingStudyStatePayloadRef.current;
+      if (latest && user && !isFirestoreQuotaPaused()) {
+        void persistStudyStateNow(latest);
+      }
+    };
+    window.addEventListener('pagehide', flushPending);
+    return () => {
+      window.removeEventListener('pagehide', flushPending);
+      flushPending();
+    };
+  }, [user, persistStudyStateNow]);
 
   const uploadHistoryToFirestore = useCallback(
     async (uid: string, records: StudyHistoryRecord[]): Promise<boolean> => {
@@ -669,6 +736,9 @@ export function useStudyStore(user: User | null, authReady: boolean) {
           ),
         };
         saveBackupPrintableSimCounter(next.printableSimCounter ?? 0);
+        lastSyncedStudyStateSigRef.current = JSON.stringify(
+          buildStudyStateCloudPayload(user.uid, next)
+        );
         studyStateRef.current = next;
         setStudyState(next);
       },
@@ -679,7 +749,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
     const hPath = `users/${user.uid}/studyHistory`;
     const unsubHistory = onSnapshot(
-      query(collection(db, hPath), where('userId', '==', user.uid), limit(250)),
+      query(collection(db, hPath), where('userId', '==', user.uid), limit(120)),
       (snap) => {
         if (snap.metadata.hasPendingWrites) return;
         if (snap.metadata.fromCache && snap.empty) return;
@@ -735,14 +805,18 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     const hPath = `users/${user.uid}/studyHistory`;
 
     try {
-      if (dirtyStudyStateRef.current) {
-        const statePushed = await persistStudyState(studyStateRef.current);
+      if (dirtyStudyStateRef.current || pendingStudyStatePayloadRef.current) {
+        if (studyStateSaveTimerRef.current !== null) {
+          window.clearTimeout(studyStateSaveTimerRef.current);
+          studyStateSaveTimerRef.current = null;
+        }
+        const statePushed = await persistStudyStateNow(studyStateRef.current);
         if (!statePushed) return { ok: false, errorMessage: 'No se pudo guardar el estado de estudio.' };
       }
 
       const [stateSnap, hSnap] = await Promise.all([
         getDoc(doc(db, `users/${user.uid}/studyState`, 'current')),
-        getDocs(query(collection(db, hPath), where('userId', '==', user.uid), limit(250))),
+        getDocs(query(collection(db, hPath), where('userId', '==', user.uid), limit(120))),
       ]);
 
       if (stateSnap.exists()) {
@@ -805,7 +879,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       const alert = reportFirestoreError(error, OperationType.GET, statePath);
       return { ok: false, errorMessage: alert.message };
     }
-  }, [user, persistStudyState, uploadHistoryToFirestore]);
+  }, [user, persistStudyStateNow, uploadHistoryToFirestore]);
 
   const mutateStudyState = useCallback(
     (updater: (prev: StudyStateData) => StudyStateData) => {
@@ -814,9 +888,9 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       dirtyStudyStateRef.current = true;
       saveBoolFlag(DIRTY_STUDY_STATE_KEY, true);
       setStudyState(next);
-      void persistStudyState(next);
+      schedulePersistStudyState(next);
     },
-    [persistStudyState]
+    [schedulePersistStudyState]
   );
 
   // Embedded BASE_QUESTIONS is intentionally empty; active bank always honors excludedQuestionIds
@@ -1126,7 +1200,8 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         if (normalized) candidates.push(normalized);
       });
 
-      const { added, duplicates } = deduplicateQuestions(customQuestionsRef.current, candidates);
+      const { added: rawAdded, duplicates } = deduplicateQuestions(customQuestionsRef.current, candidates);
+      const { nextQuestions: added } = reclassifyQuestionBankLocally(rawAdded);
 
       if (added.length > 0) {
         customQuestionsRef.current = [...added, ...customQuestionsRef.current];
@@ -1145,10 +1220,11 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       sourceLabel = 'Importación'
     ): Promise<{ added: number; duplicates: number; skipped: number; restoredBackup: boolean }> => {
       const parsed = parseUniversalStudyImport(rawText, sourceLabel);
-      const { added, duplicates } = deduplicateQuestions(
+      const { added: rawAdded, duplicates } = deduplicateQuestions(
         customQuestionsRef.current,
         parsed.questions
       );
+      const { nextQuestions: added } = reclassifyQuestionBankLocally(rawAdded);
 
       if (added.length > 0) {
         customQuestionsRef.current = [...added, ...customQuestionsRef.current];
@@ -1359,16 +1435,20 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     async (
       updated: StudyQuestion
     ): Promise<{ ok: boolean; syncedToCloud: boolean; errorMessage?: string }> => {
-      if (!isValidStudyQuestionV2(updated)) {
+      const stamped: StudyQuestion = {
+        ...updated,
+        topicVerifiedVersion: updated.topicVerifiedVersion || CURRENT_TOPIC_AUDIT_VERSION,
+      };
+      if (!isValidStudyQuestionV2(stamped)) {
         return { ok: false, syncedToCloud: false, errorMessage: 'La pregunta no cumple el formato válido.' };
       }
 
-      const nextList = customQuestionsRef.current.map((q) => (q.id === updated.id ? updated : q));
-      const found = customQuestionsRef.current.some((q) => q.id === updated.id);
-      const finalList = found ? nextList : [updated, ...nextList];
+      const nextList = customQuestionsRef.current.map((q) => (q.id === stamped.id ? stamped : q));
+      const found = customQuestionsRef.current.some((q) => q.id === stamped.id);
+      const finalList = found ? nextList : [stamped, ...nextList];
       customQuestionsRef.current = finalList;
       setCustomQuestions(finalList);
-      await upsertCustomQuestionsInIdb([updated]);
+      await upsertCustomQuestionsInIdb([stamped]);
 
       return { ok: true, syncedToCloud: false };
     },
@@ -1391,9 +1471,67 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       const nextList = customQuestionsRef.current.map((existing) => updateMap.get(existing.id) ?? existing);
       customQuestionsRef.current = nextList;
       setCustomQuestions(nextList);
-      await saveCustomQuestionsToIdb(nextList);
+      await upsertCustomQuestionsInIdb(valid);
 
       return { ok: true, updatedCount: updateMap.size, syncedToCloud: false };
+    },
+    []
+  );
+
+  const reclassifyBankTopicsLocally = useCallback(
+    async (options?: {
+      forceAll?: boolean;
+    }): Promise<{
+      nextQuestions: StudyQuestion[];
+      movedCount: number;
+      locallyConfirmedCount: number;
+    }> => {
+      const res = reclassifyQuestionBankLocally(customQuestionsRef.current, options);
+      if (res.changedQuestions.length > 0) {
+        customQuestionsRef.current = res.nextQuestions;
+        setCustomQuestions(res.nextQuestions);
+        await upsertCustomQuestionsInIdb(res.changedQuestions);
+      }
+      const excluded = excludedQuestionIdsRef.current;
+      const activeList =
+        excluded.size === 0
+          ? res.nextQuestions
+          : res.nextQuestions.filter((q) => !excluded.has(q.id));
+      return {
+        nextQuestions: activeList,
+        movedCount: res.movedCount,
+        locallyConfirmedCount: res.locallyConfirmedCount,
+      };
+    },
+    []
+  );
+
+  const applyTopicVerificationUpdates = useCallback(
+    async (
+      updates: StudyQuestion[]
+    ): Promise<{ nextQuestions: StudyQuestion[]; updatedCount: number }> => {
+      const valid = updates.filter((q) => isValidStudyQuestionV2(q));
+      if (valid.length === 0) {
+        const excluded = excludedQuestionIdsRef.current;
+        const activeList =
+          excluded.size === 0
+            ? customQuestionsRef.current
+            : customQuestionsRef.current.filter((q) => !excluded.has(q.id));
+        return { nextQuestions: activeList, updatedCount: 0 };
+      }
+      const updateMap = new Map<string, StudyQuestion>();
+      for (const q of valid) {
+        updateMap.set(q.id, q);
+      }
+      const nextList = customQuestionsRef.current.map((existing) => updateMap.get(existing.id) ?? existing);
+      customQuestionsRef.current = nextList;
+      setCustomQuestions(nextList);
+      await upsertCustomQuestionsInIdb(valid);
+
+      const excluded = excludedQuestionIdsRef.current;
+      const activeList =
+        excluded.size === 0 ? nextList : nextList.filter((q) => !excluded.has(q.id));
+      return { nextQuestions: activeList, updatedCount: updateMap.size };
     },
     []
   );
@@ -1512,6 +1650,8 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     importUniversalText,
     updateSingleQuestion,
     batchUpdateQuestions,
+    reclassifyBankTopicsLocally,
+    applyTopicVerificationUpdates,
     excludeDefectiveQuestion,
     restoreExcludedQuestion,
     deleteQuestion,

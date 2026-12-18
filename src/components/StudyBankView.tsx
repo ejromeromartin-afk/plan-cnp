@@ -23,7 +23,6 @@ import {
 import { TEMARIO } from '../data/studyData';
 import type { AutoBankReauditController } from '../hooks/useAutoBankReaudit';
 import type { AddSingleQuestionInput } from '../hooks/useStudyStore';
-import { isFirestoreQuotaPaused } from '../lib/firebase';
 import {
   CURRENT_AUDIT_VERSION,
   type StudyQuestion,
@@ -83,6 +82,13 @@ interface StudyBankViewProps {
     updates: StudyQuestion[];
     deleteIds: string[];
   }) => Promise<ReauditCommitResult>;
+  onReclassifyBankTopicsLocally?: (options?: {
+    forceAll?: boolean;
+  }) => Promise<{
+    nextQuestions: StudyQuestion[];
+    movedCount: number;
+    locallyConfirmedCount: number;
+  }>;
   autoReaudit?: AutoBankReauditController;
   onExportBackup: () => void;
   onExportCustomBank: () => void;
@@ -109,6 +115,7 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
   onDeleteQuestion,
   onClearQuestionBank,
   onApplyBankReaudit,
+  onReclassifyBankTopicsLocally,
   autoReaudit,
   onExportBackup,
   onExportCustomBank,
@@ -529,14 +536,20 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
           </button>
         </div>
 
-        {/* Automatic background re-audit strip */}
+        {/* Automatic background re-audit + continuous 45-topic grouping strip */}
         {autoReaudit && allQuestions.length > 0 && (() => {
           const auditedCount = Math.max(0, allQuestions.length - pendingReauditCount);
           const pct = Math.min(100, Math.round((auditedCount / allQuestions.length) * 100));
-          const isUpToDate = pendingReauditCount === 0;
+          const topicPct = Math.min(
+            100,
+            Math.round((autoReaudit.topicVerifiedCount / allQuestions.length) * 100)
+          );
+          const isBoeUpToDate = pendingReauditCount === 0;
+          const isTopicsUpToDate = autoReaudit.topicPendingCount === 0;
+          const isFullyUpToDate = isBoeUpToDate && isTopicsUpToDate;
           const borderTone = autoReaudit.lastError
             ? 'border-amber-400/45 bg-amber-500/8'
-            : isUpToDate
+            : isFullyUpToDate
               ? 'border-emerald-400/35 bg-emerald-500/8'
               : autoReaudit.running
                 ? 'border-sky-400/45 bg-sky-500/10'
@@ -553,34 +566,56 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
                     <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
                   ) : autoReaudit.lastError ? (
                     <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                  ) : isUpToDate ? (
+                  ) : isFullyUpToDate ? (
                     <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                   ) : (
                     <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
                   )}
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-white leading-snug">
-                      {autoReaudit.running
-                        ? `Auto-auditoría BOE 2026 en segundo plano · ${auditedCount}/${allQuestions.length} (${pct}%)`
-                        : isUpToDate
-                          ? `Banco al día · ${auditedCount}/${allQuestions.length} auditadas ${CURRENT_AUDIT_VERSION}`
-                          : autoReaudit.lastError
-                            ? 'Auto-auditoría detenida temporalmente'
-                            : !autoReaudit.enabled
-                              ? `Auto-auditoría automática desactivada · ${pendingReauditCount} pendientes`
-                              : autoReaudit.paused
-                                ? `Auto-auditoría en pausa · ${pendingReauditCount} pendientes`
-                                : `Auto-auditoría automática activa · ${pendingReauditCount} pendientes`}
+                      {autoReaudit.topicRunning
+                        ? `Agrupando temas (1–45) en segundo plano · ${autoReaudit.topicVerifiedCount.toLocaleString('es-ES')}/${allQuestions.length.toLocaleString('es-ES')} (${topicPct}%)`
+                        : autoReaudit.running
+                          ? `Auto-auditoría BOE 2026 en segundo plano · ${auditedCount}/${allQuestions.length} (${pct}%)`
+                          : isFullyUpToDate
+                            ? `Banco al día · ${auditedCount.toLocaleString('es-ES')}/${allQuestions.length.toLocaleString('es-ES')} auditadas y agrupadas en sus 45 temas`
+                            : autoReaudit.lastError
+                              ? 'Comprobación automática detenida temporalmente'
+                              : !autoReaudit.enabled
+                                ? `Comprobación automática desactivada · ${autoReaudit.topicPendingCount.toLocaleString('es-ES')} temas por verificar`
+                                : autoReaudit.paused
+                                  ? `Comprobación en pausa · ${autoReaudit.topicPendingCount.toLocaleString('es-ES')} temas por verificar`
+                                  : `Agrupación continua por temas activa · ${autoReaudit.topicVerifiedCount.toLocaleString('es-ES')}/${allQuestions.length.toLocaleString('es-ES')} verificadas (${topicPct}%)`}
                     </p>
                     <p className="text-[11px] text-slate-400 leading-snug">
-                      {isUpToDate
-                        ? 'Las nuevas preguntas que importes sin sello 2026-v2 se revisarán y corregirán solas.'
-                        : 'Aplica claves corregidas, actualiza textos al BOE 2026 y elimina duplicadas/anulables en lotes de 15 mientras usas la app.'}
+                      {isFullyUpToDate
+                        ? 'Todas las preguntas están verificadas en su tema real (1–45) y guardadas en IndexedDB sin consumir cuota de Firebase.'
+                        : 'Comprueba cada pregunta contra el temario oficial (45 temas) en segundo plano y antes de iniciar cada test por tema — 100% offline en IndexedDB (0 escrituras en Firebase).'}
                     </p>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {onReclassifyBankTopicsLocally && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void onReclassifyBankTopicsLocally().then((res) => {
+                          onToast(
+                            res.movedCount > 0
+                              ? `Agrupación rápida: ${res.movedCount} preguntas reubicadas a su tema correcto (${res.locallyConfirmedCount} confirmadas).`
+                              : `Agrupación rápida completada (${res.locallyConfirmedCount} confirmadas). La verificación profunda sigue en segundo plano.`
+                          );
+                          autoReaudit.runNow();
+                        });
+                      }}
+                      data-testid="reclassify-topics-now-btn"
+                      className="min-h-[34px] px-3 rounded-lg bg-[#090e17] border border-sky-400/40 hover:border-sky-300 text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Wand2 className="w-3.5 h-3.5 text-sky-400" /> Reagrupar temas
+                    </button>
+                  )}
+
                   {autoReaudit.running ? (
                     <button
                       type="button"
@@ -591,7 +626,7 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
                       <Pause className="w-3.5 h-3.5" /> Pausar
                     </button>
                   ) : (
-                    !isUpToDate &&
+                    !isFullyUpToDate &&
                     (autoReaudit.paused || Boolean(autoReaudit.lastError) || !autoReaudit.enabled) && (
                       <button
                         type="button"
@@ -629,46 +664,43 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
                 </div>
               </div>
 
-              {(!isUpToDate || autoReaudit.totals.processed > 0) && (
+              {(!isFullyUpToDate || autoReaudit.totals.processed > 0 || autoReaudit.topicCheckedSession > 0) && (
                 <div className="space-y-1.5">
                   <div className="h-1.5 w-full rounded-full bg-[#172234] overflow-hidden">
                     <div
                       className={`h-full transition-all duration-300 ${
-                        isUpToDate ? 'bg-emerald-400' : 'bg-sky-400'
+                        isFullyUpToDate ? 'bg-emerald-400' : 'bg-sky-400'
                       }`}
-                      style={{ width: `${pct}%` }}
+                      style={{ width: `${isBoeUpToDate ? topicPct : pct}%` }}
                     />
                   </div>
 
-                  {autoReaudit.totals.processed > 0 && (
-                    <div
-                      data-testid="auto-reaudit-totals"
-                      className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-num text-slate-300"
-                    >
-                      <span>Revisadas: {autoReaudit.totals.processed}</span>
-                      <span className="text-amber-300">
-                        Claves corregidas: {autoReaudit.totals.keyFixed}
-                      </span>
-                      <span className="text-sky-300">
-                        Actualizadas BOE: {autoReaudit.totals.textUpdated}
-                      </span>
-                      <span className="text-rose-300">
-                        Eliminadas: {autoReaudit.totals.deleted}
-                      </span>
+                  <div
+                    data-testid="auto-reaudit-totals"
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-num text-slate-300"
+                  >
+                    <span className="text-sky-300">
+                      Temas verificados: {autoReaudit.topicVerifiedCount.toLocaleString('es-ES')}/
+                      {allQuestions.length.toLocaleString('es-ES')} ({topicPct}%)
+                    </span>
+                    {autoReaudit.topicMovedTotal > 0 && (
                       <span className="text-emerald-300">
-                        Válidas: {autoReaudit.totals.unchanged}
+                        Reubicadas de tema: {autoReaudit.topicMovedTotal}
                       </span>
-                    </div>
-                  )}
+                    )}
+                    {autoReaudit.totals.processed > 0 && (
+                      <>
+                        <span>BOE revisadas: {autoReaudit.totals.processed}</span>
+                        <span className="text-amber-300">
+                          Claves corregidas: {autoReaudit.totals.keyFixed}
+                        </span>
+                        <span className="text-rose-300">
+                          Eliminadas: {autoReaudit.totals.deleted}
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
-              )}
-
-              {autoReaudit.savedLocallyOnly && (
-                <p className="text-[11px] text-slate-400">
-                  {isFirestoreQuotaPaused()
-                    ? 'Cambios aplicados y guardados en este dispositivo; se subirán a Firebase cuando se reinicie la cuota diaria.'
-                    : 'Cambios aplicados y guardados en este dispositivo (inicia sesión con Google para sincronizarlos en la nube).'}
-                </p>
               )}
 
               {autoReaudit.lastError && (

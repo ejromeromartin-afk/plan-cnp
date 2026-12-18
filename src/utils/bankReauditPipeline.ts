@@ -1,5 +1,6 @@
 import {
   CURRENT_AUDIT_VERSION,
+  CURRENT_TOPIC_AUDIT_VERSION,
   type StudyQuestion,
   type StudyQuestionBlock,
   type StudyQuestionOption,
@@ -390,6 +391,7 @@ export function buildBankReauditItem(
           // Keep original wording untouched when SIN_CAMBIOS; fill feedback only if it was blank
           retroalimentacion: original.retroalimentacion.trim() ? original.retroalimentacion : cleanRetro,
           auditVersion: REAUDIT_VERSION,
+          topicVerifiedVersion: CURRENT_TOPIC_AUDIT_VERSION,
         }
       : {
           id: original.id,
@@ -402,6 +404,7 @@ export function buildBankReauditItem(
           actualizadaBOE: Boolean(audited.actualizadaBOE || original.actualizadaBOE),
           ...(cleanNota ? { notaActualizacion: cleanNota } : {}),
           auditVersion: REAUDIT_VERSION,
+          topicVerifiedVersion: CURRENT_TOPIC_AUDIT_VERSION,
           origen: original.origen,
           ts: original.ts,
         };
@@ -565,6 +568,7 @@ export function applyInlineEditToReauditItem(
       ? { notaActualizacion: normalizeImportTypography(patch.notaActualizacion).slice(0, 500) }
       : { notaActualizacion: undefined }),
     auditVersion: REAUDIT_VERSION,
+    topicVerifiedVersion: CURRENT_TOPIC_AUDIT_VERSION,
   };
 
   const claveDiff = finalIdx !== item.originalCorrectIndex;
@@ -665,6 +669,7 @@ export function buildReauditCommitPlan(
         origen: item.original.origen,
         ts: item.original.ts,
         auditVersion: REAUDIT_VERSION,
+        topicVerifiedVersion: CURRENT_TOPIC_AUDIT_VERSION,
       });
       updatedContentCount += 1;
       continue;
@@ -673,6 +678,7 @@ export function buildReauditCommitPlan(
     updates.push({
       ...item.original,
       auditVersion: REAUDIT_VERSION,
+      topicVerifiedVersion: item.original.topicVerifiedVersion || CURRENT_TOPIC_AUDIT_VERSION,
     });
     keptStampedCount += 1;
   }

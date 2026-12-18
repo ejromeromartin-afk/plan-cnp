@@ -28,6 +28,10 @@ import {
   normalizeStudyQuestionV2,
   shuffleQuestionOptionsSafe,
 } from './studyQuestionV2';
+import {
+  classifyQuestionTopicLocally,
+  isTopicVerified,
+} from './topicClassifier';
 
 export function getBlockForTema(tema: number): StudyBlockId {
   const n = Math.max(1, Math.min(45, Math.round(tema) || 1));
@@ -194,8 +198,30 @@ export function buildStudyQuizQuestions(
     label = `Preguntas No Vistas${driveSuffix}`;
   }
 
-  const shuffled = shuffleArray(pool);
-  const sliced = (config.count === 0 ? shuffled : shuffled.slice(0, config.count)).map((q) =>
+  let orderedPool: StudyQuestion[];
+  if (config.scope === 'temas' || config.scope === 'bloque') {
+    const verified: StudyQuestion[] = [];
+    const cleanUnverified: StudyQuestion[] = [];
+    const suspectUnverified: StudyQuestion[] = [];
+    for (const q of pool) {
+      if (isTopicVerified(q)) {
+        verified.push(q);
+      } else if (!classifyQuestionTopicLocally(q).isSuspectForCurrentTema) {
+        cleanUnverified.push(q);
+      } else {
+        suspectUnverified.push(q);
+      }
+    }
+    orderedPool = [
+      ...shuffleArray(verified),
+      ...shuffleArray(cleanUnverified),
+      ...shuffleArray(suspectUnverified),
+    ];
+  } else {
+    orderedPool = shuffleArray(pool);
+  }
+
+  const sliced = (config.count === 0 ? orderedPool : orderedPool.slice(0, config.count)).map((q) =>
     shuffleQuestionOptionsSafe(q)
   );
   return { questions: sliced, label };

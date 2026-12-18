@@ -116,6 +116,8 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
   const stateRef = useRef<NutritionStateData>(state);
   stateRef.current = state;
   const dirtyLocalRef = useRef<boolean>(loadNutritionDirty());
+  const lastSyncedSigRef = useRef<string | null>(null);
+  const cloudDebounceRef = useRef<number | null>(null);
 
   const applyCustomWeeklyMenu = useCallback((nextMenu: NutritionDayPlan[]) => {
     setCustomWeeklyMenu(nextMenu);
@@ -135,8 +137,6 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
     }
   }, []);
 
-  // Placeholder removed: updateMealOption & restoreMealOption now live below mutate() so they sync to Firestore + localStorage.
-
   // Local offline mirror
   useEffect(() => {
     try {
@@ -148,16 +148,27 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
 
   const persistToCloud = useCallback(
     async (nextState: NutritionStateData): Promise<boolean> => {
+      if (cloudDebounceRef.current !== null) {
+        window.clearTimeout(cloudDebounceRef.current);
+        cloudDebounceRef.current = null;
+      }
       if (!user || isFirestoreQuotaPaused()) return false;
       const path = `users/${user.uid}/nutritionState/current`;
       try {
         const clean = sanitizeNutritionStateForFirestore(nextState, user.uid);
+        const sig = JSON.stringify(clean);
+        if (lastSyncedSigRef.current === sig) {
+          dirtyLocalRef.current = false;
+          saveNutritionDirty(false);
+          return true;
+        }
         await raceWithFirestoreQuotaPause(
           setDoc(doc(db, `users/${user.uid}/nutritionState`, 'current'), {
             ...clean,
             updatedAt: serverTimestamp(),
           })
         );
+        lastSyncedSigRef.current = sig;
         dirtyLocalRef.current = false;
         saveNutritionDirty(false);
         clearFirestoreSyncError();
@@ -169,6 +180,34 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
     },
     [user]
   );
+
+  const scheduleCloudPersist = useCallback(() => {
+    if (cloudDebounceRef.current !== null) {
+      window.clearTimeout(cloudDebounceRef.current);
+    }
+    cloudDebounceRef.current = window.setTimeout(() => {
+      cloudDebounceRef.current = null;
+      void persistToCloud(stateRef.current);
+    }, 2500);
+  }, [persistToCloud]);
+
+  // Flush pending debounced nutrition writes on tab hide or unmount
+  useEffect(() => {
+    const flushIfDirty = () => {
+      if (cloudDebounceRef.current !== null) {
+        window.clearTimeout(cloudDebounceRef.current);
+        cloudDebounceRef.current = null;
+      }
+      if (dirtyLocalRef.current && user && !isFirestoreQuotaPaused()) {
+        void persistToCloud(stateRef.current);
+      }
+    };
+    window.addEventListener('pagehide', flushIfDirty);
+    return () => {
+      window.removeEventListener('pagehide', flushIfDirty);
+      flushIfDirty();
+    };
+  }, [user, persistToCloud]);
 
   // Real-time Firestore listener when signed in (read-only: never write inside onSnapshot)
   useEffect(() => {
@@ -195,6 +234,9 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
           customInventory: Array.isArray(data.customInventory) ? data.customInventory : [],
           scanHistory: Array.isArray(data.scanHistory) ? data.scanHistory : [],
         };
+        lastSyncedSigRef.current = JSON.stringify(
+          sanitizeNutritionStateForFirestore(next, user.uid)
+        );
         stateRef.current = next;
         setState(next);
       },
@@ -239,6 +281,9 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
           customInventory: Array.isArray(data.customInventory) ? data.customInventory : [],
           scanHistory: Array.isArray(data.scanHistory) ? data.scanHistory : [],
         };
+        lastSyncedSigRef.current = JSON.stringify(
+          sanitizeNutritionStateForFirestore(next, user.uid)
+        );
         stateRef.current = next;
         setState(next);
       }
@@ -256,9 +301,9 @@ export function useNutritionStore(user: User | null, authReady: boolean) {
       dirtyLocalRef.current = true;
       saveNutritionDirty(true);
       setState(next);
-      void persistToCloud(next);
+      scheduleCloudPersist();
     },
-    [persistToCloud]
+    [scheduleCloudPersist]
   );
 
   const updateMealOption = useCallback(

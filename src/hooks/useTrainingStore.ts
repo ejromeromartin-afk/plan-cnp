@@ -297,6 +297,15 @@ export function useTrainingStore() {
   // Seed initial CNP data on first cloud sign-in if user has no cloud logs yet
   const ensureInitialCloudSeed = useCallback(async (u: User) => {
     if (seededRef.current === u.uid || isFirestoreQuotaPaused()) return;
+    const SEED_SENTINEL_KEY = 'plan_cnp_cloud_seeded_uid_v1';
+    try {
+      if (window.localStorage.getItem(SEED_SENTINEL_KEY) === u.uid) {
+        seededRef.current = u.uid;
+        return;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
     seededRef.current = u.uid;
 
     const logsPath = `users/${u.uid}/workoutLogs`;
@@ -343,6 +352,13 @@ export function useTrainingStore() {
         }
 
         await raceWithFirestoreQuotaPause(batch.commit());
+      }
+      if (!existingSnap.metadata.fromCache) {
+        try {
+          window.localStorage.setItem(SEED_SENTINEL_KEY, u.uid);
+        } catch {
+          // Ignore storage quota errors
+        }
       }
     } catch (error) {
       const alert = reportFirestoreError(error, OperationType.WRITE, logsPath);
@@ -453,7 +469,7 @@ export function useTrainingStore() {
     );
 
     const unsubLogs = onSnapshot(
-      query(collection(db, logsPath), where('userId', '==', user.uid), limit(250)),
+      query(collection(db, logsPath), where('userId', '==', user.uid), limit(120)),
       (snap) => {
         if (snap.metadata.hasPendingWrites) return;
         const remoteLogs: WorkoutLog[] = snap.docs
@@ -486,7 +502,7 @@ export function useTrainingStore() {
     );
 
     const unsubStrength = onSnapshot(
-      query(collection(db, strengthPath), where('userId', '==', user.uid), limit(150)),
+      query(collection(db, strengthPath), where('userId', '==', user.uid), limit(80)),
       (snap) => {
         if (snap.metadata.hasPendingWrites) return;
         if (snap.metadata.fromCache && snap.empty) return;
@@ -504,7 +520,7 @@ export function useTrainingStore() {
     );
 
     const unsubWeights = onSnapshot(
-      query(collection(db, weightsPath), where('userId', '==', user.uid), limit(250)),
+      query(collection(db, weightsPath), where('userId', '==', user.uid), limit(120)),
       (snap) => {
         if (snap.metadata.hasPendingWrites) return;
         const remoteWeights: BodyWeightEntry[] = snap.docs
@@ -623,7 +639,7 @@ export function useTrainingStore() {
       unsubRunPlans();
       unsubWeeklyTrainingPlan();
     };
-  }, [authReady, user, ensureInitialCloudSeed, uploadPendingLogs, uploadPendingWeights]);
+  }, [authReady, user]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /**
    * Forces a true Cloud Firestore server pull (`getDocFromServer` + `getDocsFromServer`)
@@ -654,9 +670,9 @@ export function useTrainingStore() {
       const [profileSnap, logsSnap, strengthSnap, weightsSnap, spSnap, rpSnap, weeklyPlanSnap] =
         await Promise.all([
           getDoc(doc(db, `users/${user.uid}/profile`, 'athlete')),
-          getDocs(query(collection(db, logsPath), where('userId', '==', user.uid), limit(250))),
-          getDocs(query(collection(db, strengthPath), where('userId', '==', user.uid), limit(150))),
-          getDocs(query(collection(db, weightsPath), where('userId', '==', user.uid), limit(250))),
+          getDocs(query(collection(db, logsPath), where('userId', '==', user.uid), limit(120))),
+          getDocs(query(collection(db, strengthPath), where('userId', '==', user.uid), limit(80))),
+          getDocs(query(collection(db, weightsPath), where('userId', '==', user.uid), limit(120))),
           getDocs(query(collection(db, strengthPlansPath), where('userId', '==', user.uid), limit(10))),
           getDocs(query(collection(db, runPlansPath), where('userId', '==', user.uid), limit(10))),
           getDoc(doc(db, `users/${user.uid}/weeklyTrainingPlan`, 'current')).catch(

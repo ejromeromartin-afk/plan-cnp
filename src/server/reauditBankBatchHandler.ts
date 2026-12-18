@@ -26,11 +26,14 @@ import {
   enforceDependentOptionRule,
   normalizeStudyBlock,
 } from '../utils/studyQuestionV2.ts';
+import { TEMARIO } from '../data/studyData.ts';
 import {
   MISSING_GEMINI_KEY_ERROR_CODE,
   MISSING_GEMINI_KEY_USER_MESSAGE,
   resolveServerGeminiApiKey,
 } from './geminiServerEnv.ts';
+
+const COMPACT_TEMARIO_INDEX = TEMARIO.map((t) => `T${t.num}: ${t.titulo}`).join(' | ');
 
 interface InputBankQuestion {
   id: string;
@@ -181,7 +184,10 @@ function buildReauditPrompt(chunk: InputBankQuestion[]): string {
     '3) CLAVE_CORREGIDA: si exactamente 1 opción cumple el enunciado y NO coincide con storedCorrecta, marca claveCorregida=true, pon correcta en el índice real (0, 1 o 2) y explica el error en motivoCambioClave + retroalimentacion.',
     '4) ACTUALIZADA: si el enunciado o alguna opción tiene una errata grave o normativa/dato desfasado en 2026 (y tiene arreglo directo), marca textoActualizado=true, ofrece la redacción corregida en enunciado/opcionA/opcionB/opcionC y explica qué cambió en motivoActualizacion (pon actualizadaBOE=true solo si hubo actualización normativa BOE 2026). Si NO necesita cambios de redacción (textoActualizado=false), deja enunciado, opcionA, opcionB y opcionC como cadena vacía "" para ahorrar tokens.',
     '5) PROTECCIÓN ABSOLUTA DE ORTOGRAFÍA/GRAMÁTICA: si la pregunta evalúa ortografía, acentuación, grafía, tildes o léxico (ej. "correctamente escrita", "incorrectamente escrita", "error ortográfico", "acentuada", "palabra llana", Temas 36–37), PROHIBIDO corregir faltas intencionadas que forman parte del ejercicio (deja textoActualizado=false).',
-    '6) Sé CONCISO (1-2 frases máximo en analisisOpciones y retroalimentacion) y devuelve exactamente un objeto por cada "id" de entrada sin omitir ninguno.',
+    '6) COMPROBACIÓN OBLIGATORIA DE TEMA (1–45): muchas preguntas de simulacros vienen mal etiquetadas (p. ej. preguntas de Código Civil T1, LECrim T21, TREBEP T6 o DGP T8 metidas por error en T10). Comprueba SIEMPRE el tema real según los 45 temas oficiales y devuelve el número correcto en "tema" (1..45 para TEORIA, null para INGLES/PSICOTECNICOS). Si cambias el tema, indícalo brevemente en notaActualizacion.',
+    '7) Sé CONCISO (1-2 frases máximo en analisisOpciones y retroalimentacion) y devuelve exactamente un objeto por cada "id" de entrada sin omitir ninguno.',
+    '',
+    `ÍNDICE OFICIAL 45 TEMAS CNP: ${COMPACT_TEMARIO_INDEX}`,
     '',
     'LOTE DE PREGUNTAS EXISTENTES A RE-AUDITAR (JSON):',
     JSON.stringify(

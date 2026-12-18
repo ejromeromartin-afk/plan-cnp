@@ -1249,6 +1249,64 @@ export function serializePagesToJson(pages: PdfAnnotationsByPage): string {
   return serializeAnnotationsPayload(pages);
 }
 
+/**
+ * Cloud Firestore payload cap for strokes-only sync (64 KiB).
+ * Base64 inserted images stay strictly in local IndexedDB so PDF annotation saves
+ * never consume excessive Firestore write units or document bandwidth.
+ */
+export const CLOUD_STROKES_MAX_JSON_LENGTH = 64_000;
+
+/**
+ * Serializes ONLY vector strokes (zero base64 images) strictly bounded to `maxLength`
+ * (default 64 KiB) for ultra-lightweight Firestore synchronization.
+ */
+export function serializeStrokesOnlyForCloud(
+  pages: PdfAnnotationsByPage,
+  maxLength = CLOUD_STROKES_MAX_JSON_LENGTH
+): string {
+  const cleanPages = sanitizePagesMap(pages);
+  let json = JSON.stringify(cleanPages);
+  if (json.length <= maxLength) {
+    return json;
+  }
+
+  // First fallback: halve intermediate points on strokes with > 4 points
+  const thinned: PdfAnnotationsByPage = {};
+  for (const [pageKey, strokes] of Object.entries(cleanPages)) {
+    thinned[pageKey] = strokes.map((s) => {
+      if (s.points.length <= 4) return s;
+      const kept = s.points.filter(
+        (_, idx) => idx === 0 || idx === s.points.length - 1 || idx % 2 === 0
+      );
+      return { ...s, points: kept };
+    });
+  }
+  json = JSON.stringify(thinned);
+  if (json.length <= maxLength) {
+    return json;
+  }
+
+  // Second fallback: trim oldest strokes across pages until under cap
+  const pageKeys = Object.keys(thinned);
+  while (json.length > maxLength && pageKeys.length > 0) {
+    let trimmedAny = false;
+    for (const k of pageKeys) {
+      if (thinned[k] && thinned[k].length > 1) {
+        thinned[k] = thinned[k].slice(1);
+        trimmedAny = true;
+      } else if (thinned[k] && thinned[k].length === 1) {
+        delete thinned[k];
+        trimmedAny = true;
+      }
+      if (trimmedAny) break;
+    }
+    if (!trimmedAny) break;
+    json = JSON.stringify(thinned);
+  }
+
+  return json.length <= maxLength ? json : '{}';
+}
+
 export interface CompressedPdfImageResult {
   dataUrl: string;
   naturalWidth: number;

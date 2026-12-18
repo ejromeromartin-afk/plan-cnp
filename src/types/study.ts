@@ -1,5 +1,6 @@
 export const STUDY_SCHEMA_VERSION = 2;
 export const CURRENT_AUDIT_VERSION = '2026-v2';
+export const CURRENT_TOPIC_AUDIT_VERSION = 'topics-2026-v1';
 
 export type StudyBlockId = 'A' | 'B' | 'C';
 
@@ -34,6 +35,7 @@ export interface StudyQuestion {
   actualizadaBOE: boolean;
   notaActualizacion?: string;
   auditVersion?: string;
+  topicVerifiedVersion?: string;
   origen: string;
   fuente?: string;
   ref?: string;
