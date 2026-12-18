@@ -278,46 +278,157 @@ export function computeZoomedScrollPosition(params: {
   };
 }
 
+export interface PageZoomAnchor {
+  pageNumber: number;
+  normX: number;
+  normY: number;
+  focalX: number;
+  focalY: number;
+}
+
+/**
+ * Computes exact scrollLeft/scrollTop after a zoom layout commit so a specific normalized point
+ * `(normX, normY)` on a PDF page stays visually pinned to `(focalX, focalY)` in the viewport.
+ * Unlike ratio-based scroll scaling, this eliminates BOTH horizontal centering snaps (100% -> 125%+)
+ * and cumulative vertical drift caused by non-scaling inter-page gaps and page labels.
+ */
+export function computePageAnchoredScrollPosition(params: {
+  pageOffsetLeftInScroll: number;
+  pageOffsetTopInScroll: number;
+  pageWidth: number;
+  pageHeight: number;
+  normX: number;
+  normY: number;
+  focalX: number;
+  focalY: number;
+  maxScrollLeft?: number;
+  maxScrollTop?: number;
+}): { scrollLeft: number; scrollTop: number } {
+  const {
+    pageOffsetLeftInScroll,
+    pageOffsetTopInScroll,
+    pageWidth,
+    pageHeight,
+    normX,
+    normY,
+    focalX,
+    focalY,
+    maxScrollLeft,
+    maxScrollTop,
+  } = params;
+
+  if (
+    !Number.isFinite(pageOffsetLeftInScroll) ||
+    !Number.isFinite(pageOffsetTopInScroll) ||
+    !Number.isFinite(pageWidth) ||
+    !Number.isFinite(pageHeight) ||
+    pageWidth <= 0 ||
+    pageHeight <= 0
+  ) {
+    return { scrollLeft: 0, scrollTop: 0 };
+  }
+
+  const rawLeft = pageOffsetLeftInScroll + normX * pageWidth - focalX;
+  const rawTop = pageOffsetTopInScroll + normY * pageHeight - focalY;
+
+  const clampedLeft =
+    typeof maxScrollLeft === 'number' && Number.isFinite(maxScrollLeft)
+      ? Math.max(0, Math.min(Math.max(0, maxScrollLeft), rawLeft))
+      : Math.max(0, rawLeft);
+  const clampedTop =
+    typeof maxScrollTop === 'number' && Number.isFinite(maxScrollTop)
+      ? Math.max(0, Math.min(Math.max(0, maxScrollTop), rawTop))
+      : Math.max(0, rawTop);
+
+  return {
+    scrollLeft: Math.round(clampedLeft),
+    scrollTop: Math.round(clampedTop),
+  };
+}
+
+/**
+ * Detects large-area palm/wrist contact footprints reported by tablet digitizers
+ * (Android Chrome / Honor Pad / iPadOS) so resting hands never drag the PDF page.
+ */
+export function isLikelyPalmContact(
+  contactWidth?: number,
+  contactHeight?: number,
+  thresholdPx = 28
+): boolean {
+  const w = typeof contactWidth === 'number' && Number.isFinite(contactWidth) ? contactWidth : 0;
+  const h = typeof contactHeight === 'number' && Number.isFinite(contactHeight) ? contactHeight : 0;
+  return w >= thresholdPx || h >= thresholdPx;
+}
+
 export interface PalmRejectionTracker {
-  onPenDown: (penId: number) => void;
-  onPenUp: (penId: number) => void;
-  onTouchDown: (touchId: number) => boolean;
+  onPenDown: (penId: number, nowMs?: number) => void;
+  onPenUp: (penId: number, nowMs?: number) => void;
+  onPenHover: (nowMs?: number) => void;
+  onTouchDown: (touchId: number, nowMs?: number) => boolean;
   onTouchUp: (touchId: number) => void;
   isPenActive: () => boolean;
-  isTouchAllowedForNavigation: (touchId: number) => boolean;
+  isInPenCooldown: (nowMs?: number) => boolean;
+  isTouchAllowedForNavigation: (touchId: number, nowMs?: number) => boolean;
   reset: () => void;
 }
+
+export const DEFAULT_POST_PEN_COOLDOWN_MS = 450;
 
 /**
  * Hardware-grade palm rejection state machine:
  * - While a stylus (`pen`) is down, ALL existing and new `touch` pointers are marked as palms
- *   and blocked from scrolling/zooming until they lift.
- * - If a palm lands BEFORE the stylus, the instant the stylus touches down that touch ID is
- *   promoted to an ignored palm so writing never fights with palm scrolling.
- * - Lifting the stylus immediately allows any FRESH finger touch to scroll or pinch-zoom with 0ms lag.
+ *   and blocked from scrolling/zooming until they physically lift.
+ * - Stylus proximity/hover (`onPenHover`) and recent stylus lift (`onPenUp`) maintain a short
+ *   post-pen cooldown (default 450ms) so resting palms shifting between letters NEVER scroll the page.
+ * - Once the cooldown elapses, any fresh finger touch immediately navigates or pinch-zooms smoothly.
  */
-export function createPalmRejectionTracker(): PalmRejectionTracker {
+export function createPalmRejectionTracker(options?: {
+  postPenCooldownMs?: number;
+}): PalmRejectionTracker {
+  const cooldownMs =
+    typeof options?.postPenCooldownMs === 'number' && Number.isFinite(options.postPenCooldownMs)
+      ? Math.max(0, options.postPenCooldownMs)
+      : DEFAULT_POST_PEN_COOLDOWN_MS;
+
   let activePenId: number | null = null;
+  let lastPenActivityMs = -Infinity;
   const activeTouchIds = new Set<number>();
   const ignoredPalmIds = new Set<number>();
 
+  const getNow = (nowMs?: number) =>
+    typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+
+  const isCooldownActive = (now: number) =>
+    cooldownMs > 0 && lastPenActivityMs > -Infinity && now - lastPenActivityMs < cooldownMs;
+
   return {
-    onPenDown(penId: number) {
+    onPenDown(penId: number, nowMs?: number) {
       activePenId = penId;
+      lastPenActivityMs = getNow(nowMs);
       for (const tid of activeTouchIds) {
         ignoredPalmIds.add(tid);
       }
       activeTouchIds.clear();
     },
 
-    onPenUp(penId: number) {
+    onPenUp(penId: number, nowMs?: number) {
+      lastPenActivityMs = getNow(nowMs);
       if (activePenId === penId) {
         activePenId = null;
       }
     },
 
-    onTouchDown(touchId: number): boolean {
-      if (activePenId !== null) {
+    onPenHover(nowMs?: number) {
+      lastPenActivityMs = getNow(nowMs);
+      for (const tid of activeTouchIds) {
+        ignoredPalmIds.add(tid);
+      }
+      activeTouchIds.clear();
+    },
+
+    onTouchDown(touchId: number, nowMs?: number): boolean {
+      const now = getNow(nowMs);
+      if (activePenId !== null || isCooldownActive(now)) {
         ignoredPalmIds.add(touchId);
         return false;
       }
@@ -335,12 +446,18 @@ export function createPalmRejectionTracker(): PalmRejectionTracker {
       return activePenId !== null;
     },
 
-    isTouchAllowedForNavigation(touchId: number): boolean {
-      return activePenId === null && !ignoredPalmIds.has(touchId);
+    isInPenCooldown(nowMs?: number): boolean {
+      return activePenId !== null || isCooldownActive(getNow(nowMs));
+    },
+
+    isTouchAllowedForNavigation(touchId: number, nowMs?: number): boolean {
+      const now = getNow(nowMs);
+      return activePenId === null && !isCooldownActive(now) && !ignoredPalmIds.has(touchId);
     },
 
     reset() {
       activePenId = null;
+      lastPenActivityMs = -Infinity;
       activeTouchIds.clear();
       ignoredPalmIds.clear();
     },

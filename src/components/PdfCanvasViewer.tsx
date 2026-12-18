@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   ChevronLeft,
@@ -8,9 +8,11 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Hand,
   Highlighter,
   ImagePlus,
   Loader2,
+  Lock,
   Minus,
   Move,
   Palette,
@@ -20,6 +22,7 @@ import {
   Redo2,
   Trash2,
   Undo2,
+  Unlock,
   X,
   ZoomIn,
   ZoomOut,
@@ -63,13 +66,15 @@ import {
   PDF_MAX_ZOOM,
   PDF_MIN_ZOOM,
   computeClampedPinchZoom,
+  computePageAnchoredScrollPosition,
   computePinchGeometry,
   computeSafeCanvasBackingScale,
   computeViewportTileRect,
-  computeZoomedScrollPosition,
   createPalmRejectionTracker,
+  isLikelyPalmContact,
   shouldUpdateViewportTile,
   stepPdfZoom,
+  type PageZoomAnchor,
   type PalmRejectionTracker,
   type TouchPoint,
   type ViewportTileRect,
@@ -82,6 +87,9 @@ import {
 } from './PdfImageAnnotationsLayer';
 
 const ZOOM_MENU_PRESETS = [1, 1.5, 2.5, 4, 6, 8] as const;
+const EMPTY_STROKES: PdfAnnotationStroke[] = [];
+const EMPTY_IMAGES: PdfAnnotationImage[] = [];
+const PAN_DEADZONE_PX = 10;
 
 interface PdfCanvasViewerProps {
   pdfBytes: Uint8Array;
@@ -97,9 +105,11 @@ interface PdfPageCanvasProps {
   containerWidth: number;
   zoom: number;
   maxPageWidth: number;
+  defaultPageRatio: number;
   strokes: PdfAnnotationStroke[];
   images: PdfAnnotationImage[];
   isAnnotating: boolean;
+  allowTouchDrawing: boolean;
   activeTool: AnnotationTool;
   activeColor: string;
   activeWidth: number;
@@ -124,469 +134,494 @@ interface PdfPageCanvasProps {
   onBecomeVisible: (pageNumber: number) => void;
 }
 
-const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
-  pdfDoc,
-  pageNumber,
-  containerWidth,
-  zoom,
-  maxPageWidth,
-  strokes,
-  images,
-  isAnnotating,
-  activeTool,
-  activeColor,
-  activeWidth,
-  activeOpacity,
-  showAnnotations,
-  isManagingImages,
-  selectedImageId,
-  scrollContainerRef,
-  palmTracker,
-  onAddStroke,
-  onReplaceStrokes,
-  onEraseStrokes,
-  onSelectImage,
-  onDoneEditingImages,
-  onUpdateImage,
-  onRemoveImage,
-  onInteractPage,
-  onBecomeVisible,
-}) => {
-  const wrapperRef = useRef<HTMLDivElement | null>(null);
-  const pageBoxRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const detailCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const baseCssScaleRef = useRef<number>(1);
-  const [inView, setInView] = useState(pageNumber <= 2);
-  const [rendered, setRendered] = useState(false);
-  const [pageRatio, setPageRatio] = useState(1.414);
-  const [renderedSize, setRenderedSize] = useState<{ width: number; height: number }>({
-    width: 0,
-    height: 0,
-  });
-  const [activeImageDraft, setActiveImageDraft] = useState<ActiveImageDraft | null>(null);
-  const [detailTile, setDetailTile] = useState<ViewportTileRect | null>(null);
-  const detailTileRef = useRef<ViewportTileRect | null>(null);
-  detailTileRef.current = detailTile;
-  const [committedDetailState, setCommittedDetailState] = useState<{
-    tile: ViewportTileRect;
-    scale: number;
-  } | null>(null);
+const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
+  ({
+    pdfDoc,
+    pageNumber,
+    containerWidth,
+    zoom,
+    maxPageWidth,
+    defaultPageRatio,
+    strokes,
+    images,
+    isAnnotating,
+    allowTouchDrawing,
+    activeTool,
+    activeColor,
+    activeWidth,
+    activeOpacity,
+    showAnnotations,
+    isManagingImages,
+    selectedImageId,
+    scrollContainerRef,
+    palmTracker,
+    onAddStroke,
+    onReplaceStrokes,
+    onEraseStrokes,
+    onSelectImage,
+    onDoneEditingImages,
+    onUpdateImage,
+    onRemoveImage,
+    onInteractPage,
+    onBecomeVisible,
+  }) => {
+    const wrapperRef = useRef<HTMLDivElement | null>(null);
+    const pageBoxRef = useRef<HTMLDivElement | null>(null);
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const detailCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const baseCssScaleRef = useRef<number>(1);
+    const [inView, setInView] = useState(pageNumber <= 2);
+    const [rendered, setRendered] = useState(false);
+    const [measuredRatio, setMeasuredRatio] = useState<number | null>(null);
+    const [activeImageDraft, setActiveImageDraft] = useState<ActiveImageDraft | null>(null);
+    const [detailTile, setDetailTile] = useState<ViewportTileRect | null>(null);
+    const detailTileRef = useRef<ViewportTileRect | null>(null);
+    detailTileRef.current = detailTile;
+    const [committedDetailState, setCommittedDetailState] = useState<{
+      tile: ViewportTileRect;
+      scale: number;
+      zoomKey: number;
+    } | null>(null);
 
-  useEffect(() => {
-    const el = wrapperRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') {
-      setInView(true);
-      return;
-    }
+    // Deterministic synchronous CSS dimensions derived directly from zoom & aspect ratio:
+    // Eliminates async layout races where page heights change AFTER zoom scroll anchoring!
+    const pageRatio = measuredRatio ?? defaultPageRatio;
+    const basePageWidth = Math.max(240, Math.min(Math.max(240, containerWidth - 20), maxPageWidth));
+    const displayWidth = Math.max(240, Math.floor(basePageWidth * zoom));
+    const displayHeight = Math.max(240, Math.floor(displayWidth * pageRatio));
 
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setInView(true);
-            if (entry.intersectionRatio >= 0.25) {
-              onBecomeVisible(pageNumber);
+    useEffect(() => {
+      const el = wrapperRef.current;
+      if (!el || typeof IntersectionObserver === 'undefined') {
+        setInView(true);
+        return;
+      }
+
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              setInView(true);
+              if (entry.intersectionRatio >= 0.25) {
+                onBecomeVisible(pageNumber);
+              }
             }
           }
-        }
-      },
-      { rootMargin: '420px 0px', threshold: [0.01, 0.25, 0.6] }
-    );
+        },
+        { rootMargin: '420px 0px', threshold: [0.01, 0.25, 0.6] }
+      );
 
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [pageNumber, onBecomeVisible]);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }, [pageNumber, onBecomeVisible]);
 
-  // Base full-page PDF render (supersampled 2x–2.5x at normal zoom, safely capped at deep zoom)
-  useEffect(() => {
-    if (!inView || containerWidth <= 0) return;
+    // Base full-page PDF render (canvas CSS stretches synchronously via w-full h-full while
+    // crisp backing pixels render smoothly behind it without shifting layout!)
+    useEffect(() => {
+      if (!inView || containerWidth <= 0) return;
 
-    let cancelled = false;
-    let renderTask: RenderTask | null = null;
+      let cancelled = false;
+      let renderTask: RenderTask | null = null;
 
-    const renderPage = async () => {
-      try {
-        const page = await pdfDoc.getPage(pageNumber);
-        if (cancelled) return;
-
-        const baseViewport = page.getViewport({ scale: 1 });
-        setPageRatio(baseViewport.height / Math.max(1, baseViewport.width));
-
-        const targetCssWidth = Math.max(240, Math.min(containerWidth - 20, maxPageWidth)) * zoom;
-        const cssScale = targetCssWidth / Math.max(1, baseViewport.width);
-        baseCssScaleRef.current = cssScale;
-
-        const rawOutputScale = Math.max(2, Math.min(window.devicePixelRatio || 1, 2.5));
-        const viewport = page.getViewport({ scale: cssScale });
-        const outputScale = computeSafeCanvasBackingScale(
-          viewport.width,
-          viewport.height,
-          rawOutputScale
-        );
-        const canvas = canvasRef.current;
-        if (!canvas || cancelled) return;
-
-        const context = canvas.getContext('2d');
-        if (!context) return;
-
-        const cssWidth = Math.floor(viewport.width);
-        const cssHeight = Math.floor(viewport.height);
-
-        canvas.width = Math.max(1, Math.floor(viewport.width * outputScale));
-        canvas.height = Math.max(1, Math.floor(viewport.height * outputScale));
-        canvas.style.width = `${cssWidth}px`;
-        canvas.style.height = `${cssHeight}px`;
-
-        setRenderedSize({ width: cssWidth, height: cssHeight });
-
-        const transform =
-          outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : undefined;
-
-        renderTask = page.render({
-          canvasContext: context,
-          viewport,
-          transform,
-          canvas,
-        });
-
-        await renderTask.promise;
-        if (!cancelled) {
-          setRendered(true);
-        }
-      } catch (err: unknown) {
-        const name = (err as { name?: string })?.name;
-        if (name !== 'RenderingCancelledException' && !cancelled) {
-          // Ignore transient cancellations on fast zoom/scroll
-        }
-      }
-    };
-
-    void renderPage();
-
-    return () => {
-      cancelled = true;
-      if (renderTask) {
+      const renderPage = async () => {
         try {
-          renderTask.cancel();
-        } catch {
-          // Ignore
+          const page = await pdfDoc.getPage(pageNumber);
+          if (cancelled) return;
+
+          const baseViewport = page.getViewport({ scale: 1 });
+          const exactRatio = baseViewport.height / Math.max(1, baseViewport.width);
+          if (Math.abs(exactRatio - pageRatio) > 0.002) {
+            setMeasuredRatio(exactRatio);
+          }
+
+          const cssScale = displayWidth / Math.max(1, baseViewport.width);
+          baseCssScaleRef.current = cssScale;
+
+          const rawOutputScale = Math.max(2, Math.min(window.devicePixelRatio || 1, 2.5));
+          const viewport = page.getViewport({ scale: cssScale });
+          const outputScale = computeSafeCanvasBackingScale(
+            viewport.width,
+            viewport.height,
+            rawOutputScale
+          );
+          const canvas = canvasRef.current;
+          if (!canvas || cancelled) return;
+
+          const context = canvas.getContext('2d');
+          if (!context) return;
+
+          const pixelW = Math.max(1, Math.floor(viewport.width * outputScale));
+          const pixelH = Math.max(1, Math.floor(viewport.height * outputScale));
+
+          // Render to an offscreen canvas when already rendered so zooming never flashes a blank white page
+          const targetCanvas = rendered ? document.createElement('canvas') : canvas;
+          targetCanvas.width = pixelW;
+          targetCanvas.height = pixelH;
+          const targetCtx = targetCanvas.getContext('2d');
+          if (!targetCtx) return;
+
+          const transform =
+            outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : undefined;
+
+          renderTask = page.render({
+            canvasContext: targetCtx,
+            viewport,
+            transform,
+            canvas: targetCanvas,
+          });
+
+          await renderTask.promise;
+          if (cancelled) return;
+
+          if (targetCanvas !== canvas) {
+            canvas.width = pixelW;
+            canvas.height = pixelH;
+            context.setTransform(1, 0, 0, 1, 0, 0);
+            context.clearRect(0, 0, pixelW, pixelH);
+            context.drawImage(targetCanvas, 0, 0);
+          }
+
+          setRendered(true);
+        } catch (err: unknown) {
+          const name = (err as { name?: string })?.name;
+          if (name !== 'RenderingCancelledException' && !cancelled) {
+            // Ignore transient cancellations on fast zoom/scroll
+          }
         }
-      }
-    };
-  }, [pdfDoc, pageNumber, containerWidth, zoom, maxPageWidth, inView]);
-
-  // Determine whether deep zoom needs a Retina PDF detail tile over the visible viewport
-  const desiredDetailDpr = Math.max(
-    2,
-    Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 2, 2.5)
-  );
-  const needsDetailTile =
-    rendered &&
-    renderedSize.width > 0 &&
-    renderedSize.height > 0 &&
-    computeSafeCanvasBackingScale(renderedSize.width, renderedSize.height, desiredDetailDpr) <
-      desiredDetailDpr - 0.08;
-
-  const refreshDetailTile = useCallback(
-    (force: boolean) => {
-      if (!needsDetailTile) {
-        if (detailTileRef.current !== null) {
-          detailTileRef.current = null;
-          setDetailTile(null);
-          setCommittedDetailState(null);
-        }
-        return;
-      }
-
-      const pageBox = pageBoxRef.current;
-      const scrollEl = scrollContainerRef.current;
-      if (!pageBox || !scrollEl) return;
-
-      const pRect = pageBox.getBoundingClientRect();
-      const cRect = scrollEl.getBoundingClientRect();
-      const vis = {
-        visibleLeft: cRect.left - pRect.left,
-        visibleTop: cRect.top - pRect.top,
-        visibleWidth: cRect.width,
-        visibleHeight: cRect.height,
       };
 
-      if (
-        !force &&
-        !shouldUpdateViewportTile({
-          currentTile: detailTileRef.current,
-          pageWidth: renderedSize.width,
-          pageHeight: renderedSize.height,
-          ...vis,
-          edgeBufferPx: 100,
-        })
-      ) {
-        return;
-      }
+      void renderPage();
 
-      const nextTile = computeViewportTileRect({
-        pageWidth: renderedSize.width,
-        pageHeight: renderedSize.height,
-        ...vis,
-        desiredDpr: desiredDetailDpr,
-        marginPx: 260,
-      });
+      return () => {
+        cancelled = true;
+        if (renderTask) {
+          try {
+            renderTask.cancel();
+          } catch {
+            // Ignore
+          }
+        }
+      };
+    }, [pdfDoc, pageNumber, containerWidth, displayWidth, inView, pageRatio]);
 
-      const prev = detailTileRef.current;
-      if (
-        (!prev && !nextTile) ||
-        (prev &&
-          nextTile &&
-          prev.x === nextTile.x &&
-          prev.y === nextTile.y &&
-          prev.width === nextTile.width &&
-          prev.height === nextTile.height)
-      ) {
-        return;
-      }
-
-      detailTileRef.current = nextTile;
-      setDetailTile(nextTile);
-    },
-    [desiredDetailDpr, needsDetailTile, renderedSize.height, renderedSize.width, scrollContainerRef]
-  );
-
-  // Sync Retina PDF detail tile on zoom/size change and scroll
-  useEffect(() => {
-    if (!needsDetailTile) {
-      detailTileRef.current = null;
-      setDetailTile(null);
-      setCommittedDetailState(null);
-      return;
-    }
-
-    refreshDetailTile(true);
-    const raf1 = requestAnimationFrame(() => refreshDetailTile(true));
-    const raf2 = requestAnimationFrame(() =>
-      requestAnimationFrame(() => refreshDetailTile(false))
+    // Determine whether deep zoom needs a Retina PDF detail tile over the visible viewport
+    const desiredDetailDpr = Math.max(
+      2,
+      Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 2, 2.5)
     );
+    const needsDetailTile =
+      rendered &&
+      displayWidth > 0 &&
+      displayHeight > 0 &&
+      computeSafeCanvasBackingScale(displayWidth, displayHeight, desiredDetailDpr) <
+        desiredDetailDpr - 0.08;
 
-    const scrollEl = scrollContainerRef.current;
-    let scrollTimer: number | null = null;
-    const onScrollOrResize = () => {
-      if (scrollTimer !== null) window.clearTimeout(scrollTimer);
-      scrollTimer = window.setTimeout(() => {
-        scrollTimer = null;
-        refreshDetailTile(false);
-      }, 45);
-    };
+    const refreshDetailTile = useCallback(
+      (force: boolean) => {
+        if (!needsDetailTile) {
+          if (detailTileRef.current !== null) {
+            detailTileRef.current = null;
+            setDetailTile(null);
+            setCommittedDetailState(null);
+          }
+          return;
+        }
 
-    scrollEl?.addEventListener('scroll', onScrollOrResize, { passive: true });
-    window.addEventListener('resize', onScrollOrResize, { passive: true });
+        const pageBox = pageBoxRef.current;
+        const scrollEl = scrollContainerRef.current;
+        if (!pageBox || !scrollEl) return;
 
-    return () => {
-      cancelAnimationFrame(raf1);
-      cancelAnimationFrame(raf2);
-      if (scrollTimer !== null) window.clearTimeout(scrollTimer);
-      scrollEl?.removeEventListener('scroll', onScrollOrResize);
-      window.removeEventListener('resize', onScrollOrResize);
-    };
-  }, [needsDetailTile, refreshDetailTile, scrollContainerRef, zoom]);
+        const pRect = pageBox.getBoundingClientRect();
+        const cRect = scrollEl.getBoundingClientRect();
+        const vis = {
+          visibleLeft: cRect.left - pRect.left,
+          visibleTop: cRect.top - pRect.top,
+          visibleWidth: cRect.width,
+          visibleHeight: cRect.height,
+        };
 
-  // Render crisp 2x–2.5x Retina PDF detail tile into an offscreen buffer and swap atomically
-  useEffect(() => {
-    if (!needsDetailTile || !detailTile || detailTile.isFullPage) return;
+        if (
+          !force &&
+          !shouldUpdateViewportTile({
+            currentTile: detailTileRef.current,
+            pageWidth: displayWidth,
+            pageHeight: displayHeight,
+            ...vis,
+            edgeBufferPx: 100,
+          })
+        ) {
+          return;
+        }
 
-    let cancelled = false;
-    let renderTask: RenderTask | null = null;
-
-    const renderDetailTile = async () => {
-      try {
-        const page = await pdfDoc.getPage(pageNumber);
-        if (cancelled) return;
-
-        const cssScale = baseCssScaleRef.current;
-        const viewport = page.getViewport({ scale: cssScale });
-        const tileScale = computeSafeCanvasBackingScale(
-          detailTile.width,
-          detailTile.height,
-          desiredDetailDpr
-        );
-
-        const offscreen = document.createElement('canvas');
-        offscreen.width = Math.max(1, Math.round(detailTile.width * tileScale));
-        offscreen.height = Math.max(1, Math.round(detailTile.height * tileScale));
-        const offCtx = offscreen.getContext('2d');
-        if (!offCtx) return;
-
-        offCtx.fillStyle = '#ffffff';
-        offCtx.fillRect(0, 0, offscreen.width, offscreen.height);
-
-        renderTask = page.render({
-          canvasContext: offCtx,
-          viewport,
-          transform: [
-            tileScale,
-            0,
-            0,
-            tileScale,
-            -detailTile.x * tileScale,
-            -detailTile.y * tileScale,
-          ],
-          canvas: offscreen,
+        const nextTile = computeViewportTileRect({
+          pageWidth: displayWidth,
+          pageHeight: displayHeight,
+          ...vis,
+          desiredDpr: desiredDetailDpr,
+          marginPx: 260,
         });
 
-        await renderTask.promise;
-        if (cancelled) return;
-
-        const targetCanvas = detailCanvasRef.current;
-        if (!targetCanvas) return;
-        targetCanvas.width = offscreen.width;
-        targetCanvas.height = offscreen.height;
-        const targetCtx = targetCanvas.getContext('2d');
-        if (!targetCtx) return;
-        targetCtx.setTransform(1, 0, 0, 1, 0, 0);
-        targetCtx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
-        targetCtx.drawImage(offscreen, 0, 0);
-
-        setCommittedDetailState({ tile: detailTile, scale: tileScale });
-      } catch (err: unknown) {
-        const name = (err as { name?: string })?.name;
-        if (name !== 'RenderingCancelledException' && !cancelled) {
-          // Ignore transient cancellations during fast scroll/zoom
+        const prev = detailTileRef.current;
+        if (
+          (!prev && !nextTile) ||
+          (prev &&
+            nextTile &&
+            prev.x === nextTile.x &&
+            prev.y === nextTile.y &&
+            prev.width === nextTile.width &&
+            prev.height === nextTile.height)
+        ) {
+          return;
         }
+
+        detailTileRef.current = nextTile;
+        setDetailTile(nextTile);
+      },
+      [desiredDetailDpr, displayHeight, displayWidth, needsDetailTile, scrollContainerRef]
+    );
+
+    // Sync Retina PDF detail tile on zoom/size change and scroll
+    useEffect(() => {
+      if (!needsDetailTile) {
+        detailTileRef.current = null;
+        setDetailTile(null);
+        setCommittedDetailState(null);
+        return;
       }
-    };
 
-    void renderDetailTile();
+      refreshDetailTile(true);
+      const raf1 = requestAnimationFrame(() => refreshDetailTile(true));
+      const raf2 = requestAnimationFrame(() =>
+        requestAnimationFrame(() => refreshDetailTile(false))
+      );
 
-    return () => {
-      cancelled = true;
-      if (renderTask) {
+      const scrollEl = scrollContainerRef.current;
+      let scrollTimer: number | null = null;
+      const onScrollOrResize = () => {
+        if (scrollTimer !== null) window.clearTimeout(scrollTimer);
+        scrollTimer = window.setTimeout(() => {
+          scrollTimer = null;
+          refreshDetailTile(false);
+        }, 45);
+      };
+
+      scrollEl?.addEventListener('scroll', onScrollOrResize, { passive: true });
+      window.addEventListener('resize', onScrollOrResize, { passive: true });
+
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+        if (scrollTimer !== null) window.clearTimeout(scrollTimer);
+        scrollEl?.removeEventListener('scroll', onScrollOrResize);
+        window.removeEventListener('resize', onScrollOrResize);
+      };
+    }, [needsDetailTile, refreshDetailTile, scrollContainerRef, zoom]);
+
+    // Render crisp 2x–2.5x Retina PDF detail tile into an offscreen buffer and swap atomically
+    useEffect(() => {
+      if (!needsDetailTile || !detailTile || detailTile.isFullPage) return;
+
+      let cancelled = false;
+      let renderTask: RenderTask | null = null;
+
+      const renderDetailTile = async () => {
         try {
-          renderTask.cancel();
-        } catch {
-          // Ignore
+          const page = await pdfDoc.getPage(pageNumber);
+          if (cancelled) return;
+
+          const baseViewport = page.getViewport({ scale: 1 });
+          const cssScale = displayWidth / Math.max(1, baseViewport.width);
+          baseCssScaleRef.current = cssScale;
+          const viewport = page.getViewport({ scale: cssScale });
+          const tileScale = computeSafeCanvasBackingScale(
+            detailTile.width,
+            detailTile.height,
+            desiredDetailDpr
+          );
+
+          const offscreen = document.createElement('canvas');
+          offscreen.width = Math.max(1, Math.round(detailTile.width * tileScale));
+          offscreen.height = Math.max(1, Math.round(detailTile.height * tileScale));
+          const offCtx = offscreen.getContext('2d');
+          if (!offCtx) return;
+
+          offCtx.fillStyle = '#ffffff';
+          offCtx.fillRect(0, 0, offscreen.width, offscreen.height);
+
+          renderTask = page.render({
+            canvasContext: offCtx,
+            viewport,
+            transform: [
+              tileScale,
+              0,
+              0,
+              tileScale,
+              -detailTile.x * tileScale,
+              -detailTile.y * tileScale,
+            ],
+            canvas: offscreen,
+          });
+
+          await renderTask.promise;
+          if (cancelled) return;
+
+          const targetCanvas = detailCanvasRef.current;
+          if (!targetCanvas) return;
+          targetCanvas.width = offscreen.width;
+          targetCanvas.height = offscreen.height;
+          const targetCtx = targetCanvas.getContext('2d');
+          if (!targetCtx) return;
+          targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+          targetCtx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+          targetCtx.drawImage(offscreen, 0, 0);
+
+          setCommittedDetailState({ tile: detailTile, scale: tileScale, zoomKey: zoom });
+        } catch (err: unknown) {
+          const name = (err as { name?: string })?.name;
+          if (name !== 'RenderingCancelledException' && !cancelled) {
+            // Ignore transient cancellations during fast scroll/zoom
+          }
         }
-      }
-    };
-  }, [desiredDetailDpr, detailTile, needsDetailTile, pageNumber, pdfDoc, renderedSize.width, renderedSize.height]);
+      };
 
-  const estimatedWidth = Math.max(240, Math.min(containerWidth - 20, maxPageWidth)) * zoom;
-  const estimatedHeight = Math.round(estimatedWidth * pageRatio);
+      void renderDetailTile();
 
-  return (
-    <div
-      ref={wrapperRef}
-      data-pdf-page={pageNumber}
-      className="mx-auto flex flex-col items-center"
-    >
+      return () => {
+        cancelled = true;
+        if (renderTask) {
+          try {
+            renderTask.cancel();
+          } catch {
+            // Ignore
+          }
+        }
+      };
+    }, [desiredDetailDpr, detailTile, displayWidth, needsDetailTile, pageNumber, pdfDoc, zoom]);
+
+    const detailMatchesZoom =
+      committedDetailState !== null && Math.abs(committedDetailState.zoomKey - zoom) < 0.001;
+
+    return (
       <div
-        ref={pageBoxRef}
-        className={`relative rounded-lg overflow-visible bg-white shadow-xl border border-[#223047] ${
-          isAnnotating ? 'touch-none' : '[touch-action:pan-x_pan-y_pinch-zoom]'
-        }`}
-        style={
-          rendered && renderedSize.width > 0 && renderedSize.height > 0
-            ? {
-                width: `${renderedSize.width}px`,
-                height: `${renderedSize.height}px`,
-                touchAction: isAnnotating ? 'none' : 'pan-x pan-y pinch-zoom',
-              }
-            : {
-                width: `${Math.floor(estimatedWidth)}px`,
-                minHeight: `${estimatedHeight}px`,
-                touchAction: isAnnotating ? 'none' : 'pan-x pan-y pinch-zoom',
-              }
-        }
+        ref={wrapperRef}
+        data-pdf-page={pageNumber}
+        className="mx-auto flex flex-col items-center"
       >
-        <div className="relative w-full h-full rounded-lg overflow-hidden">
-          <canvas
-            ref={canvasRef}
-            data-testid={`pdf-page-canvas-${pageNumber}`}
-            className="relative z-0 block bg-white"
-          />
-          {needsDetailTile && (
+        <div
+          ref={pageBoxRef}
+          data-pdf-page-box={pageNumber}
+          className={`relative rounded-lg overflow-visible bg-white shadow-xl border border-[#223047] ${
+            isAnnotating ? 'touch-none' : '[touch-action:pan-x_pan-y_pinch-zoom]'
+          }`}
+          style={{
+            width: `${displayWidth}px`,
+            height: `${displayHeight}px`,
+            touchAction: isAnnotating ? 'none' : 'pan-x pan-y pinch-zoom',
+          }}
+        >
+          <div className="relative w-full h-full rounded-lg overflow-hidden">
             <canvas
-              ref={detailCanvasRef}
-              data-testid={`pdf-page-detail-canvas-${pageNumber}`}
-              data-backing-scale={committedDetailState ? committedDetailState.scale.toFixed(2) : '0.00'}
-              style={
-                committedDetailState
-                  ? {
-                      left: `${committedDetailState.tile.x}px`,
-                      top: `${committedDetailState.tile.y}px`,
-                      width: `${committedDetailState.tile.width}px`,
-                      height: `${committedDetailState.tile.height}px`,
-                    }
-                  : { left: 0, top: 0, width: 0, height: 0 }
-              }
-              className={`absolute z-10 block pointer-events-none bg-white ${
-                committedDetailState ? 'opacity-100' : 'opacity-0'
-              }`}
+              ref={canvasRef}
+              data-testid={`pdf-page-canvas-${pageNumber}`}
+              className="relative z-0 block w-full h-full bg-white"
+            />
+            {needsDetailTile && (
+              <canvas
+                ref={detailCanvasRef}
+                data-testid={`pdf-page-detail-canvas-${pageNumber}`}
+                data-backing-scale={
+                  detailMatchesZoom && committedDetailState
+                    ? committedDetailState.scale.toFixed(2)
+                    : '0.00'
+                }
+                style={
+                  detailMatchesZoom && committedDetailState
+                    ? {
+                        left: `${committedDetailState.tile.x}px`,
+                        top: `${committedDetailState.tile.y}px`,
+                        width: `${committedDetailState.tile.width}px`,
+                        height: `${committedDetailState.tile.height}px`,
+                      }
+                    : { left: 0, top: 0, width: 0, height: 0 }
+                }
+                className={`absolute z-10 block pointer-events-none bg-white ${
+                  detailMatchesZoom ? 'opacity-100' : 'opacity-0'
+                }`}
+              />
+            )}
+            {displayWidth > 0 && displayHeight > 0 && (
+              <>
+                <PdfImageVisualLayer
+                  pageNumber={pageNumber}
+                  cssWidth={displayWidth}
+                  cssHeight={displayHeight}
+                  images={images}
+                  showAnnotations={showAnnotations}
+                  activeDraft={activeImageDraft}
+                />
+                <PdfAnnotationCanvasLayer
+                  pageNumber={pageNumber}
+                  cssWidth={displayWidth}
+                  cssHeight={displayHeight}
+                  strokes={strokes}
+                  isAnnotating={isAnnotating}
+                  allowTouchDrawing={allowTouchDrawing}
+                  activeTool={activeTool}
+                  activeColor={activeColor}
+                  activeWidth={activeWidth}
+                  activeOpacity={activeOpacity}
+                  showAnnotations={showAnnotations}
+                  scrollContainerRef={scrollContainerRef}
+                  palmTracker={palmTracker}
+                  onAddStroke={onAddStroke}
+                  onReplaceStrokes={onReplaceStrokes}
+                  onEraseStrokes={onEraseStrokes}
+                  onInteractPage={onInteractPage}
+                />
+              </>
+            )}
+            {!rendered && (
+              <div className="absolute inset-0 flex items-center justify-center bg-[#111927]/85 text-slate-300 text-xs gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                <span>Cargando página {pageNumber}...</span>
+              </div>
+            )}
+          </div>
+          {displayWidth > 0 && displayHeight > 0 && (
+            <PdfImageControlsLayer
+              pageNumber={pageNumber}
+              cssWidth={displayWidth}
+              cssHeight={displayHeight}
+              images={images}
+              isAnnotating={isAnnotating}
+              showAnnotations={showAnnotations}
+              isManagingImages={isManagingImages}
+              selectedImageId={selectedImageId}
+              activeDraft={activeImageDraft}
+              onDraftChange={setActiveImageDraft}
+              onSelectImage={onSelectImage}
+              onDoneEditing={onDoneEditingImages}
+              onUpdateImage={onUpdateImage}
+              onRemoveImage={onRemoveImage}
+              onInteractPage={onInteractPage}
             />
           )}
-          {rendered && renderedSize.width > 0 && renderedSize.height > 0 && (
-            <>
-              <PdfImageVisualLayer
-                pageNumber={pageNumber}
-                cssWidth={renderedSize.width}
-                cssHeight={renderedSize.height}
-                images={images}
-                showAnnotations={showAnnotations}
-                activeDraft={activeImageDraft}
-              />
-              <PdfAnnotationCanvasLayer
-                pageNumber={pageNumber}
-                cssWidth={renderedSize.width}
-                cssHeight={renderedSize.height}
-                strokes={strokes}
-                isAnnotating={isAnnotating}
-                activeTool={activeTool}
-                activeColor={activeColor}
-                activeWidth={activeWidth}
-                activeOpacity={activeOpacity}
-                showAnnotations={showAnnotations}
-                scrollContainerRef={scrollContainerRef}
-                palmTracker={palmTracker}
-                onAddStroke={onAddStroke}
-                onReplaceStrokes={onReplaceStrokes}
-                onEraseStrokes={onEraseStrokes}
-                onInteractPage={onInteractPage}
-              />
-            </>
-          )}
-          {!rendered && (
-            <div className="absolute inset-0 flex items-center justify-center bg-[#111927]/85 text-slate-300 text-xs gap-2">
-              <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-              <span>Cargando página {pageNumber}...</span>
-            </div>
-          )}
         </div>
-        {rendered && renderedSize.width > 0 && renderedSize.height > 0 && (
-          <PdfImageControlsLayer
-            pageNumber={pageNumber}
-            cssWidth={renderedSize.width}
-            cssHeight={renderedSize.height}
-            images={images}
-            isAnnotating={isAnnotating}
-            showAnnotations={showAnnotations}
-            isManagingImages={isManagingImages}
-            selectedImageId={selectedImageId}
-            activeDraft={activeImageDraft}
-            onDraftChange={setActiveImageDraft}
-            onSelectImage={onSelectImage}
-            onDoneEditing={onDoneEditingImages}
-            onUpdateImage={onUpdateImage}
-            onRemoveImage={onRemoveImage}
-            onInteractPage={onInteractPage}
-          />
-        )}
+        <span className="mt-1.5 text-[11px] font-mono-num text-slate-400">
+          Página {pageNumber}
+          {strokes.length > 0
+            ? ` · ${strokes.length} ${strokes.length === 1 ? 'marca' : 'marcas'}`
+            : ''}
+          {images.length > 0
+            ? ` · ${images.length} ${images.length === 1 ? 'imagen' : 'imágenes'}`
+            : ''}
+        </span>
       </div>
-      <span className="mt-1.5 text-[11px] font-mono-num text-slate-400">
-        Página {pageNumber}
-        {strokes.length > 0 ? ` · ${strokes.length} ${strokes.length === 1 ? 'marca' : 'marcas'}` : ''}
-        {images.length > 0 ? ` · ${images.length} ${images.length === 1 ? 'imagen' : 'imágenes'}` : ''}
-      </span>
-    </div>
-  );
-};
+    );
+  }
+);
+
+PdfPageCanvas.displayName = 'PdfPageCanvas';
 
 export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   pdfBytes,
@@ -600,7 +635,15 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const pagesContentRef = useRef<HTMLDivElement | null>(null);
   const palmTrackerRef = useRef<PalmRejectionTracker>(createPalmRejectionTracker());
   const touchPointsRef = useRef<Map<number, TouchPoint>>(new Map());
-  const panLastRef = useRef<{ id: number; x: number; y: number; time: number } | null>(null);
+  const panLastRef = useRef<{
+    id: number;
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    time: number;
+    engaged: boolean;
+  } | null>(null);
   const velocityRef = useRef<{ vx: number; vy: number }>({ vx: 0, vy: 0 });
   const inertiaRafRef = useRef<number | null>(null);
   const pinchStateRef = useRef<{
@@ -617,11 +660,14 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     focalY: number;
     contentOriginX: number;
     contentOriginY: number;
+    anchor: PageZoomAnchor | null;
   } | null>(null);
-  const pendingScrollRef = useRef<{ scrollLeft: number; scrollTop: number } | null>(null);
+  const pendingAnchorRef = useRef<PageZoomAnchor | null>(null);
+  const zoomSettlingUntilRef = useRef<number>(0);
 
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
+  const [defaultPageRatio, setDefaultPageRatio] = useState(1.414);
   const [currentPage, setCurrentPage] = useState(1);
   const [zoom, setZoom] = useState(1);
   const zoomRef = useRef(zoom);
@@ -634,6 +680,12 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   // Annotation toolbar state (automatic pen vs. touch/palm detection, persisted colors & adjustable tip widths)
   const initialPrefsRef = useRef(loadAnnotationToolPrefs());
   const [isAnnotating, setIsAnnotating] = useState(false);
+  const [isScrollLocked, setIsScrollLocked] = useState(false);
+  const isScrollLockedRef = useRef(isScrollLocked);
+  isScrollLockedRef.current = isScrollLocked;
+  const [allowTouchDrawing, setAllowTouchDrawing] = useState(false);
+  const allowTouchDrawingRef = useRef(allowTouchDrawing);
+  allowTouchDrawingRef.current = allowTouchDrawing;
   const [activeTool, setActiveTool] = useState<AnnotationTool>('highlighter');
   const [highlighterColor, setHighlighterColor] = useState<string>(
     initialPrefsRef.current.highlighterColor
@@ -710,6 +762,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   }, [currentPage, flushNow]);
 
   const handlePageVisible = useCallback((pageNum: number) => {
+    // Ignore transient IntersectionObserver events right while zoom is anchoring
+    if (performance.now() < zoomSettlingUntilRef.current) return;
     setCurrentPage((prev) => (prev !== pageNum ? pageNum : prev));
   }, []);
 
@@ -734,6 +788,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       if (next) {
         setShowAnnotations(true);
       } else {
+        setIsScrollLocked(false);
         setConfirmClearPage(null);
         setSelectedImageId(null);
         setIsManagingImages(false);
@@ -746,6 +801,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
   const exitToReadOnly = () => {
     setIsAnnotating(false);
+    setIsScrollLocked(false);
     setConfirmClearPage(null);
     setSelectedImageId(null);
     setIsManagingImages(false);
@@ -929,12 +985,23 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         loadingTask = pdfjsLib.getDocument({ data: dataCopy });
         return loadingTask.promise;
       })
-      .then((doc) => {
+      .then(async (doc) => {
         if (!doc) return;
         if (!active) {
           void loadingTask?.destroy().catch(() => {});
           return;
         }
+        try {
+          const firstPage = await doc.getPage(1);
+          const vp = firstPage.getViewport({ scale: 1 });
+          const ratio = vp.height / Math.max(1, vp.width);
+          if (active && Number.isFinite(ratio) && ratio > 0.3 && ratio < 4) {
+            setDefaultPageRatio(ratio);
+          }
+        } catch {
+          // Keep default A4 aspect ratio if first page probe fails
+        }
+        if (!active) return;
         loadedDoc = doc;
         setPdfDoc(doc);
         setNumPages(doc.numPages);
@@ -1017,49 +1084,117 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     }
   }, []);
 
-  // Apply focal-point scroll position immediately after a committed pinch zoom layout update
-  useEffect(() => {
-    const target = pendingScrollRef.current;
-    if (!target) return;
-    pendingScrollRef.current = null;
-    const rafId = requestAnimationFrame(() => {
+  const captureZoomAnchor = useCallback(
+    (focalX?: number, focalY?: number): PageZoomAnchor | null => {
       const container = scrollContainerRef.current;
-      if (!container) return;
-      container.scrollLeft = target.scrollLeft;
-      container.scrollTop = target.scrollTop;
-    });
-    return () => cancelAnimationFrame(rafId);
-  }, [zoom]);
+      if (!container) return null;
 
-  const applyZoomAnchored = useCallback((targetZoom: number, focalX?: number, focalY?: number) => {
-    const oldZoom = zoomRef.current;
-    const clamped = Number(
-      Math.max(PDF_MIN_ZOOM, Math.min(PDF_MAX_ZOOM, targetZoom)).toFixed(2)
-    );
-    if (Math.abs(clamped - oldZoom) < 0.005) return;
+      const cRect = container.getBoundingClientRect();
+      if (cRect.width <= 0 || cRect.height <= 0) return null;
+
+      const fx = typeof focalX === 'number' && Number.isFinite(focalX) ? focalX : cRect.width / 2;
+      const fy = typeof focalY === 'number' && Number.isFinite(focalY) ? focalY : cRect.height / 2;
+      const focalClientX = cRect.left + fx;
+      const focalClientY = cRect.top + fy;
+
+      const pageBoxes = container.querySelectorAll<HTMLElement>('[data-pdf-page-box]');
+      let bestEl: HTMLElement | null = null;
+      let bestDist = Infinity;
+
+      for (let i = 0; i < pageBoxes.length; i++) {
+        const el = pageBoxes[i];
+        const pRect = el.getBoundingClientRect();
+        if (pRect.width <= 0 || pRect.height <= 0) continue;
+        if (focalClientY >= pRect.top && focalClientY <= pRect.bottom) {
+          bestEl = el;
+          bestDist = 0;
+          break;
+        }
+        const dist =
+          focalClientY < pRect.top ? pRect.top - focalClientY : focalClientY - pRect.bottom;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestEl = el;
+        }
+      }
+
+      if (!bestEl) return null;
+      const pageNumber = Number(bestEl.getAttribute('data-pdf-page-box'));
+      if (!Number.isFinite(pageNumber) || pageNumber < 1) return null;
+
+      const pRect = bestEl.getBoundingClientRect();
+      const normX = Math.max(-0.5, Math.min(1.5, (focalClientX - pRect.left) / pRect.width));
+      const normY = Math.max(-0.5, Math.min(1.5, (focalClientY - pRect.top) / pRect.height));
+
+      return { pageNumber, normX, normY, focalX: fx, focalY: fy };
+    },
+    []
+  );
+
+  // Synchronously reposition scroll BEFORE browser paint right after zoom resizes page boxes!
+  // Guarantees 0.0px centering snap and 0.0px vertical drift on multi-page PDFs at 60%–800% zoom.
+  useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    if (!anchor) return;
+    pendingAnchorRef.current = null;
 
     const container = scrollContainerRef.current;
-    if (container) {
-      const fx = typeof focalX === 'number' ? focalX : container.clientWidth / 2;
-      const fy = typeof focalY === 'number' ? focalY : container.clientHeight / 2;
-      pendingScrollRef.current = computeZoomedScrollPosition({
-        oldScrollLeft: container.scrollLeft,
-        oldScrollTop: container.scrollTop,
-        focalX: fx,
-        focalY: fy,
-        oldZoom,
-        newZoom: clamped,
-      });
-    }
-    setZoom(clamped);
-  }, []);
+    if (!container) return;
+
+    const pageBox = container.querySelector<HTMLElement>(
+      `[data-pdf-page-box="${anchor.pageNumber}"]`
+    );
+    if (!pageBox) return;
+
+    const cRect = container.getBoundingClientRect();
+    const pRect = pageBox.getBoundingClientRect();
+    const pageOffsetLeftInScroll = container.scrollLeft + (pRect.left - cRect.left);
+    const pageOffsetTopInScroll = container.scrollTop + (pRect.top - cRect.top);
+
+    const nextPos = computePageAnchoredScrollPosition({
+      pageOffsetLeftInScroll,
+      pageOffsetTopInScroll,
+      pageWidth: pRect.width,
+      pageHeight: pRect.height,
+      normX: anchor.normX,
+      normY: anchor.normY,
+      focalX: anchor.focalX,
+      focalY: anchor.focalY,
+      maxScrollLeft: container.scrollWidth - container.clientWidth,
+      maxScrollTop: container.scrollHeight - container.clientHeight,
+    });
+
+    container.scrollLeft = nextPos.scrollLeft;
+    container.scrollTop = nextPos.scrollTop;
+  }, [zoom]);
+
+  const applyZoomAnchored = useCallback(
+    (targetZoom: number, focalX?: number, focalY?: number) => {
+      const oldZoom = zoomRef.current;
+      const clamped = Number(
+        Math.max(PDF_MIN_ZOOM, Math.min(PDF_MAX_ZOOM, targetZoom)).toFixed(2)
+      );
+      if (Math.abs(clamped - oldZoom) < 0.005) return;
+
+      stopInertia();
+      pendingAnchorRef.current = captureZoomAnchor(focalX, focalY);
+      zoomSettlingUntilRef.current = performance.now() + 300;
+      setZoom(clamped);
+    },
+    [captureZoomAnchor, stopInertia]
+  );
 
   // Desktop Ctrl+Wheel / trackpad pinch zoom up to 800% anchored at pointer position
+  // (plus wheel lock when user activates "Fijar página" while annotating)
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
 
     const handleWheel = (ev: WheelEvent) => {
+      if (isScrollLockedRef.current) {
+        ev.preventDefault();
+        return;
+      }
       if (!ev.ctrlKey && !ev.metaKey) return;
       ev.preventDefault();
       const rect = container.getBoundingClientRect();
@@ -1104,34 +1239,54 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         const finalZoom = Number(
           Math.max(PDF_MIN_ZOOM, Math.min(PDF_MAX_ZOOM, ps.lastZoom)).toFixed(2)
         );
-        const anchored = computeZoomedScrollPosition({
-          oldScrollLeft: Math.max(0, ps.startScrollLeft - ps.lastPanDx),
-          oldScrollTop: Math.max(0, ps.startScrollTop - ps.lastPanDy),
-          focalX: ps.focalX,
-          focalY: ps.focalY,
-          oldZoom: ps.startZoom,
-          newZoom: finalZoom,
-        });
+        const adjustedAnchor: PageZoomAnchor | null = ps.anchor
+          ? {
+              ...ps.anchor,
+              focalX: ps.anchor.focalX + ps.lastPanDx,
+              focalY: ps.anchor.focalY + ps.lastPanDy,
+            }
+          : null;
 
         if (Math.abs(finalZoom - zoomRef.current) >= 0.01) {
-          pendingScrollRef.current = anchored;
+          pendingAnchorRef.current = adjustedAnchor;
+          zoomSettlingUntilRef.current = performance.now() + 300;
           setZoom(finalZoom);
-        } else {
+        } else if (adjustedAnchor && scrollContainerRef.current) {
           const container = scrollContainerRef.current;
-          if (container) {
-            container.scrollLeft = anchored.scrollLeft;
-            container.scrollTop = anchored.scrollTop;
+          const pageBox = container.querySelector<HTMLElement>(
+            `[data-pdf-page-box="${adjustedAnchor.pageNumber}"]`
+          );
+          if (pageBox) {
+            const cRect = container.getBoundingClientRect();
+            const pRect = pageBox.getBoundingClientRect();
+            const pos = computePageAnchoredScrollPosition({
+              pageOffsetLeftInScroll: container.scrollLeft + (pRect.left - cRect.left),
+              pageOffsetTopInScroll: container.scrollTop + (pRect.top - cRect.top),
+              pageWidth: pRect.width,
+              pageHeight: pRect.height,
+              normX: adjustedAnchor.normX,
+              normY: adjustedAnchor.normY,
+              focalX: adjustedAnchor.focalX,
+              focalY: adjustedAnchor.focalY,
+              maxScrollLeft: container.scrollWidth - container.clientWidth,
+              maxScrollTop: container.scrollHeight - container.clientHeight,
+            });
+            container.scrollLeft = pos.scrollLeft;
+            container.scrollTop = pos.scrollTop;
           }
         }
 
         // Re-anchor remaining single finger so lifting one finger of a pinch never jumps scroll
-        if (touchPointsRef.current.size === 1) {
+        if (touchPointsRef.current.size === 1 && !allowTouchDrawingRef.current) {
           const remaining = Array.from(touchPointsRef.current.values())[0];
           panLastRef.current = {
             id: remaining.id,
+            startX: remaining.x,
+            startY: remaining.y,
             x: remaining.x,
             y: remaining.y,
             time: performance.now(),
+            engaged: false,
           };
           velocityRef.current = { vx: 0, vy: 0 };
         } else {
@@ -1144,25 +1299,37 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         const lastPan = panLastRef.current;
         panLastRef.current = null;
 
-        if (!cancelled && lastPan && performance.now() - lastPan.time < 100) {
+        if (
+          !cancelled &&
+          !isScrollLockedRef.current &&
+          !allowTouchDrawingRef.current &&
+          !palmTrackerRef.current.isInPenCooldown() &&
+          lastPan &&
+          lastPan.engaged &&
+          performance.now() - lastPan.time < 90
+        ) {
           const speed = Math.hypot(velocityRef.current.vx, velocityRef.current.vy);
-          if (speed > 0.8 && scrollContainerRef.current) {
-            const maxSpeed = 65;
+          if (speed > 1.2 && scrollContainerRef.current) {
+            const maxSpeed = 55;
             const clampRatio = speed > maxSpeed ? maxSpeed / speed : 1;
             let vx = velocityRef.current.vx * clampRatio;
             let vy = velocityRef.current.vy * clampRatio;
 
             const step = () => {
               const container = scrollContainerRef.current;
-              if (!container) {
+              if (
+                !container ||
+                isScrollLockedRef.current ||
+                palmTrackerRef.current.isInPenCooldown()
+              ) {
                 inertiaRafRef.current = null;
                 return;
               }
               container.scrollLeft += vx;
               container.scrollTop += vy;
-              vx *= 0.92;
-              vy *= 0.92;
-              if (Math.hypot(vx, vy) > 0.35) {
+              vx *= 0.91;
+              vy *= 0.91;
+              if (Math.hypot(vx, vy) > 0.4) {
                 inertiaRafRef.current = requestAnimationFrame(step);
               } else {
                 inertiaRafRef.current = null;
@@ -1194,7 +1361,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     };
   }, [endTouchPointer, stopInertia]);
 
-  // Reset transient gesture state when switching between annotating and read-only
+  // Reset transient gesture state when switching between annotating, lock, or touch-draw modes
   useEffect(() => {
     stopInertia();
     clearPinchPreview();
@@ -1202,7 +1369,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     pinchStateRef.current = null;
     panLastRef.current = null;
     palmTrackerRef.current.reset();
-  }, [isAnnotating, clearPinchPreview, stopInertia]);
+  }, [isAnnotating, isScrollLocked, allowTouchDrawing, clearPinchPreview, stopInertia]);
 
   const handleScrollContainerPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'pen') {
@@ -1218,8 +1385,20 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     }
   };
 
+  const handleScrollContainerPointerMoveCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'pen') {
+      // Stylus hovering or moving: immediately stop inertia and suppress resting palm contacts
+      stopInertia();
+      if (!palmTrackerRef.current.isPenActive()) {
+        palmTrackerRef.current.onPenHover();
+      }
+    }
+  };
+
   const handleScrollContainerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isAnnotating || e.pointerType !== 'touch') return;
+    if (isScrollLockedRef.current) return;
+    if (isLikelyPalmContact(e.width, e.height)) return;
 
     stopInertia();
     if (!palmTrackerRef.current.onTouchDown(e.pointerId)) {
@@ -1233,11 +1412,20 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     });
 
     if (touchPointsRef.current.size === 1) {
+      // When "Dedo" touch-drawing is ON, 1-finger touch draws on the canvas (2 fingers pan & pinch-zoom!)
+      if (allowTouchDrawingRef.current) {
+        panLastRef.current = null;
+        velocityRef.current = { vx: 0, vy: 0 };
+        return;
+      }
       panLastRef.current = {
         id: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
         x: e.clientX,
         y: e.clientY,
         time: performance.now(),
+        engaged: false,
       };
       velocityRef.current = { vx: 0, vy: 0 };
       return;
@@ -1269,12 +1457,15 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         focalY,
         contentOriginX: container.scrollLeft + focalX,
         contentOriginY: container.scrollTop + focalY,
+        anchor: captureZoomAnchor(focalX, focalY),
       };
     }
   };
 
   const handleScrollContainerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isAnnotating || e.pointerType !== 'touch') return;
+    if (isScrollLockedRef.current) return;
+    if (isLikelyPalmContact(e.width, e.height)) return;
     if (!palmTrackerRef.current.isTouchAllowedForNavigation(e.pointerId)) return;
     if (!touchPointsRef.current.has(e.pointerId)) return;
 
@@ -1314,10 +1505,26 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       return;
     }
 
-    if (touchPointsRef.current.size === 1 && !pinchStateRef.current) {
+    if (
+      touchPointsRef.current.size === 1 &&
+      !pinchStateRef.current &&
+      !allowTouchDrawingRef.current
+    ) {
       const last = panLastRef.current;
       const now = performance.now();
       if (last && last.id === e.pointerId) {
+        if (!last.engaged) {
+          const totalDist = Math.hypot(e.clientX - last.startX, e.clientY - last.startY);
+          if (totalDist < PAN_DEADZONE_PX) {
+            return;
+          }
+          last.engaged = true;
+          last.x = e.clientX;
+          last.y = e.clientY;
+          last.time = now;
+          return;
+        }
+
         const dx = e.clientX - last.x;
         const dy = e.clientY - last.y;
         const dt = Math.max(1, now - last.time);
@@ -1330,13 +1537,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           vx: velocityRef.current.vx * 0.45 + -dx * frameScale * 0.55,
           vy: velocityRef.current.vy * 0.45 + -dy * frameScale * 0.55,
         };
+        last.x = e.clientX;
+        last.y = e.clientY;
+        last.time = now;
       }
-      panLastRef.current = {
-        id: e.pointerId,
-        x: e.clientX,
-        y: e.clientY,
-        time: now,
-      };
     }
   };
 
@@ -1628,8 +1832,60 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               )}
             </div>
 
-            {/* Right controls: Read-only + Per-page Undo / Redo / Visibility / Clear */}
+            {/* Right controls: Page Lock + Touch Draw + Read-only + Per-page Undo / Redo / Visibility / Clear */}
             <div className="inline-flex flex-wrap items-center gap-1 ml-auto">
+              <button
+                type="button"
+                onClick={() => setIsScrollLocked((v) => !v)}
+                aria-pressed={isScrollLocked}
+                aria-label={
+                  isScrollLocked
+                    ? 'Desbloquear desplazamiento de la página'
+                    : 'Fijar página para escribir sin que se mueva'
+                }
+                title={
+                  isScrollLocked
+                    ? 'Página fija (pulsa para volver a desplazar con el dedo)'
+                    : 'Fijar página para que no se mueva ni se descoloque al escribir'
+                }
+                data-testid="pdf-lock-scroll-btn"
+                className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
+                  isScrollLocked
+                    ? 'bg-emerald-400 border-emerald-300 text-slate-950'
+                    : 'bg-[#111927] border-[#223047] text-slate-200 hover:border-emerald-400/60 hover:text-white'
+                }`}
+              >
+                {isScrollLocked ? (
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Unlock className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{isScrollLocked ? 'Fija' : 'Fijar'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAllowTouchDrawing((v) => !v)}
+                aria-pressed={allowTouchDrawing}
+                aria-label={
+                  allowTouchDrawing
+                    ? 'Volver a modo solo lápiz (palma bloqueada)'
+                    : 'Permitir escribir o subrayar también con el dedo'
+                }
+                title={
+                  allowTouchDrawing
+                    ? 'Dedo activado (1 dedo escribe, 2 dedos mueven/zoom)'
+                    : 'Solo lápiz (el dedo mueve la página; activa si usas lápiz pasivo o dedo)'
+                }
+                data-testid="pdf-touch-draw-btn"
+                className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
+                  allowTouchDrawing
+                    ? 'bg-sky-400/25 border-sky-400 text-sky-200'
+                    : 'bg-[#111927] border-[#223047] text-slate-300 hover:text-white'
+                }`}
+              >
+                <Hand className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">{allowTouchDrawing ? 'Dedo sí' : 'Solo lápiz'}</span>
+              </button>
               <button
                 type="button"
                 onClick={exitToReadOnly}
@@ -2150,7 +2406,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       <div
         ref={scrollContainerRef}
         data-testid="pdf-scroll-container"
+        data-scroll-locked={isScrollLocked ? 'true' : 'false'}
         onPointerDownCapture={handleScrollContainerPointerDownCapture}
+        onPointerMoveCapture={handleScrollContainerPointerMoveCapture}
         onPointerDown={handleScrollContainerPointerDown}
         onPointerMove={handleScrollContainerPointerMove}
         onPointerUp={handleScrollContainerPointerUp}
@@ -2234,9 +2492,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 containerWidth={containerWidth}
                 zoom={zoom}
                 maxPageWidth={maxPageWidth}
-                strokes={annotationsByPage[String(pageNum)] ?? []}
-                images={imagesByPage[String(pageNum)] ?? []}
+                defaultPageRatio={defaultPageRatio}
+                strokes={annotationsByPage[String(pageNum)] ?? EMPTY_STROKES}
+                images={imagesByPage[String(pageNum)] ?? EMPTY_IMAGES}
                 isAnnotating={isAnnotating}
+                allowTouchDrawing={allowTouchDrawing}
                 activeTool={activeTool}
                 activeColor={activeColor}
                 activeWidth={activeWidth}

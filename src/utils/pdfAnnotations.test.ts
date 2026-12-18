@@ -122,6 +122,19 @@ test('shouldAcceptPointerForDrawing automatically separates pen, touch (palm/scr
     shouldAcceptPointerForDrawing('pen', true, { hasActivePenStroke: true }),
     false
   );
+
+  // Optional finger / passive-stylus drawing mode accepts single touch unless a pen stroke is active
+  assert.equal(
+    shouldAcceptPointerForDrawing('touch', true, { allowTouchDrawing: true }),
+    true
+  );
+  assert.equal(
+    shouldAcceptPointerForDrawing('touch', true, {
+      allowTouchDrawing: true,
+      hasActivePenStroke: true,
+    }),
+    false
+  );
 });
 
 test('computeModulatedStrokeWidth supports ultra-fine micro tips and smooth pressure curves', () => {

@@ -113,6 +113,26 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
   const dirtyRef = useRef<boolean>(Boolean(readLocalCache(docId)?.dirty));
   const lastSyncedJsonRef = useRef<string | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
+  const localCacheTimerRef = useRef<number | null>(null);
+
+  const flushLocalCacheNow = useCallback(
+    (
+      overridePages?: PdfAnnotationsByPage,
+      overrideImages?: PdfAnnotationImagesByPage
+    ) => {
+      if (localCacheTimerRef.current !== null) {
+        window.clearTimeout(localCacheTimerRef.current);
+        localCacheTimerRef.current = null;
+      }
+      const activeDocId = docIdRef.current;
+      const currentPages = overridePages ?? pagesRef.current;
+      const currentImages = overrideImages ?? imagesRef.current;
+      const pagesJson = serializeAnnotationsPayload(currentPages, currentImages);
+      writeLocalCache(activeDocId, pagesJson, dirtyRef.current);
+      return pagesJson;
+    },
+    []
+  );
 
   // Subscribe to Firebase Auth state
   useEffect(() => {
@@ -124,6 +144,10 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
 
   // Reload local cache when switching to a different PDF document
   useEffect(() => {
+    if (localCacheTimerRef.current !== null) {
+      window.clearTimeout(localCacheTimerRef.current);
+      localCacheTimerRef.current = null;
+    }
     const cached = readLocalCache(docId);
     const parsed = cached ? parseAnnotationsPayload(cached.pagesJson) : { pages: {}, images: {} };
     setPages(parsed.pages);
@@ -145,6 +169,10 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
+      if (localCacheTimerRef.current !== null) {
+        window.clearTimeout(localCacheTimerRef.current);
+        localCacheTimerRef.current = null;
+      }
 
       const activeUser = userRef.current || auth.currentUser;
       const activeDocId = docIdRef.current;
@@ -157,7 +185,7 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
         return;
       }
 
-      // Always persist locally immediately
+      // Always persist locally immediately when flushing
       writeLocalCache(activeDocId, pagesJson, true);
 
       if (!activeUser || isFirestoreQuotaPaused()) {
@@ -192,11 +220,18 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
   );
 
   const scheduleDebouncedSave = useCallback(
-    (nextPages: PdfAnnotationsByPage, nextImages: PdfAnnotationImagesByPage) => {
-      const activeDocId = docIdRef.current;
-      const pagesJson = serializeAnnotationsPayload(nextPages, nextImages);
+    (_nextPages: PdfAnnotationsByPage, _nextImages: PdfAnnotationImagesByPage) => {
       dirtyRef.current = true;
-      writeLocalCache(activeDocId, pagesJson, true);
+
+      // Defer localStorage JSON serialization by 250ms so rapid letter-by-letter stylus strokes
+      // never stall the main thread between pen lifts (always flushed synchronously on unload/unmount).
+      if (localCacheTimerRef.current !== null) {
+        window.clearTimeout(localCacheTimerRef.current);
+      }
+      localCacheTimerRef.current = window.setTimeout(() => {
+        localCacheTimerRef.current = null;
+        flushLocalCacheNow();
+      }, 250);
 
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
@@ -206,7 +241,7 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
         void persistToFirestoreNow();
       }, DEBOUNCE_SAVE_MS);
     },
-    [persistToFirestoreNow]
+    [flushLocalCacheNow, persistToFirestoreNow]
   );
 
   // Load cloud annotations once when docId or authenticated user becomes available
@@ -262,9 +297,30 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
     };
   }, [docId, user, persistToFirestoreNow]);
 
-  // Flush any pending unsynced annotations when closing the viewer / unmounting
+  // Flush any pending unsynced annotations when closing the viewer, backgrounding, or unmounting
   useEffect(() => {
+    const onPageHideOrHidden = () => {
+      if (dirtyRef.current) {
+        flushLocalCacheNow();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden' && dirtyRef.current) {
+        flushLocalCacheNow();
+      }
+    };
+    window.addEventListener('pagehide', onPageHideOrHidden);
+    window.addEventListener('beforeunload', onPageHideOrHidden);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     return () => {
+      window.removeEventListener('pagehide', onPageHideOrHidden);
+      window.removeEventListener('beforeunload', onPageHideOrHidden);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (localCacheTimerRef.current !== null) {
+        window.clearTimeout(localCacheTimerRef.current);
+        localCacheTimerRef.current = null;
+      }
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
@@ -273,7 +329,7 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
         void persistToFirestoreNow(pagesRef.current, imagesRef.current);
       }
     };
-  }, [persistToFirestoreNow]);
+  }, [flushLocalCacheNow, persistToFirestoreNow]);
 
   const mutatePageState = useCallback(
     (

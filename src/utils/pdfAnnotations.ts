@@ -315,7 +315,8 @@ export function sanitizeAnnotationDocId(
  * Automatic pointer separation for native tablet behavior (Honor Pad 9 + stylus, iPad, desktop):
  * - Closed/hidden annotations: never draws.
  * - Active pen stroke in progress: rejects any other pointer (total palm rejection).
- * - 'touch' (finger or palm): ALWAYS rejected so the browser natively handles scroll & pinch-zoom.
+ * - 'touch' (finger or palm): rejected by default so touch handles scroll & pinch-zoom;
+ *   accepted ONLY when `allowTouchDrawing` is explicitly enabled (for passive styluses or finger highlighting).
  * - 'pen' (stylus): ALWAYS accepted when annotations are active.
  * - 'mouse' (desktop): accepted on primary left button when annotations are active.
  */
@@ -327,11 +328,12 @@ export function shouldAcceptPointerForDrawing(
     buttons?: number;
     isMove?: boolean;
     hasActivePenStroke?: boolean;
+    allowTouchDrawing?: boolean;
   }
 ): boolean {
   if (!isAnnotating) return false;
   if (options?.hasActivePenStroke) return false;
-  if (pointerType === 'touch') return false;
+  if (pointerType === 'touch') return Boolean(options?.allowTouchDrawing);
   if (pointerType === 'pen') return true;
   if (pointerType === 'mouse') {
     if (options?.isMove) {
