@@ -10,8 +10,13 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import {
+  getCachedDrivePdfBytes,
+  saveCachedDrivePdfBytes,
+} from '../lib/drivePdfCache';
 import { fetchDrivePdfBytes } from '../lib/googleDrive';
 import { getLocalPdfBlob } from '../lib/localPdfLibrary';
+import { needsDrivePdfDownload } from '../utils/driveAutoSync';
 import type { DrivePdfFile } from '../utils/driveTopicMatcher';
 import { PdfCanvasViewer } from './PdfCanvasViewer';
 
@@ -37,6 +42,7 @@ interface StudyPdfViewerModalProps {
   onGenerateMoreQuestions?: () => void;
   onMarkTopicRead?: () => void;
   onReconnectDrive?: () => void;
+  onDrivePdfCached?: (fileId: string) => void;
   onClose: () => void;
 }
 
@@ -51,10 +57,12 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
   onGenerateMoreQuestions,
   onMarkTopicRead,
   onReconnectDrive,
+  onDrivePdfCached,
   onClose,
 }) => {
   const modalBoxRef = useRef<HTMLDivElement | null>(null);
   const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(directPdfBytes ?? null);
+  const [loadedFromDriveCache, setLoadedFromDriveCache] = useState(false);
   const [loading, setLoading] = useState(!directPdfBytes);
   const [error, setError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -145,6 +153,7 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
     setLoading(true);
     setError(null);
     setPdfBytes(null);
+    setLoadedFromDriveCache(false);
 
     if (isLocal) {
       void getLocalPdfBlob(file.id)
@@ -168,37 +177,71 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
           if (active) setLoading(false);
         });
     } else {
-      if (!accessToken) {
-        setError('Conecta Google Drive para visualizar este PDF directamente en la app.');
-        setLoading(false);
-        return;
-      }
+      void (async () => {
+        try {
+          // 1. Instant cache-first open from IndexedDB (works offline and even without an active OAuth token!)
+          const cached = await getCachedDrivePdfBytes(file.id);
+          if (!active) return;
 
-      void fetchDrivePdfBytes(file.id, accessToken)
-        .then((bytes) => {
+          if (cached) {
+            setPdfBytes(cached.bytes);
+            setLoadedFromDriveCache(true);
+            setLoading(false);
+
+            // If we have an active Drive token and the remote file is newer, silently refresh cache in background
+            if (accessToken && needsDrivePdfDownload(cached.meta, file)) {
+              void fetchDrivePdfBytes(file.id, accessToken)
+                .then(async (freshBytes) => {
+                  const saved = await saveCachedDrivePdfBytes(file, freshBytes);
+                  if (saved) onDrivePdfCached?.(file.id);
+                  if (active) {
+                    setPdfBytes(freshBytes);
+                  }
+                })
+                .catch(() => {
+                  // Ignore silent refresh error: user is already reading cached copy seamlessly
+                });
+            }
+            return;
+          }
+
+          // 2. Not cached locally yet -> download from Drive if token is active and cache immediately
+          if (!accessToken) {
+            setError(
+              'Este tema aún no está guardado en caché local. Conecta Google Drive una vez y se guardará automáticamente para abrirlo al instante.'
+            );
+            setLoading(false);
+            return;
+          }
+
+          const bytes = await fetchDrivePdfBytes(file.id, accessToken);
           if (!active) return;
           setPdfBytes(bytes);
-        })
-        .catch((err: unknown) => {
+          setLoading(false);
+
+          // Persist to IndexedDB so every future tap on this topic opens in 1 tap with zero network wait
+          void saveCachedDrivePdfBytes(file, bytes).then((saved) => {
+            if (saved) onDrivePdfCached?.(file.id);
+          });
+        } catch (err: unknown) {
           if (!active) return;
           const msg = err instanceof Error ? err.message : '';
           if (msg === 'AUTH_EXPIRED') {
             setError(
-              'Tu sesión de Google Drive ha caducado. Pulsa «Reconectar» en Estudio para volver a abrir este PDF.'
+              'Tu sesión de Google Drive ha caducado. Pulsa el botón de abajo para abrirlo y guardarlo en caché.'
             );
           } else {
             setError(msg || 'No se pudo cargar el PDF de Drive.');
           }
-        })
-        .finally(() => {
-          if (active) setLoading(false);
-        });
+          setLoading(false);
+        }
+      })();
     }
 
     return () => {
       active = false;
     };
-  }, [file.id, isLocal, accessToken, directPdfBytes]);
+  }, [file.id, file.modifiedTime, file.name, file.size, file.matchedTema, isLocal, accessToken, directPdfBytes, onDrivePdfCached]);
 
   const driveOpenUrl =
     file.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(file.id)}/view`;
@@ -253,6 +296,8 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
                       ? '· PDF generado'
                       : isLocal
                       ? '· Guardado local (offline)'
+                      : loadedFromDriveCache
+                      ? '· Google Drive (apertura rápida)'
                       : '· Google Drive'}
                   </p>
                 )}
@@ -387,7 +432,7 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
                       onClick={onReconnectDrive}
                       className="min-h-[42px] px-4 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                     >
-                      Reconectar Drive
+                      Conectar y abrir PDF
                     </button>
                   )}
                   <a

@@ -1,0 +1,277 @@
+import type { StudyExamType, StudyHistoryRecord, StudyQuestion, StudyQuestionBlock } from '../types/study';
+import { sanitizeFirestoreDocId } from './cloudSyncPolicy';
+import { getCorrectOptionIndex } from './studyQuestionV2';
+import { classifyStudyExamType } from './studyStats';
+
+export const COACH_EXAM_REVIEW_LOCAL_PREFIX = 'plan_cnp_exam_review_v1_';
+const COACH_EXAM_REVIEW_INDEX_KEY = 'plan_cnp_exam_review_index_v1';
+const MAX_LOCAL_EXAM_REVIEWS = 20;
+export const MAX_COACH_EXAM_REVIEW_ITEMS = 150;
+
+export type ExamReviewFilter = 'all' | 'wrong' | 'duda' | 'blank' | 'correct';
+
+export interface CoachExamReviewItem {
+  n: number;
+  tema: number | null;
+  bloque: StudyQuestionBlock;
+  enunciado: string;
+  optA: string;
+  optB: string;
+  optC: string;
+  correctIdx: 0 | 1 | 2;
+  selectedIdx: -1 | 0 | 1 | 2;
+  isDuda: boolean;
+  retro: string;
+}
+
+export interface CoachExamReviewDoc {
+  examId: string;
+  ownerId: string;
+  shareCode: string;
+  date: string;
+  label: string;
+  examType: StudyExamType;
+  total: number;
+  correct: number;
+  wrong: number;
+  blank: number;
+  score: number;
+  scoreNoDudas: number;
+  dudaCount: number;
+  dudaRight: number;
+  dudaWrong: number;
+  timeSpent: number;
+  items: CoachExamReviewItem[];
+}
+
+export interface ExamReviewCounts {
+  all: number;
+  wrong: number;
+  duda: number;
+  blank: number;
+  correct: number;
+}
+
+function clampInt(val: number, min: number, max: number): number {
+  const n = Math.round(Number(val) || 0);
+  return Math.max(min, Math.min(max, n));
+}
+
+function clampScore(val: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(10, Number(n.toFixed(2))));
+}
+
+function normalizeSelectedIndex(raw: number | null | undefined): -1 | 0 | 1 | 2 {
+  if (raw === 0 || raw === 1 || raw === 2) return raw;
+  return -1;
+}
+
+function normalizeCorrectIndex(raw: number): 0 | 1 | 2 {
+  if (raw === 1 || raw === 2) return raw;
+  return 0;
+}
+
+export function buildCoachExamReviewDoc(params: {
+  record: StudyHistoryRecord;
+  questions: StudyQuestion[];
+  answers: Array<number | null>;
+  dudas: boolean[];
+  ownerId: string;
+  shareCode: string;
+}): CoachExamReviewDoc {
+  const { record, questions, answers, dudas, ownerId, shareCode } = params;
+  const safeExamId = sanitizeFirestoreDocId(record.id, 'sh');
+  const safeQuestions = questions.slice(0, MAX_COACH_EXAM_REVIEW_ITEMS);
+
+  const items: CoachExamReviewItem[] = safeQuestions.map((q, idx) => {
+    const correctIdx = normalizeCorrectIndex(getCorrectOptionIndex(q.opciones));
+    const selectedIdx = normalizeSelectedIndex(answers[idx]);
+    const isDuda = Boolean(dudas[idx]);
+    const safeTema =
+      q.bloque === 'TEORIA' && typeof q.tema === 'number' && Number.isInteger(q.tema) && q.tema >= 1 && q.tema <= 45
+        ? q.tema
+        : null;
+
+    return {
+      n: idx + 1,
+      tema: safeTema,
+      bloque: q.bloque === 'INGLES' || q.bloque === 'PSICOTECNICOS' ? q.bloque : 'TEORIA',
+      enunciado: String(q.enunciado || '').trim().slice(0, 600) || 'Pregunta sin enunciado',
+      optA: String(q.opciones?.[0]?.texto || '').trim().slice(0, 260) || 'Opción A',
+      optB: String(q.opciones?.[1]?.texto || '').trim().slice(0, 260) || 'Opción B',
+      optC: String(q.opciones?.[2]?.texto || '').trim().slice(0, 260) || 'Opción C',
+      correctIdx,
+      selectedIdx,
+      isDuda,
+      retro: String(q.retroalimentacion || '').trim().slice(0, 400),
+    };
+  });
+
+  return {
+    examId: safeExamId,
+    ownerId: String(ownerId || 'local_preview').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'local_preview',
+    shareCode: String(shareCode || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64),
+    date: String(record.date || new Date().toISOString()).slice(0, 40),
+    label: String(record.label || 'Test Plan CNP').trim().slice(0, 140) || 'Test Plan CNP',
+    examType: classifyStudyExamType(record),
+    total: clampInt(record.total || items.length, 1, 500),
+    correct: clampInt(record.correct, 0, 500),
+    wrong: clampInt(record.wrong, 0, 500),
+    blank: clampInt(record.blank, 0, 500),
+    score: clampScore(record.score),
+    scoreNoDudas: clampScore(record.scoreNoDudas),
+    dudaCount: clampInt(record.dudaCount, 0, 500),
+    dudaRight: clampInt(record.dudaRight, 0, 500),
+    dudaWrong: clampInt(record.dudaWrong, 0, 500),
+    timeSpent: clampInt(record.timeSpent, 0, 36000),
+    items,
+  };
+}
+
+export function getExamReviewItemStatus(
+  item: Pick<CoachExamReviewItem, 'selectedIdx' | 'correctIdx'>
+): 'correct' | 'wrong' | 'blank' {
+  if (item.selectedIdx === -1) return 'blank';
+  return item.selectedIdx === item.correctIdx ? 'correct' : 'wrong';
+}
+
+export function computeExamReviewCounts(items: CoachExamReviewItem[]): ExamReviewCounts {
+  let wrong = 0;
+  let duda = 0;
+  let blank = 0;
+  let correct = 0;
+  for (const item of items) {
+    if (item.isDuda) duda += 1;
+    const status = getExamReviewItemStatus(item);
+    if (status === 'wrong') wrong += 1;
+    else if (status === 'blank') blank += 1;
+    else correct += 1;
+  }
+  return {
+    all: items.length,
+    wrong,
+    duda,
+    blank,
+    correct,
+  };
+}
+
+export function filterExamReviewItems(
+  items: CoachExamReviewItem[],
+  filter: ExamReviewFilter
+): CoachExamReviewItem[] {
+  if (filter === 'all') return items;
+  if (filter === 'duda') return items.filter((it) => it.isDuda);
+  return items.filter((it) => getExamReviewItemStatus(it) === filter);
+}
+
+export function sanitizeCoachExamReviewDoc(raw: unknown): CoachExamReviewDoc | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<CoachExamReviewDoc>;
+  if (typeof obj.examId !== 'string' || !obj.examId.trim()) return null;
+  if (!Array.isArray(obj.items)) return null;
+
+  const items: CoachExamReviewItem[] = [];
+  for (let i = 0; i < Math.min(obj.items.length, MAX_COACH_EXAM_REVIEW_ITEMS); i += 1) {
+    const it = obj.items[i];
+    if (!it || typeof it !== 'object') continue;
+    items.push({
+      n: typeof it.n === 'number' && it.n > 0 ? Math.round(it.n) : i + 1,
+      tema:
+        typeof it.tema === 'number' && Number.isInteger(it.tema) && it.tema >= 1 && it.tema <= 45
+          ? it.tema
+          : null,
+      bloque:
+        it.bloque === 'INGLES' || it.bloque === 'PSICOTECNICOS' ? it.bloque : 'TEORIA',
+      enunciado: String(it.enunciado || '').slice(0, 600),
+      optA: String(it.optA || '').slice(0, 260),
+      optB: String(it.optB || '').slice(0, 260),
+      optC: String(it.optC || '').slice(0, 260),
+      correctIdx: normalizeCorrectIndex(Number(it.correctIdx)),
+      selectedIdx: normalizeSelectedIndex(
+        typeof it.selectedIdx === 'number' ? it.selectedIdx : -1
+      ),
+      isDuda: Boolean(it.isDuda),
+      retro: String(it.retro || '').slice(0, 400),
+    });
+  }
+
+  return {
+    examId: obj.examId,
+    ownerId: String(obj.ownerId || 'local_preview'),
+    shareCode: String(obj.shareCode || ''),
+    date: String(obj.date || ''),
+    label: String(obj.label || 'Examen Plan CNP'),
+    examType: obj.examType === 'SIMULACRO_100' ? 'SIMULACRO_100' : 'TEST_TEMA',
+    total: clampInt(Number(obj.total) || items.length || 1, 1, 500),
+    correct: clampInt(Number(obj.correct) || 0, 0, 500),
+    wrong: clampInt(Number(obj.wrong) || 0, 0, 500),
+    blank: clampInt(Number(obj.blank) || 0, 0, 500),
+    score: clampScore(Number(obj.score) || 0),
+    scoreNoDudas: clampScore(Number(obj.scoreNoDudas) || 0),
+    dudaCount: clampInt(Number(obj.dudaCount) || 0, 0, 500),
+    dudaRight: clampInt(Number(obj.dudaRight) || 0, 0, 500),
+    dudaWrong: clampInt(Number(obj.dudaWrong) || 0, 0, 500),
+    timeSpent: clampInt(Number(obj.timeSpent) || 0, 0, 36000),
+    items,
+  };
+}
+
+export function saveLocalExamReview(review: CoachExamReviewDoc): void {
+  try {
+    const key = `${COACH_EXAM_REVIEW_LOCAL_PREFIX}${review.examId}`;
+    window.localStorage.setItem(key, JSON.stringify(review));
+
+    const rawIdx = window.localStorage.getItem(COACH_EXAM_REVIEW_INDEX_KEY);
+    const parsedIdx = rawIdx ? (JSON.parse(rawIdx) as unknown) : [];
+    const existingIds = Array.isArray(parsedIdx)
+      ? parsedIdx.filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : [];
+    const nextIds = [review.examId, ...existingIds.filter((id) => id !== review.examId)];
+
+    while (nextIds.length > MAX_LOCAL_EXAM_REVIEWS) {
+      const removed = nextIds.pop();
+      if (removed) {
+        window.localStorage.removeItem(`${COACH_EXAM_REVIEW_LOCAL_PREFIX}${removed}`);
+      }
+    }
+    window.localStorage.setItem(COACH_EXAM_REVIEW_INDEX_KEY, JSON.stringify(nextIds));
+  } catch {
+    // Ignore localStorage quota limits gracefully
+  }
+}
+
+export function loadLocalExamReview(examId: string): CoachExamReviewDoc | null {
+  if (!examId) return null;
+  try {
+    const raw = window.localStorage.getItem(`${COACH_EXAM_REVIEW_LOCAL_PREFIX}${examId}`);
+    if (!raw) return null;
+    return sanitizeCoachExamReviewDoc(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function listLocalExamReviewIds(): string[] {
+  try {
+    const rawIdx = window.localStorage.getItem(COACH_EXAM_REVIEW_INDEX_KEY);
+    if (!rawIdx) return [];
+    const parsed = JSON.parse(rawIdx);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function hasLocalExamReview(examId: string): boolean {
+  if (!examId) return false;
+  try {
+    return window.localStorage.getItem(`${COACH_EXAM_REVIEW_LOCAL_PREFIX}${examId}`) !== null;
+  } catch {
+    return false;
+  }
+}

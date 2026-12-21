@@ -40,6 +40,7 @@ import {
   loadSavedLocalPdfs,
   removeLocalPdfById,
 } from '../lib/localPdfLibrary';
+import { getCachedDrivePdfRecord } from '../lib/drivePdfCache';
 import {
   CURRENT_AUDIT_VERSION,
   type ActiveStudyQuiz,
@@ -230,6 +231,10 @@ interface StudyWorkspaceProps {
   onDeleteHistoryRecord: (id: string) => Promise<void>;
   onBuildFullBackupPayload: () => Record<string, unknown>;
   driveAccessToken: string | null;
+  cachedDriveFileIds?: ReadonlySet<string>;
+  driveAutoSyncing?: boolean;
+  drivePrecaching?: boolean;
+  onMarkDriveFileCached?: (fileId: string) => void;
   authLoading: boolean;
   processedDriveFiles: Record<string, { count: number; ts: number }>;
   driveBankMeta?: DriveBankSyncMeta | null;
@@ -306,6 +311,10 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   onDeleteHistoryRecord,
   onBuildFullBackupPayload,
   driveAccessToken,
+  cachedDriveFileIds,
+  driveAutoSyncing = false,
+  drivePrecaching = false,
+  onMarkDriveFileCached,
   authLoading,
   processedDriveFiles,
   driveBankMeta = null,
@@ -327,6 +336,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   onToast,
 }) => {
   const [subTab, setSubTab] = useState<StudySubTab>('test');
+  const [showTemarioManageTools, setShowTemarioManageTools] = useState(false);
   const [showTodayTestModal, setShowTodayTestModal] = useState(false);
   const [editingQuizQuestion, setEditingQuizQuestion] = useState<StudyQuestion | null>(null);
   const [activeQuiz, setActiveQuiz] = useState<ActiveStudyQuiz | null>(null);
@@ -1664,24 +1674,57 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   );
 
   const handleOpenTemaPdf = async (temaNum: number, temaTitle: string) => {
-    // 1. Check already-loaded PDFs first (local G:\ folder OR Google Drive) — instant & zero popup!
+    // 1. Check already-indexed PDFs first (local library OR Google Drive)
     const directMatch = temaToDriveMap[temaNum];
     if (directMatch) {
+      const isLocalFile = directMatch.source === 'local' || directMatch.id.startsWith('local_');
+      if (isLocalFile || driveAccessToken || cachedDriveFileIds?.has(directMatch.id)) {
+        setViewingPdf({ file: directMatch, temaNum, temaTitle });
+        return;
+      }
+
+      // Check IndexedDB cache directly before ever asking for OAuth (instant & zero popup!)
+      const cached = await getCachedDrivePdfRecord(directMatch.id);
+      if (cached) {
+        onMarkDriveFileCached?.(directMatch.id);
+        setViewingPdf({ file: directMatch, temaNum, temaTitle });
+        return;
+      }
+
+      // Drive PDF is not cached yet and in-memory token expired: seamlessly connect on this single tap
+      // so the viewer opens and caches it immediately (and background pre-cache grabs the rest).
+      const tok = await onConnectGoogleDrive(false);
+      if (tok) {
+        setViewingPdf({ file: directMatch, temaNum, temaTitle });
+        void refreshDrivePdfs(tok, undefined, { force: false, silent: true });
+        return;
+      }
+
       setViewingPdf({ file: directMatch, temaNum, temaTitle });
       return;
     }
 
-    // 2. If Drive token is active but files not fetched yet, refresh Drive
-    if (driveAccessToken && driveFiles.length === 0) {
-      const files = await refreshDrivePdfs(driveAccessToken, undefined, { force: true, silent: false });
+    // 2. If Drive token is active (or Drive folder is linked), automatically refresh Drive and open immediately
+    if (driveAccessToken) {
+      const files = await refreshDrivePdfs(driveAccessToken, undefined, { force: true, silent: true });
       const map = buildTemaToDriveMap(files);
       if (map[temaNum]) {
         setViewingPdf({ file: map[temaNum], temaNum, temaTitle });
         return;
       }
+    } else if (driveFolderId) {
+      const tok = await onConnectGoogleDrive(false);
+      if (tok) {
+        const files = await refreshDrivePdfs(tok, undefined, { force: true, silent: true });
+        const map = buildTemaToDriveMap(files);
+        if (map[temaNum]) {
+          setViewingPdf({ file: map[temaNum], temaNum, temaTitle });
+          return;
+        }
+      }
     }
 
-    // 3. Open the normal multi-PDF file picker (so Windows shows TEMA 1 .pdf, TEMA 4 .pdf, etc. visibly!)
+    // 3. Fallback when topic PDF is not yet linked in Drive or local storage: open multi-PDF picker
     pendingLocalTemaRef.current = { num: temaNum, title: temaTitle };
     onToast(
       `Selecciona TEMA ${temaNum}.pdf (o todos con Ctrl+A) en G:\\Mi unidad\\TEMARIO EDUPOL`
@@ -3193,132 +3236,61 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
         </div>
       )}
 
-      {/* SUB-TAB 3: 45 TEMAS OFICIALES BOE 2026 + VER TEMA PDF DRIVE / LOCAL G:\ (solo bloque 2. PDFs del Temario) */}
+      {/* SUB-TAB 3: 45 TEMAS OFICIALES BOE 2026 + APERTURA EN 1 TOQUE (AUTO-SYNC EN SEGUNDO PLANO) */}
       {subTab === 'temario' && (
         <div className="space-y-4">
-          <StudyPdfDualUploader
-            mode="temario"
-            totalQuestions={allQuestions.length}
-            customQuestionsCount={customQuestions.length}
-            bankImporting={bankPdfImporting}
-            bankProgress={bankPdfProgress}
-            lastBankImport={lastBankPdfImport}
-            temarioPdfCount={localPdfFiles.length}
-            temarioPdfs={availablePdfs}
-            temaToDriveMap={temaToDriveMap}
-            localImporting={localImporting}
-            onImportBankPdfs={handleImportBankPdfs}
-            onPickTemarioPdfs={handlePickLocalPdfs}
-            onPickTemarioFolder={handlePickLocalFolder}
-            onRemoveTemarioPdf={handleRemoveLocalPdf}
-            onClearTemarioPdfs={handleClearLocalFolder}
-            onOpenTemaPdf={(num, title) => void handleOpenTemaPdf(num, title)}
-            onOpenBankTab={() => setSubTab('banco')}
-            onOpenTemarioTab={() => setSubTab('temario')}
-          />
-
-          {/* TEMARIO EDUPOL Status Strip (Zero-Popup Local G:\ Folder + Google Drive Cloud Auto-Sync) */}
-          <div className="rounded-2xl bg-[#111927] border border-sky-400/30 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          {/* Clean Auto-Sync Library Bar (zero manual Drive refresh buttons needed) */}
+          <div className="rounded-2xl bg-[#111927] border border-sky-400/25 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
               <FolderOpen className="w-4 h-4 text-sky-400 shrink-0" />
               <span className="text-slate-300">
                 {availablePdfs.length > 0 || driveFolderId ? (
                   <>
-                    Carpeta{' '}
                     <strong className="text-white">
                       {driveFiles.length > 0 || driveFolderId
                         ? driveFolderName || 'TEMARIO EDUPOL'
-                        : `${localFolderName} (Local G:\\)`}
+                        : `${localFolderName}`}
                     </strong>{' '}
-                    lista ·{' '}
+                    ·{' '}
                     <strong className="text-emerald-400" data-testid="temario-ready-count">
                       {Object.keys(temaToDriveMap).length}/45 temas listos
                     </strong>{' '}
                     · <span className="text-slate-400" data-testid="temario-read-count">{readTopicsCount}/45 leídos</span>
+                    <span className="text-slate-500"> · Toca cualquier tema para abrir su PDF</span>
                   </>
                 ) : (
                   <>
-                    Selecciona tus PDFs de <strong className="text-white">G:\Mi unidad\TEMARIO EDUPOL</strong> (puedes elegir varios con Ctrl+A, sin popup y offline) o conecta Google Drive para abrir cada tema con «Ver tema».
+                    Conecta Google Drive o carga tus PDFs de <strong className="text-white">TEMARIO EDUPOL</strong> una sola vez; después se actualizan solos y cada tema abre en un toque.
                   </>
                 )}
               </span>
 
-              {driveSyncStatus.mode === 'syncing' && (
+              {(driveLoading || driveAutoSyncing || drivePrecaching) && (
                 <span
                   data-testid="drive-sync-status-badge"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/40 text-sky-300 text-[11px] font-semibold"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/35 text-sky-300 text-[11px] font-semibold"
                 >
                   <RefreshCw className="w-3 h-3 animate-spin" />
-                  {driveSyncStatus.label}
+                  {drivePrecaching ? 'Preparando temas en segundo plano…' : 'Sincronizando en segundo plano…'}
                 </span>
               )}
-              {driveSyncStatus.mode === 'active' && (
+              {!(driveLoading || driveAutoSyncing || drivePrecaching) && driveSyncStatus.mode === 'active' && (
                 <span
                   data-testid="drive-sync-status-badge"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 text-[11px] font-semibold font-mono-num"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/12 border border-emerald-400/35 text-emerald-300 text-[11px] font-semibold font-mono-num"
                 >
                   {driveSyncStatus.label}
                 </span>
               )}
-              {driveSyncStatus.mode === 'reconnect' && (
-                <button
-                  type="button"
-                  disabled={authLoading}
-                  onClick={() => void handleConnectDriveClick()}
-                  data-testid="drive-sync-status-badge"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-400/45 text-amber-200 hover:bg-amber-400 hover:text-slate-950 text-[11px] font-semibold transition-colors cursor-pointer"
-                >
-                  {driveSyncStatus.label}
-                </button>
-              )}
             </div>
+
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={localImporting}
-                onClick={handlePickLocalPdfs}
-                className="min-h-[36px] px-3.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                <FileText className="w-3.5 h-3.5" />
-                {localPdfFiles.length > 0 ? 'Añadir PDFs (G:\\)' : 'Seleccionar PDFs (G:\\)'}
-              </button>
-              <button
-                type="button"
-                disabled={localImporting}
-                onClick={handlePickLocalFolder}
-                title="Importa subcarpetas enteras (en Windows las carpetas no muestran los archivos sueltos, solo pulsa Subir)"
-                className="min-h-[36px] px-3 rounded-lg bg-[#090e17] border border-[#223047] hover:border-emerald-400 disabled:opacity-50 text-slate-200 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                <FolderInput className="w-3.5 h-3.5 text-emerald-400" />
-                Carpeta entera
-              </button>
-              {driveAccessToken ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={driveLoading}
-                    onClick={() =>
-                      void refreshDrivePdfs(undefined, undefined, { force: true, silent: false })
-                    }
-                    className="min-h-[36px] px-3 rounded-lg bg-[#090e17] border border-[#223047] text-xs font-semibold text-sky-300 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${driveLoading ? 'animate-spin' : ''}`} />
-                    Actualizar Drive
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSubTab('banco')}
-                    className="min-h-[36px] px-2.5 rounded-lg bg-[#090e17] border border-[#223047] text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
-                  >
-                    Cambiar carpeta
-                  </button>
-                </>
-              ) : (
+              {!driveAccessToken && !driveFolderId && availablePdfs.length === 0 && (
                 <button
                   type="button"
                   disabled={authLoading}
                   onClick={() => void handleConnectDriveClick()}
-                  className="min-h-[36px] px-3 rounded-lg bg-[#090e17] border border-[#223047] hover:border-sky-400 text-slate-200 hover:text-white text-xs font-semibold inline-flex items-center gap-2 shrink-0 cursor-pointer"
+                  className="min-h-[36px] px-3 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 text-xs font-bold inline-flex items-center gap-2 shrink-0 cursor-pointer"
                 >
                   <svg width="14" height="14" viewBox="0 0 48 48" aria-hidden="true">
                     <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
@@ -3326,11 +3298,44 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                     <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
                     <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
                   </svg>
-                  {driveFolderId ? 'Actualizar Drive' : 'Drive nube'}
+                  Conectar Drive
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setShowTemarioManageTools((prev) => !prev)}
+                data-testid="toggle-temario-manage-btn"
+                className="min-h-[36px] px-3 rounded-lg bg-[#090e17] border border-[#223047] hover:border-sky-400/60 text-slate-300 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <FolderInput className="w-3.5 h-3.5 text-emerald-400" />
+                {showTemarioManageTools ? 'Ocultar gestión PDFs' : 'Gestionar PDFs'}
+              </button>
             </div>
           </div>
+
+          {(showTemarioManageTools || (availablePdfs.length === 0 && !driveFolderId)) && (
+            <StudyPdfDualUploader
+              mode="temario"
+              totalQuestions={allQuestions.length}
+              customQuestionsCount={customQuestions.length}
+              bankImporting={bankPdfImporting}
+              bankProgress={bankPdfProgress}
+              lastBankImport={lastBankPdfImport}
+              temarioPdfCount={localPdfFiles.length}
+              temarioPdfs={availablePdfs}
+              temaToDriveMap={temaToDriveMap}
+              localImporting={localImporting}
+              onImportBankPdfs={handleImportBankPdfs}
+              onPickTemarioPdfs={handlePickLocalPdfs}
+              onPickTemarioFolder={handlePickLocalFolder}
+              onRemoveTemarioPdf={handleRemoveLocalPdf}
+              onClearTemarioPdfs={handleClearLocalFolder}
+              onOpenTemaPdf={(num, title) => void handleOpenTemaPdf(num, title)}
+              onOpenBankTab={() => setSubTab('banco')}
+              onOpenTemarioTab={() => setSubTab('temario')}
+            />
+          )}
+
           {driveError && (
             <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-3.5 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
               <span>{driveError}</span>
@@ -3350,7 +3355,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                   onClick={() => void handleConnectDriveClick()}
                   className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-[11px] cursor-pointer"
                 >
-                  Reconectar
+                  Conectar Drive
                 </button>
               </div>
             </div>
@@ -3397,75 +3402,90 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               const st = topicStats[t.num];
               const pct = st.seen > 0 ? Math.round((st.ok / st.seen) * 100) : null;
               const pdfMatch = temaToDriveMap[t.num];
+              const isCachedFast = Boolean(
+                pdfMatch &&
+                  (pdfMatch.source === 'local' ||
+                    pdfMatch.id.startsWith('local_') ||
+                    cachedDriveFileIds?.has(pdfMatch.id))
+              );
+              const topicRead = isTemaRead(t.num);
               return (
                 <article
                   key={t.num}
-                  className="rounded-xl bg-[#111927] border border-[#223047] p-4 flex flex-col justify-between gap-3"
+                  className="rounded-xl bg-[#111927] border border-[#223047] hover:border-sky-400/50 transition-colors p-3.5 flex flex-col justify-between gap-2.5"
                 >
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                      <span className="font-mono-num font-bold text-sky-400">Tema {t.num}</span>
-                      <span className="text-slate-500">·</span>
-                      <span className="text-slate-400">Bloque {t.bloque}</span>
-                      <span className="text-slate-500">·</span>
-                      <span className="font-mono-num text-slate-300">{st.totalQ} preg.</span>
-                      {pct !== null && (
-                        <span
-                          className={`font-mono-num font-bold ${
-                            pct >= 70 ? 'text-emerald-400' : 'text-amber-300'
-                          }`}
-                        >
-                          · {pct}% ok
-                        </span>
-                      )}
-                      {pdfMatch && (
-                        <span className="text-emerald-400 font-semibold">
-                          · {pdfMatch.source === 'local' ? 'PDF Local' : 'PDF Drive'}
-                        </span>
-                      )}
-                    </div>
-                    <h3 className="text-sm font-bold text-white leading-snug">{t.titulo}</h3>
-                    <p className="text-[11px] text-slate-400 truncate">{t.norm}</p>
-                  </div>
+                  {/* 1-Tap Main Area: tap directly on the topic to open its PDF immediately */}
+                  <button
+                    type="button"
+                    data-testid={`tema-card-open-${t.num}`}
+                    onClick={() => void handleOpenTemaPdf(t.num, t.titulo)}
+                    className="w-full text-left rounded-lg p-1 -m-1 hover:bg-sky-500/8 focus-visible:outline-2 focus-visible:outline-sky-400 transition-colors cursor-pointer group"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <span className="font-mono-num font-bold text-sky-400">Tema {t.num}</span>
+                          <span className="text-slate-500">·</span>
+                          <span className="text-slate-400">Bloque {t.bloque}</span>
+                          <span className="text-slate-500">·</span>
+                          <span className="font-mono-num text-slate-300">{st.totalQ} preg.</span>
+                          {pct !== null && (
+                            <span
+                              className={`font-mono-num font-bold ${
+                                pct >= 70 ? 'text-emerald-400' : 'text-amber-300'
+                              }`}
+                            >
+                              · {pct}% ok
+                            </span>
+                          )}
+                          {pdfMatch && (
+                            <span className="text-emerald-400 font-semibold">
+                              · {isCachedFast ? 'Listo al instante' : 'PDF Drive'}
+                            </span>
+                          )}
+                        </div>
+                        <h3 className="text-sm font-bold text-white group-hover:text-sky-200 leading-snug transition-colors">
+                          {t.titulo}
+                        </h3>
+                        <p className="text-[11px] text-slate-400 truncate">{t.norm}</p>
+                      </div>
 
-                  <div className="flex items-center gap-2 pt-1">
+                      <span
+                        aria-hidden="true"
+                        className={`shrink-0 mt-0.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                          pdfMatch
+                            ? 'bg-emerald-500/12 border-emerald-400/40 text-emerald-300 group-hover:bg-emerald-400 group-hover:text-slate-950'
+                            : 'bg-[#090e17] border-[#223047] text-slate-300 group-hover:border-sky-400 group-hover:text-sky-300'
+                        }`}
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        Abrir
+                      </span>
+                    </div>
+                  </button>
+
+                  <div className="flex items-center gap-2 pt-1 border-t border-[#1c283d]">
                     <button
                       type="button"
-                      onClick={() => void handleOpenTemaPdf(t.num, t.titulo)}
-                      className={`flex-1 min-h-[38px] px-2.5 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
-                        pdfMatch
-                          ? 'bg-emerald-500/12 border-emerald-400/45 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950'
-                          : 'bg-[#090e17] border-[#223047] text-slate-200 hover:border-amber-400 hover:text-amber-300'
+                      aria-pressed={topicRead}
+                      data-testid={`tema-read-toggle-${t.num}`}
+                      title={
+                        topicRead
+                          ? 'Tema marcado como leído · Pulsa de nuevo para desmarcarlo'
+                          : 'Marcar tema como leído'
+                      }
+                      onClick={() =>
+                        handleToggleTopicReadUi(t.num, t.titulo, 'tema_leido')
+                      }
+                      className={`min-h-[36px] px-3 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                        topicRead
+                          ? 'bg-emerald-400 border-emerald-300 text-slate-950 hover:bg-emerald-300'
+                          : 'bg-[#090e17] border-[#223047] text-slate-300 hover:border-emerald-400 hover:text-emerald-300'
                       }`}
                     >
-                      <FileText className="w-3.5 h-3.5" /> PDF
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {topicRead ? 'Leído ✓' : 'Leído'}
                     </button>
-                    {(() => {
-                      const topicRead = isTemaRead(t.num);
-                      return (
-                        <button
-                          type="button"
-                          aria-pressed={topicRead}
-                          data-testid={`tema-read-toggle-${t.num}`}
-                          title={
-                            topicRead
-                              ? 'Tema marcado como leído · Pulsa de nuevo para desmarcarlo'
-                              : 'Marcar tema como leído'
-                          }
-                          onClick={() =>
-                            handleToggleTopicReadUi(t.num, t.titulo, 'tema_leido')
-                          }
-                          className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
-                            topicRead
-                              ? 'bg-emerald-400 border-emerald-300 text-slate-950 hover:bg-emerald-300'
-                              : 'bg-[#090e17] border-[#223047] text-slate-300 hover:border-emerald-400 hover:text-emerald-300'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          {topicRead ? 'Leído ✓' : 'Leído'}
-                        </button>
-                      );
-                    })()}
                     <button
                       type="button"
                       onClick={() =>
@@ -3476,9 +3496,9 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                           count: 0,
                         })
                       }
-                      className="flex-1 min-h-[38px] px-2.5 rounded-xl bg-[#090e17] border border-[#223047] hover:border-sky-400 text-sky-400 text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                      className="flex-1 min-h-[36px] px-2.5 rounded-xl bg-[#090e17] border border-[#223047] hover:border-sky-400 text-sky-400 text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
                     >
-                      Test <ArrowRight className="w-3.5 h-3.5" />
+                      Hacer test <ArrowRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </article>
@@ -3747,6 +3767,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               : undefined
           }
           onReconnectDrive={() => void handleConnectDriveClick()}
+          onDrivePdfCached={onMarkDriveFileCached}
           onClose={() => setViewingPdf(null)}
         />
       )}

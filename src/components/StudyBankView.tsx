@@ -343,7 +343,7 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="font-display text-lg sm:text-xl font-bold text-white leading-tight">
-                Banco de preguntas desde Drive (Offline IndexedDB)
+                Banco de preguntas desde Drive (Auto-sync)
               </h2>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-xs text-slate-300">
                 <span
@@ -358,7 +358,7 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
                   </span>
                 )}
                 <span data-testid="drive-bank-updated-at" className="text-slate-400">
-                  · Actualizado: <strong className="text-slate-200">{formatDriveBankUpdatedAt(driveBankMeta?.updatedAt)}</strong>
+                  · Actualización automática en segundo plano ({formatDriveBankUpdatedAt(driveBankMeta?.updatedAt)})
                 </span>
               </div>
               {lastDriveSyncSummary && (
@@ -378,14 +378,16 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
               disabled={driveBankSyncing}
               onClick={() => void handleSyncDriveBankClick()}
               data-testid="sync-drive-bank-btn"
-              className="min-h-[42px] px-4 rounded-xl bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 text-slate-950 font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer transition-colors"
+              aria-label="Comprobar novedades del banco en Drive"
+              title="Se sincroniza solo en segundo plano · Pulsa solo si quieres comprobar ahora"
+              className="min-h-[38px] px-3 rounded-xl bg-[#090e17] border border-[#223047] hover:border-emerald-400/60 disabled:opacity-60 text-slate-300 hover:text-emerald-300 font-semibold text-xs inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition-colors"
             >
               {driveBankSyncing ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
               ) : (
-                <RefreshCw className="w-4 h-4" />
+                <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />
               )}
-              {driveBankSyncing ? 'Sincronizando...' : 'Sincronizar banco desde Drive'}
+              <span>{driveBankSyncing ? 'Sincronizando…' : 'Comprobar ahora'}</span>
             </button>
           )}
         </div>

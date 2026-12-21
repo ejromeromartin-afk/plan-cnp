@@ -7,7 +7,6 @@ import {
   FolderOpen,
   HardDrive,
   Loader2,
-  RefreshCw,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -43,7 +42,7 @@ interface StudyDriveSyncPanelProps {
   generatingFileId: string | null;
   batchProgress: { current: number; total: number; addedTotal: number } | null;
   onConnectDrive: () => Promise<void>;
-  onRefreshDrive: () => Promise<void>;
+  onRefreshDrive?: () => Promise<void>;
   onSelectDriveFolder: (folder: DriveFolderOption | null) => Promise<void>;
   onPickLocalPdfs: () => void;
   onPickLocalFolder: () => void;
@@ -72,7 +71,6 @@ export const StudyDriveSyncPanel: React.FC<StudyDriveSyncPanelProps> = ({
   generatingFileId,
   batchProgress,
   onConnectDrive,
-  onRefreshDrive,
   onSelectDriveFolder,
   onPickLocalPdfs,
   onPickLocalFolder,
@@ -119,7 +117,7 @@ export const StudyDriveSyncPanel: React.FC<StudyDriveSyncPanelProps> = ({
             </h2>
           </div>
           <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-            Carga tu carpeta <strong className="text-slate-200">G:\Mi unidad\TEMARIO EDUPOL</strong> directamente sin popup (se guarda en la app y funciona sin internet) o conecta Google Drive en la nube para abrir cada tema y generar preguntas oficiales DGP con Gemini.
+            Google Drive y tu carpeta <strong className="text-slate-200">TEMARIO EDUPOL</strong> se sincronizan automáticamente en segundo plano y se guardan en caché local para abrir cada tema en un toque.
           </p>
         </div>
 
@@ -160,17 +158,6 @@ export const StudyDriveSyncPanel: React.FC<StudyDriveSyncPanelProps> = ({
             <FolderInput className="w-3.5 h-3.5 text-emerald-400" />
             Carpeta entera
           </button>
-          {driveAccessToken && (
-            <button
-              type="button"
-              disabled={driveLoading}
-              onClick={() => void onRefreshDrive()}
-              className="min-h-[36px] px-3 rounded-xl bg-[#090e17] border border-[#223047] text-xs font-semibold text-slate-200 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 text-sky-400 ${driveLoading ? 'animate-spin' : ''}`} />
-              Actualizar Drive
-            </button>
-          )}
         </div>
       </div>
 

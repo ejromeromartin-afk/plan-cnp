@@ -50,6 +50,7 @@ import { WeeklyTrainingDayEditorModal } from './components/WeeklyTrainingDayEdit
 import { WeeklyTrainingNonGuidedCard } from './components/WeeklyTrainingNonGuidedCard';
 import { WhatsAppShareToast } from './components/WhatsAppShareToast';
 import { useAutoBankReaudit } from './hooks/useAutoBankReaudit';
+import { useAutoDriveSync } from './hooks/useAutoDriveSync';
 import { useCoachSync } from './hooks/useCoachSync';
 import { useExamDraftsInbox } from './hooks/useExamDraftsInbox';
 import { useNutritionStore } from './hooks/useNutritionStore';
@@ -85,10 +86,14 @@ import {
 import { addDaysIso, computeScheduleMetrics } from './utils/scheduleMetrics';
 import { computeAllStudyTestsSummary, INTERNAL_COMPAT_CUTOFF } from './utils/studyStats';
 import {
+  computeRunningProgressSummary,
+  loadNutritionDisabled,
+  saveNutritionDisabled,
+} from './utils/progressMetrics';
+import {
   estimateWorkoutKcal,
   getDayKeyFromDate,
   getTodayISO,
-  project1000mSeconds,
 } from './utils/trainingMath';
 import { resolveTodayTraining } from './utils/todayTraining';
 import {
@@ -218,6 +223,13 @@ function PlanCnpApp() {
   );
 
   const [activeTab, setActiveTab] = useState<MainTab>('hoy');
+  const [nutritionDisabled, setNutritionDisabledState] = useState<boolean>(() =>
+    loadNutritionDisabled()
+  );
+  const handleToggleNutritionDisabled = useCallback((disabled: boolean) => {
+    setNutritionDisabledState(disabled);
+    saveNutritionDisabled(disabled);
+  }, []);
   const [selectedDayKey, setSelectedDayKey] = useState<DayKey>(() =>
     getDayKeyFromDate(getTodayISO())
   );
@@ -310,6 +322,15 @@ function PlanCnpApp() {
     applyTopicVerificationUpdates: studyStore.applyTopicVerificationUpdates,
     priorityTemas: priorityTopicOrder,
     onCompletedToast: showToast,
+  });
+
+  const autoDriveSync = useAutoDriveSync({
+    driveAccessToken: store.driveAccessToken,
+    driveTemarioIndex: studyStore.studyState.driveTemarioIndex,
+    saveDriveTemarioIndex: studyStore.saveDriveTemarioIndex,
+    checkDriveBankInBackground: studyStore.checkDriveBankInBackground,
+    priorityTemas: priorityTopicOrder,
+    syncNonce: driveSyncNonce,
   });
 
   const handleSelectDailyTopic = useCallback(
@@ -839,6 +860,7 @@ function PlanCnpApp() {
     weights: store.bodyWeights,
     todayKcal: todayNutritionTotals.eatenKcal,
     todayProt: todayNutritionTotals.eatenProt,
+    nutritionDisabled,
     studyAvgScore: studySummary.avgScore,
     studyCutoff: studySummary.cutoff,
     studyHistory: studyStore.history,
@@ -958,17 +980,9 @@ function PlanCnpApp() {
   }, []);
 
   const computeBestProjected1000m = useCallback(() => {
-    let projected = store.profile.target1000mSec;
-    let best: number | null = null;
-    for (const r of store.logs) {
-      if (r.modality === 'run' && r.distanceKm >= 0.8 && r.avgPaceSecPerKm > 0) {
-        const p = project1000mSeconds(r.distanceKm, r.avgPaceSecPerKm * r.distanceKm);
-        if (p !== null && (best === null || p < best)) best = p;
-      }
-    }
-    if (best !== null) projected = best;
-    return projected;
-  }, [store.logs, store.profile.target1000mSec]);
+    const summary = computeRunningProgressSummary(store.logs, todayIso);
+    return summary.projected1000mSec ?? store.profile.target1000mSec;
+  }, [store.logs, store.profile.target1000mSec, todayIso]);
 
   const triggerDailySummaryWhatsApp = useCallback(() => {
     const payload = formatDailySummaryWhatsAppMessage({
@@ -1112,6 +1126,14 @@ function PlanCnpApp() {
       dudas?: boolean[];
     }): Promise<void> => {
       await studyStore.recordQuizCompletion(params);
+      if (params.questions && params.answers && params.dudas) {
+        void coachSync.saveAndSyncExamReview({
+          record: params.record,
+          questions: params.questions,
+          answers: params.answers,
+          dudas: params.dudas,
+        });
+      }
       if (coachSync.autoWhatsAppPrompt) {
         setWhatsappPayload(
           formatStudyWhatsAppMessage(
@@ -1131,8 +1153,7 @@ function PlanCnpApp() {
     },
     [
       studyStore,
-      coachSync.autoWhatsAppPrompt,
-      coachSync.coachUrl,
+      coachSync,
       store.profile.displayName,
     ]
   );
@@ -1254,18 +1275,25 @@ function PlanCnpApp() {
           >
             {navItems.map((item) => {
               const active = activeTab === item.id;
+              const isOff = item.id === 'nutricion' && nutritionDisabled;
               return (
                 <button
                   key={item.id}
                   type="button"
+                  title={isOff ? 'Nutrición apagada (pulsa para reactivar)' : undefined}
                   onClick={() => handleNavTabSelect(item.id)}
-                  className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+                  className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
                     active
                       ? 'border-sky-400 text-white font-semibold'
-                      : 'border-transparent text-slate-400 hover:text-white'
+                      : isOff
+                        ? 'border-transparent text-slate-500/70 hover:text-slate-300'
+                        : 'border-transparent text-slate-400 hover:text-white'
                   }`}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {isOff && (
+                    <span className="text-[10px] font-mono-num text-slate-500">Off</span>
+                  )}
                 </button>
               );
             })}
@@ -1627,6 +1655,7 @@ function PlanCnpApp() {
             weeklyTrainingPlan={store.weeklyTrainingPlan}
             syncStatus={store.syncStatus}
             todayNutrition={todayNutritionTotals}
+            nutritionDisabled={nutritionDisabled}
             studySummary={studySummary}
             onOpenStrength={handleOpenStrength}
             onOpenRun={handleOpenRun}
@@ -1676,6 +1705,7 @@ function PlanCnpApp() {
             logs={store.logs}
             studyHistory={studyStore.history}
             todayNutrition={todayNutritionTotals}
+            nutritionDisabled={nutritionDisabled}
             customTopics={customTopics}
             onSelectDailyTopic={handleSelectDailyTopic}
             onSetBlockStatus={scheduleStore.setBlockStatus}
@@ -2026,6 +2056,8 @@ function PlanCnpApp() {
             onResetInventoryChecked={nutritionStore.resetInventoryChecked}
             onAddScanHistory={nutritionStore.addScanHistory}
             onClearScanHistory={nutritionStore.clearScanHistory}
+            nutritionDisabled={nutritionDisabled}
+            onToggleNutritionDisabled={handleToggleNutritionDisabled}
             onToast={showToast}
           />
         )}
@@ -2070,6 +2102,10 @@ function PlanCnpApp() {
             onDeleteHistoryRecord={studyStore.deleteHistoryRecord}
             onBuildFullBackupPayload={studyStore.buildFullBackupPayload}
             driveAccessToken={store.driveAccessToken}
+            cachedDriveFileIds={autoDriveSync.cachedDriveFileIds}
+            driveAutoSyncing={autoDriveSync.driveAutoSyncing}
+            drivePrecaching={autoDriveSync.drivePrecaching}
+            onMarkDriveFileCached={autoDriveSync.markDriveFileCached}
             authLoading={store.authLoading}
             processedDriveFiles={studyStore.processedDriveFiles}
             driveBankMeta={studyStore.driveBankMeta}
@@ -2099,6 +2135,7 @@ function PlanCnpApp() {
             bodyWeights={store.bodyWeights}
             todayNutrition={todayNutritionTotals}
             nutritionState={nutritionStore.state}
+            nutritionDisabled={nutritionDisabled}
             studyState={studyStore.studyState}
             studyQuestions={studyStore.allQuestions}
             studyHistory={studyStore.history}
@@ -2130,6 +2167,7 @@ function PlanCnpApp() {
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
+            const isOff = item.id === 'nutricion' && nutritionDisabled;
             return (
               <button
                 key={item.id}
@@ -2139,12 +2177,16 @@ function PlanCnpApp() {
                   window.scrollTo({ top: 0, behavior: 'instant' });
                 }}
                 className={`flex flex-col items-center justify-center gap-1 min-h-[44px] cursor-pointer ${
-                  active ? 'text-sky-400' : 'text-slate-400'
+                  active
+                    ? 'text-sky-400'
+                    : isOff
+                      ? 'text-slate-600'
+                      : 'text-slate-400'
                 }`}
               >
                 <Icon className="w-5 h-5" />
                 <span className="text-[10px] sm:text-[11px] leading-none font-semibold tracking-tight truncate max-w-full px-0.5">
-                  {item.mobileLabel}
+                  {isOff ? 'Nutr. Off' : item.mobileLabel}
                 </span>
               </button>
             );

@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { doc, onSnapshot } from 'firebase/firestore';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import {
   Activity,
   BookOpen,
   CalendarCheck,
+  ChevronRight,
   Dumbbell,
   Footprints,
   RefreshCw,
@@ -16,7 +17,13 @@ import { db } from '../lib/firebase';
 import {
   COACH_LOCAL_PREVIEW_PREFIX,
   type CoachSnapshotDoc,
+  type CoachSnapshotTest,
 } from '../hooks/useCoachSync';
+import {
+  loadLocalExamReview,
+  sanitizeCoachExamReviewDoc,
+  type CoachExamReviewDoc,
+} from '../utils/examReviewSnapshot';
 import {
   computeGeneralSimulacroStats,
   INTERNAL_COMPAT_CUTOFF,
@@ -24,6 +31,7 @@ import {
   splitCoachTestsByExamType,
 } from '../utils/studyStats';
 import { formatClock, formatPace } from '../utils/trainingMath';
+import { CoachExamReviewModal } from './CoachExamReviewModal';
 
 interface CoachPortalViewProps {
   shareCode: string;
@@ -92,6 +100,65 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
   const [updatedLabel, setUpdatedLabel] = useState<string>('En directo');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Interactive full exam review modal state
+  const [selectedExam, setSelectedExam] = useState<CoachSnapshotTest | null>(null);
+  const [examReviewDoc, setExamReviewDoc] = useState<CoachExamReviewDoc | null>(null);
+  const [examReviewLoading, setExamReviewLoading] = useState(false);
+  const [examReviewError, setExamReviewError] = useState<string | null>(null);
+
+  const handleOpenExamReview = useCallback(
+    async (test: CoachSnapshotTest) => {
+      setSelectedExam(test);
+      setExamReviewDoc(null);
+      setExamReviewError(null);
+
+      const examId = test.id?.trim();
+      if (!examId) {
+        setExamReviewLoading(false);
+        setExamReviewError(
+          'Este examen es anterior al registro pregunta a pregunta, así que solo dispone del resumen de nota y aciertos.'
+        );
+        return;
+      }
+
+      // Check local cache first for instant same-browser preview / offline resilience
+      const localDoc = loadLocalExamReview(examId);
+      if (localDoc) {
+        setExamReviewDoc(localDoc);
+        setExamReviewLoading(false);
+      } else {
+        setExamReviewLoading(true);
+      }
+
+      try {
+        const snap = await getDoc(doc(db, 'coachSnapshots', shareCode, 'examReviews', examId));
+        if (snap.exists()) {
+          const parsed = sanitizeCoachExamReviewDoc(snap.data());
+          if (parsed) {
+            setExamReviewDoc(parsed);
+            setExamReviewError(null);
+            setExamReviewLoading(false);
+            return;
+          }
+        }
+        if (!localDoc) {
+          setExamReviewError(
+            'El detalle completo de este examen no está sincronizado todavía. Pide al opositor que pulse Sync o complete un nuevo examen.'
+          );
+        }
+      } catch {
+        if (!localDoc) {
+          setExamReviewError(
+            'No se pudo cargar el detalle del examen desde la nube. Comprueba tu conexión o inténtalo de nuevo.'
+          );
+        }
+      } finally {
+        setExamReviewLoading(false);
+      }
+    },
+    [shareCode]
+  );
 
   useEffect(() => {
     if (!/^[a-zA-Z0-9_-]{16,64}$/.test(shareCode)) {
@@ -543,29 +610,47 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                   <div className="divide-y divide-[#223047]">
                     {derived.simulacros100.slice(0, 5).map((t, i) => {
                       const isStrong = t.score >= 5;
+                      const wrongCount =
+                        typeof t.wrong === 'number'
+                          ? t.wrong
+                          : Math.max(0, t.total - t.correct - (t.blank ?? 0));
                       return (
-                        <div
-                          key={`sim_${t.date}_${i}`}
-                          className="py-2 flex items-center justify-between gap-2 text-xs"
+                        <button
+                          key={`sim_${t.id || t.date}_${i}`}
+                          type="button"
+                          data-testid={`coach-exam-row-${t.id || `sim_${i}`}`}
+                          onClick={() => void handleOpenExamReview(t)}
+                          className="w-full py-2.5 px-2 -mx-2 rounded-lg hover:bg-[#090e17] transition-colors flex items-center justify-between gap-2 text-xs text-left cursor-pointer group"
                         >
                           <div className="min-w-0">
-                            <div className="font-semibold text-white truncate">{t.label}</div>
+                            <div className="font-semibold text-white group-hover:text-emerald-300 transition-colors truncate">
+                              {t.label}
+                            </div>
                             <div className="text-[11px] text-slate-400 font-mono-num">
-                              {formatShortDate(t.date)} · {t.correct}/{t.total} aciertos
+                              {formatShortDate(t.date)} · {t.correct} ok · {wrongCount} fallos
+                              {typeof t.dudaCount === 'number' && t.dudaCount > 0
+                                ? ` · ${t.dudaCount} dudas`
+                                : ''}
                             </div>
                           </div>
-                          <span
-                            className={`font-mono-num font-bold px-2 py-0.5 rounded-md border shrink-0 ${
-                              isStrong
-                                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                                : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
-                            }`}
-                          >
-                            {t.score.toFixed(2)} / 10
-                          </span>
-                        </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span
+                              className={`font-mono-num font-bold px-2 py-0.5 rounded-md border ${
+                                isStrong
+                                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                                  : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                              }`}
+                            >
+                              {t.score.toFixed(2)} / 10
+                            </span>
+                            <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-white transition-colors" />
+                          </div>
+                        </button>
                       );
                     })}
+                    <p className="pt-2 text-[11px] text-slate-400">
+                      Pulsa en cualquier simulacro para abrir el examen completo con fallos, blancas y dudas.
+                    </p>
                   </div>
                 )}
               </section>
@@ -690,25 +775,41 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                 {derived.topicTests.length > 0 && (
                   <div className="divide-y divide-[#223047]">
                     {derived.topicTests.slice(0, 5).map((t, i) => {
-                      const pct =
-                        t.total > 0 ? Math.round((t.correct / t.total) * 100) : 0;
+                      const wrongCount =
+                        typeof t.wrong === 'number'
+                          ? t.wrong
+                          : Math.max(0, t.total - t.correct - (t.blank ?? 0));
                       return (
-                        <div
-                          key={`topic_${t.date}_${i}`}
-                          className="py-2 flex items-center justify-between gap-2 text-xs"
+                        <button
+                          key={`topic_${t.id || t.date}_${i}`}
+                          type="button"
+                          data-testid={`coach-exam-row-${t.id || `topic_${i}`}`}
+                          onClick={() => void handleOpenExamReview(t)}
+                          className="w-full py-2.5 px-2 -mx-2 rounded-lg hover:bg-[#090e17] transition-colors flex items-center justify-between gap-2 text-xs text-left cursor-pointer group"
                         >
                           <div className="min-w-0">
-                            <div className="font-semibold text-white truncate">{t.label}</div>
+                            <div className="font-semibold text-white group-hover:text-sky-300 transition-colors truncate">
+                              {t.label}
+                            </div>
                             <div className="text-[11px] text-slate-400 font-mono-num">
-                              {formatShortDate(t.date)} · {t.correct}/{t.total} ({pct}%)
+                              {formatShortDate(t.date)} · {t.correct} ok · {wrongCount} fallos
+                              {typeof t.dudaCount === 'number' && t.dudaCount > 0
+                                ? ` · ${t.dudaCount} dudas`
+                                : ''}
                             </div>
                           </div>
-                          <span className="font-mono-num font-bold px-2 py-0.5 rounded-md border shrink-0 bg-sky-500/15 border-sky-500/35 text-sky-300">
-                            {t.score.toFixed(2)} / 10
-                          </span>
-                        </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-mono-num font-bold px-2 py-0.5 rounded-md border bg-sky-500/15 border-sky-500/35 text-sky-300">
+                              {t.score.toFixed(2)} / 10
+                            </span>
+                            <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-white transition-colors" />
+                          </div>
+                        </button>
                       );
                     })}
+                    <p className="pt-2 text-[11px] text-slate-400">
+                      Pulsa en cualquier test para revisar todas las preguntas, fallos y dudas.
+                    </p>
                   </div>
                 )}
               </section>
@@ -720,7 +821,7 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                 <div>
                   <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
                     <Scale className="w-4 h-4 text-amber-300" />
-                    Peso Corporal & Nutrición Hoy
+                    {snapshot.nutritionDisabled ? 'Peso Corporal' : 'Peso Corporal & Nutrición Hoy'}
                   </h2>
                   <p className="text-[11px] text-slate-400">
                     Actual {snapshot.currentWeightKg.toFixed(1)} kg · Meta {snapshot.targetWeightKg.toFixed(1)} kg
@@ -731,7 +832,7 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-center">
+              <div className={`grid grid-cols-1 ${snapshot.nutritionDisabled ? '' : 'lg:grid-cols-2'} gap-4 items-center`}>
                 {derived.weightsChrono.length > 0 ? (() => {
                   const pts = derived.weightsChrono;
                   let minV = snapshot.targetWeightKg - 0.5;
@@ -801,41 +902,43 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                   </div>
                 )}
 
-                {/* Nutrition Kcal + Protein Dual Bars */}
-                <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3.5 space-y-3">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-200">
-                    <Utensils className="w-3.5 h-3.5 text-emerald-400" />
-                    Ingesta de hoy
+                {/* Nutrition Kcal + Protein Dual Bars (hidden when Nutrition tab is powered off) */}
+                {!snapshot.nutritionDisabled && (
+                  <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3.5 space-y-3">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-200">
+                      <Utensils className="w-3.5 h-3.5 text-emerald-400" />
+                      Ingesta de hoy
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-xs font-mono-num">
+                        <span className="text-slate-400">Calorías</span>
+                        <span className="text-white font-bold">
+                          {snapshot.todayKcal} / {snapshot.targetKcal} kcal ({derived.kcalPct}%)
+                        </span>
+                      </div>
+                      <div className="h-2 rounded-full bg-[#1a2538] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-emerald-400"
+                          style={{ width: `${derived.kcalPct}%` }}
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-xs font-mono-num">
+                        <span className="text-slate-400">Proteína</span>
+                        <span className="text-sky-300 font-bold">
+                          {snapshot.todayProt} / {snapshot.targetProt} g ({derived.protPct}%)
+                        </span>
+                      </div>
+                      <div className="h-2 rounded-full bg-[#1a2538] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-sky-400"
+                          style={{ width: `${derived.protPct}%` }}
+                        />
+                      </div>
+                    </div>
                   </div>
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-xs font-mono-num">
-                      <span className="text-slate-400">Calorías</span>
-                      <span className="text-white font-bold">
-                        {snapshot.todayKcal} / {snapshot.targetKcal} kcal ({derived.kcalPct}%)
-                      </span>
-                    </div>
-                    <div className="h-2 rounded-full bg-[#1a2538] overflow-hidden">
-                      <div
-                        className="h-full rounded-full bg-emerald-400"
-                        style={{ width: `${derived.kcalPct}%` }}
-                      />
-                    </div>
-                  </div>
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-xs font-mono-num">
-                      <span className="text-slate-400">Proteína</span>
-                      <span className="text-sky-300 font-bold">
-                        {snapshot.todayProt} / {snapshot.targetProt} g ({derived.protPct}%)
-                      </span>
-                    </div>
-                    <div className="h-2 rounded-full bg-[#1a2538] overflow-hidden">
-                      <div
-                        className="h-full rounded-full bg-sky-400"
-                        style={{ width: `${derived.protPct}%` }}
-                      />
-                    </div>
-                  </div>
-                </div>
+                )}
               </div>
             </section>
 
@@ -906,6 +1009,19 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
           </>
         )}
       </main>
+
+      <CoachExamReviewModal
+        open={selectedExam !== null}
+        summaryTest={selectedExam}
+        reviewDoc={examReviewDoc}
+        loading={examReviewLoading}
+        error={examReviewError}
+        onClose={() => {
+          setSelectedExam(null);
+          setExamReviewDoc(null);
+          setExamReviewError(null);
+        }}
+      />
     </div>
   );
 };

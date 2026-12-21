@@ -55,6 +55,7 @@ interface WeekOverviewProps {
     completedCount: number;
     totalSlots: number;
   };
+  nutritionDisabled?: boolean;
   studySummary: {
     totalQuestions: number;
     testsCount: number;
@@ -104,6 +105,7 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
   weeklyTrainingPlan,
   syncStatus,
   todayNutrition,
+  nutritionDisabled = false,
   studySummary,
   onOpenStrength,
   onOpenRun,
@@ -556,44 +558,49 @@ export const WeekOverview: React.FC<WeekOverviewProps> = ({
         </section>
       </div>
 
-      {/* Unified Plan CNP Live Hub: Nutrición Hoy + Estudio Edupol 2026 */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        <section className="rounded-2xl bg-[#111927] border border-[#223047] p-5 flex flex-col justify-between gap-4">
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-emerald-400">
-                <Utensils className="w-4 h-4" aria-hidden="true" />
-                <h2 className="text-sm font-bold text-white">Nutrición hoy · Plan Déficit</h2>
+      {/* Unified Plan CNP Live Hub: Nutrición Hoy (when enabled) + Estudio Edupol 2026 */}
+      <div className={`grid grid-cols-1 ${nutritionDisabled ? '' : 'md:grid-cols-2'} gap-5`}>
+        {!nutritionDisabled && (
+          <section
+            data-testid="hoy-nutrition-card"
+            className="rounded-2xl bg-[#111927] border border-[#223047] p-5 flex flex-col justify-between gap-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-emerald-400">
+                  <Utensils className="w-4 h-4" aria-hidden="true" />
+                  <h2 className="text-sm font-bold text-white">Nutrición hoy · Plan Déficit</h2>
+                </div>
+                <p className="text-xs text-slate-400">
+                  {todayNutrition.completedCount}/{todayNutrition.totalSlots} comidas registradas
+                  {todayBurn > 0 ? ` · Entrenamiento hoy −${todayBurn} kcal` : ''}
+                </p>
               </div>
-              <p className="text-xs text-slate-400">
-                {todayNutrition.completedCount}/{todayNutrition.totalSlots} comidas registradas
-                {todayBurn > 0 ? ` · Entrenamiento hoy −${todayBurn} kcal` : ''}
-              </p>
+              <button
+                type="button"
+                onClick={onOpenNutrition}
+                className="min-h-[36px] px-3 rounded-xl bg-emerald-400/15 border border-emerald-400/40 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950 text-xs font-bold inline-flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
+              >
+                Abrir <ArrowRight className="w-3.5 h-3.5" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={onOpenNutrition}
-              className="min-h-[36px] px-3 rounded-xl bg-emerald-400/15 border border-emerald-400/40 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950 text-xs font-bold inline-flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
-            >
-              Abrir <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3">
-              <div className="text-[11px] text-slate-400">Calorías</div>
-              <div className="font-mono-num text-lg font-bold text-emerald-400 mt-0.5">
-                {todayNutrition.eatenKcal} <span className="text-xs font-normal text-slate-400">/ {todayNutrition.kcalTarget}</span>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3">
+                <div className="text-[11px] text-slate-400">Calorías</div>
+                <div className="font-mono-num text-lg font-bold text-emerald-400 mt-0.5">
+                  {todayNutrition.eatenKcal} <span className="text-xs font-normal text-slate-400">/ {todayNutrition.kcalTarget}</span>
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3">
+                <div className="text-[11px] text-slate-400">Proteína</div>
+                <div className="font-mono-num text-lg font-bold text-sky-400 mt-0.5">
+                  {todayNutrition.eatenProt} g <span className="text-xs font-normal text-slate-400">/ {todayNutrition.protTarget} g</span>
+                </div>
               </div>
             </div>
-            <div className="rounded-xl bg-[#090e17] border border-[#223047] p-3">
-              <div className="text-[11px] text-slate-400">Proteína</div>
-              <div className="font-mono-num text-lg font-bold text-sky-400 mt-0.5">
-                {todayNutrition.eatenProt} g <span className="text-xs font-normal text-slate-400">/ {todayNutrition.protTarget} g</span>
-              </div>
-            </div>
-          </div>
-        </section>
+          </section>
+        )}
 
         <section className="rounded-2xl bg-[#111927] border border-[#223047] p-5 flex flex-col justify-between gap-4">
           <div className="flex items-start justify-between gap-3">

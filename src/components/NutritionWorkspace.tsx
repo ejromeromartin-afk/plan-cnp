@@ -11,6 +11,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  Power,
   RefreshCw,
   RotateCcw,
   Search,
@@ -110,6 +111,8 @@ interface NutritionWorkspaceProps {
     dayId: NutritionDayId;
   }) => void;
   onClearScanHistory: () => void;
+  nutritionDisabled: boolean;
+  onToggleNutritionDisabled: (disabled: boolean) => void;
   onToast: (msg: string) => void;
 }
 
@@ -177,6 +180,8 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
   onResetInventoryChecked,
   onAddScanHistory,
   onClearScanHistory,
+  nutritionDisabled,
+  onToggleNutritionDisabled,
   onToast,
 }) => {
   const todayDayId = getTodayNutritionDayId();
@@ -388,6 +393,42 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
 
   const extrasForDay = nutritionState.extraMeals[selectedDayId] || [];
 
+  if (nutritionDisabled) {
+    return (
+      <section
+        data-testid="nutrition-disabled-state"
+        aria-label="Pestaña de Nutrición apagada"
+        className="rounded-2xl bg-[#111927] border border-[#223047] px-6 py-12 sm:py-16 text-center max-w-xl mx-auto my-4 space-y-5"
+      >
+        <div className="w-12 h-12 rounded-2xl bg-[#090e17] border border-[#223047] flex items-center justify-center mx-auto text-slate-400">
+          <Power className="w-6 h-6" aria-hidden="true" />
+        </div>
+        <div className="space-y-1.5">
+          <h1 className="font-display text-2xl font-bold text-white">
+            Pestaña de Nutrición apagada
+          </h1>
+          <p className="text-sm text-slate-400 max-w-md mx-auto leading-relaxed">
+            Has pausado el seguimiento de comidas y macros. No aparecerá en Hoy, Horarios ni Progreso, y tus datos guardados se conservan intactos.
+          </p>
+        </div>
+        <div className="pt-1">
+          <button
+            type="button"
+            data-testid="enable-nutrition-btn"
+            onClick={() => {
+              onToggleNutritionDisabled(false);
+              onToast('Pestaña de Nutrición encendida de nuevo');
+            }}
+            className="min-h-[44px] px-5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+          >
+            <Power className="w-4 h-4" aria-hidden="true" />
+            Encender pestaña de Nutrición
+          </button>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <div className="space-y-4">
       {/* Ultra-compact top bar: Sub-tabs + tiny daily macros (Desayuno starts immediately below) */}
@@ -395,45 +436,61 @@ export const NutritionWorkspace: React.FC<NutritionWorkspaceProps> = ({
         aria-label="Plan del día"
         className="rounded-xl bg-[#111927] border border-[#223047] px-3 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5"
       >
-        <div
-          role="tablist"
-          aria-label="Secciones de nutrición"
-          className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#090e17] border border-[#223047] self-start"
-        >
-          {(
-            [
-              { id: 'menu', label: 'Menú' },
-              { id: 'nevera', label: 'Nevera' },
-              { id: 'improvisar', label: 'Improvisar' },
-              { id: 'escaner', label: 'Escáner IA' },
-            ] as Array<{ id: NutritionSubTab; label: string }>
-          ).map((t) => (
-            <button
-              key={t.id}
-              role="tab"
-              type="button"
-              aria-selected={subTab === t.id}
-              onClick={() => setSubTab(t.id)}
-              className={`min-h-[34px] px-2.5 sm:px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                subTab === t.id
-                  ? 'bg-emerald-400 text-slate-950 font-bold'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="tablist"
+            aria-label="Secciones de nutrición"
+            className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#090e17] border border-[#223047] self-start"
+          >
+            {(
+              [
+                { id: 'menu', label: 'Menú' },
+                { id: 'nevera', label: 'Nevera' },
+                { id: 'improvisar', label: 'Improvisar' },
+                { id: 'escaner', label: 'Escáner IA' },
+              ] as Array<{ id: NutritionSubTab; label: string }>
+            ).map((t) => (
+              <button
+                key={t.id}
+                role="tab"
+                type="button"
+                aria-selected={subTab === t.id}
+                onClick={() => setSubTab(t.id)}
+                className={`min-h-[34px] px-2.5 sm:px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  subTab === t.id
+                    ? 'bg-emerald-400 text-slate-950 font-bold'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
 
-        <button
-          type="button"
-          onClick={() => setShowTopPdfImport((v) => !v)}
-          aria-expanded={showTopPdfImport}
-          className="min-h-[34px] px-3 rounded-lg bg-emerald-400/15 border border-emerald-400/45 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap self-start lg:self-auto transition-colors cursor-pointer"
-        >
-          <FileUp className="w-3.5 h-3.5" aria-hidden="true" />
-          {showTopPdfImport ? 'Ocultar PDF' : 'Subir Menú PDF'}
-        </button>
+          <button
+            type="button"
+            onClick={() => setShowTopPdfImport((v) => !v)}
+            aria-expanded={showTopPdfImport}
+            className="min-h-[34px] px-3 rounded-lg bg-emerald-400/15 border border-emerald-400/45 text-emerald-300 hover:bg-emerald-400 hover:text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+          >
+            <FileUp className="w-3.5 h-3.5" aria-hidden="true" />
+            {showTopPdfImport ? 'Ocultar PDF' : 'Subir Menú PDF'}
+          </button>
+
+          <button
+            type="button"
+            data-testid="disable-nutrition-btn"
+            onClick={() => {
+              onToggleNutritionDisabled(true);
+              onToast('Pestaña de Nutrición apagada. Puedes reactivarla cuando quieras.');
+            }}
+            title="Ocultar Nutrición de Hoy y Progreso mientras no la utilices"
+            className="min-h-[34px] px-3 rounded-lg bg-[#090e17] border border-[#223047] hover:border-rose-400/50 text-slate-300 hover:text-rose-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+          >
+            <Power className="w-3.5 h-3.5" aria-hidden="true" />
+            Apagar pestaña
+          </button>
+        </div>
 
         {/* Live 4-Macro Strip (derived in real time from active date ingredients) */}
         <div

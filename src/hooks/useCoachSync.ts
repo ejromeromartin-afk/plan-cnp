@@ -8,9 +8,17 @@ import {
   raceWithFirestoreQuotaPause,
   reportFirestoreError,
 } from '../lib/firebase';
-import type { StudyExamType, StudyHistoryRecord } from '../types/study';
+import type { StudyExamType, StudyHistoryRecord, StudyQuestion } from '../types/study';
 import type { AthleteProfile, BodyWeightEntry, WorkoutLog } from '../types/training';
-import { shouldPublishCoachSnapshot } from '../utils/cloudSyncPolicy';
+import { sanitizeFirestoreDocId, shouldPublishCoachSnapshot } from '../utils/cloudSyncPolicy';
+import {
+  buildCoachExamReviewDoc,
+  hasLocalExamReview,
+  loadLocalExamReview,
+  saveLocalExamReview,
+  type CoachExamReviewDoc,
+} from '../utils/examReviewSnapshot';
+import { computeRunningProgressSummary } from '../utils/progressMetrics';
 import type { ScheduleAdherenceMetrics } from '../utils/scheduleMetrics';
 import {
   classifyStudyExamType,
@@ -18,11 +26,11 @@ import {
   INTERNAL_COMPAT_CUTOFF,
   splitCoachTestsByExamType,
 } from '../utils/studyStats';
-import { project1000mSeconds } from '../utils/trainingMath';
 
 const SHARE_CODE_KEY = 'plan_cnp_coach_share_code_v1';
 const WHATSAPP_AUTO_PROMPT_KEY = 'plan_cnp_whatsapp_auto_prompt_v1';
 export const COACH_LOCAL_PREVIEW_PREFIX = 'plan_cnp_coach_local_preview_v1_';
+const UPLOADED_REVIEWS_KEY_PREFIX = 'plan_cnp_coach_uploaded_reviews_v1_';
 
 export interface CoachSnapshotWorkout {
   date: string;
@@ -43,12 +51,21 @@ export interface CoachSnapshotWeight {
 }
 
 export interface CoachSnapshotTest {
+  id?: string;
   date: string;
   label: string;
   score: number;
+  scoreNoDudas?: number;
   correct: number;
+  wrong?: number;
+  blank?: number;
+  dudaCount?: number;
+  dudaRight?: number;
+  dudaWrong?: number;
+  timeSpent?: number;
   total: number;
   examType: StudyExamType;
+  hasFullReview?: boolean;
 }
 
 export interface CoachSnapshotDoc {
@@ -65,6 +82,7 @@ export interface CoachSnapshotDoc {
   targetKcal: number;
   todayProt: number;
   targetProt: number;
+  nutritionDisabled?: boolean;
   scheduleDailyPct: number;
   scheduleWeeklyPct: number;
   scheduleMonthlyPct: number;
@@ -113,15 +131,51 @@ function loadAutoPrompt(): boolean {
   }
 }
 
+function loadUploadedReviewIds(uid: string, shareCode: string): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(`${UPLOADED_REVIEWS_KEY_PREFIX}${uid}_${shareCode}`);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((x): x is string => typeof x === 'string' && x.length > 0))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveUploadedReviewIds(uid: string, shareCode: string, ids: ReadonlySet<string>): void {
+  try {
+    window.localStorage.setItem(
+      `${UPLOADED_REVIEWS_KEY_PREFIX}${uid}_${shareCode}`,
+      JSON.stringify(Array.from(ids).slice(-40))
+    );
+  } catch {
+    // Ignore storage quota
+  }
+}
+
 function selectBalancedCoachTests(history: StudyHistoryRecord[], maxTotal = 10): CoachSnapshotTest[] {
-  const tagged = history.map((t) => ({
-    date: t.date,
-    label: t.label.slice(0, 120),
-    score: Number(t.score.toFixed(2)),
-    correct: t.correct,
-    total: t.total,
-    examType: classifyStudyExamType(t),
-  }));
+  const tagged: CoachSnapshotTest[] = history.map((t) => {
+    const safeId = sanitizeFirestoreDocId(t.id, 'sh');
+    return {
+      id: safeId,
+      date: String(t.date || ''),
+      label: String(t.label || 'Test CNP').slice(0, 120),
+      score: Number(t.score.toFixed(2)),
+      scoreNoDudas: Number((t.scoreNoDudas ?? t.score).toFixed(2)),
+      correct: t.correct,
+      wrong: t.wrong ?? Math.max(0, t.total - t.correct - (t.blank ?? 0)),
+      blank: t.blank ?? 0,
+      dudaCount: t.dudaCount ?? 0,
+      dudaRight: t.dudaRight ?? 0,
+      dudaWrong: t.dudaWrong ?? 0,
+      timeSpent: t.timeSpent ?? 0,
+      total: t.total,
+      examType: classifyStudyExamType(t),
+      hasFullReview: hasLocalExamReview(safeId),
+    };
+  });
 
   const { simulacros100, topicTests } = splitCoachTestsByExamType(tagged);
   const simTake = Math.min(simulacros100.length, 5);
@@ -157,6 +211,7 @@ export interface UseCoachSyncParams {
   weights: BodyWeightEntry[];
   todayKcal: number;
   todayProt: number;
+  nutritionDisabled?: boolean;
   studyAvgScore: number;
   studyCutoff: number;
   studyHistory: StudyHistoryRecord[];
@@ -171,6 +226,7 @@ export function useCoachSync(params: UseCoachSyncParams) {
   );
   const [lastPublishedAt, setLastPublishedAt] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
+  const [reviewVersion, setReviewVersion] = useState(0);
 
   const coachUrl =
     typeof window !== 'undefined'
@@ -187,16 +243,10 @@ export function useCoachSync(params: UseCoachSyncParams) {
   }, []);
 
   const snapshotObject: CoachSnapshotDoc = (() => {
-    let projected = params.profile.target1000mSec;
-    const runLogs = params.logs.filter(
-      (l) => l.modality === 'run' && l.distanceKm >= 0.8 && l.avgPaceSecPerKm > 0
-    );
-    let bestProj: number | null = null;
-    for (const r of runLogs) {
-      const p = project1000mSeconds(r.distanceKm, r.avgPaceSecPerKm * r.distanceKm);
-      if (p !== null && (bestProj === null || p < bestProj)) bestProj = p;
-    }
-    if (bestProj !== null) projected = bestProj;
+    // Use reviewVersion so hasFullReview recomputes immediately when a review is saved locally
+    void reviewVersion;
+    const runningSummary = computeRunningProgressSummary(params.logs);
+    const projected = runningSummary.projected1000mSec ?? params.profile.target1000mSec;
     const clamp = (val: number, min: number, max: number) =>
       Math.max(min, Math.min(max, Number.isFinite(val) ? val : min));
 
@@ -216,6 +266,7 @@ export function useCoachSync(params: UseCoachSyncParams) {
       targetKcal: Math.round(clamp(params.profile.targetKcal, 1000, 6000)),
       todayProt: Math.round(clamp(params.todayProt, 0, 600)),
       targetProt: Math.round(clamp(params.profile.targetProteinG, 40, 400)),
+      nutritionDisabled: Boolean(params.nutritionDisabled),
       scheduleDailyPct: Math.round(clamp(params.scheduleMetrics.daily.pct, 0, 100)),
       scheduleWeeklyPct: Math.round(clamp(params.scheduleMetrics.weekly.pct, 0, 100)),
       scheduleMonthlyPct: Math.round(clamp(params.scheduleMetrics.monthly.pct, 0, 100)),
@@ -224,9 +275,9 @@ export function useCoachSync(params: UseCoachSyncParams) {
       studyTestsCount: Math.round(clamp(allTestsSummary.testsCount, 0, 5000)),
       studyBankCount: Math.round(clamp(params.studyBankCount, 0, 50000)),
       recentWorkouts: params.logs.slice(0, 12).map((l) => ({
-        date: l.date,
-        title: l.title.slice(0, 100),
-        modality: l.modality,
+        date: String(l.date || ''),
+        title: String(l.title || 'Sesión').slice(0, 100),
+        modality: l.modality || 'run',
         durationMin: l.durationMin,
         distanceKm: Number((l.distanceKm || 0).toFixed(2)),
         avgPaceSecPerKm: Math.round(l.avgPaceSecPerKm || 0),
@@ -262,7 +313,6 @@ export function useCoachSync(params: UseCoachSyncParams) {
   const lastPublishedSignatureRef = useRef<string | null>(null);
   const inFlightRef = useRef(false);
 
-  // Hydrate last published signature for this uid+shareCode from localStorage to avoid redundant writes across reloads
   useEffect(() => {
     if (!params.user?.uid) {
       lastPublishedSignatureRef.current = null;
@@ -340,8 +390,93 @@ export function useCoachSync(params: UseCoachSyncParams) {
     []
   );
 
+  const uploadExamReviewDoc = useCallback(
+    async (reviewDoc: CoachExamReviewDoc): Promise<boolean> => {
+      const uid = latestPayloadRef.current.userId;
+      const activeShareCode = latestPayloadRef.current.payload.shareCode;
+      if (!uid || isFirestoreQuotaPaused()) return false;
+
+      const uploadedIds = loadUploadedReviewIds(uid, activeShareCode);
+      if (uploadedIds.has(reviewDoc.examId)) return true;
+
+      // Ensure parent coachSnapshots/{shareCode} exists first so Master Gate passes
+      const parentReady = await executePublish({ force: false, interactive: false });
+      if (!parentReady) {
+        await executePublish({ force: true, interactive: false });
+      }
+
+      const path = `coachSnapshots/${activeShareCode}/examReviews/${reviewDoc.examId}`;
+      try {
+        await raceWithFirestoreQuotaPause(
+          setDoc(doc(db, 'coachSnapshots', activeShareCode, 'examReviews', reviewDoc.examId), {
+            ...reviewDoc,
+            ownerId: uid,
+            shareCode: activeShareCode,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        uploadedIds.add(reviewDoc.examId);
+        saveUploadedReviewIds(uid, activeShareCode, uploadedIds);
+        return true;
+      } catch (error) {
+        reportFirestoreError(error, OperationType.WRITE, path);
+        return false;
+      }
+    },
+    [executePublish]
+  );
+
+  const saveAndSyncExamReview = useCallback(
+    async (input: {
+      record: StudyHistoryRecord;
+      questions: StudyQuestion[];
+      answers: Array<number | null>;
+      dudas: boolean[];
+    }): Promise<void> => {
+      const activeShareCode = latestPayloadRef.current.payload.shareCode;
+      const uid = latestPayloadRef.current.userId || 'local_preview';
+      const reviewDoc = buildCoachExamReviewDoc({
+        record: input.record,
+        questions: input.questions,
+        answers: input.answers,
+        dudas: input.dudas,
+        ownerId: uid,
+        shareCode: activeShareCode,
+      });
+      saveLocalExamReview(reviewDoc);
+      setReviewVersion((v) => v + 1);
+
+      if (latestPayloadRef.current.userId) {
+        await uploadExamReviewDoc(reviewDoc);
+      }
+    },
+    [uploadExamReviewDoc]
+  );
+
+  // Sync any locally stored exam reviews belonging to recentTests that haven't been uploaded yet
+  const syncPendingExamReviews = useCallback(async (): Promise<void> => {
+    const uid = latestPayloadRef.current.userId;
+    const activeShareCode = latestPayloadRef.current.payload.shareCode;
+    if (!uid || isFirestoreQuotaPaused()) return;
+
+    const uploadedIds = loadUploadedReviewIds(uid, activeShareCode);
+    const pendingIds = latestPayloadRef.current.payload.recentTests
+      .map((t) => t.id)
+      .filter(
+        (id): id is string =>
+          typeof id === 'string' && id.length > 0 && !uploadedIds.has(id) && hasLocalExamReview(id)
+      );
+
+    for (const examId of pendingIds) {
+      if (isFirestoreQuotaPaused()) break;
+      const localDoc = loadLocalExamReview(examId);
+      if (localDoc) {
+        await uploadExamReviewDoc(localDoc);
+      }
+    }
+  }, [uploadExamReviewDoc]);
+
   // Automatically update active coachSnapshots/{shareCode} when tests are completed or deleted
-  // (signature deduplication inside executePublish skips no-op writes to preserve Firestore quota).
   const studyHistoryFingerprint = params.studyHistory
     .map((h) => `${h.id}:${h.score}:${h.total}`)
     .join('|');
@@ -351,11 +486,11 @@ export function useCoachSync(params: UseCoachSyncParams) {
     if (!params.authReady || !params.user?.uid) return;
     if (prevHistoryFingerprintRef.current === null) {
       prevHistoryFingerprintRef.current = studyHistoryFingerprint;
-      // On first signed-in mount with existing tests, sync once if the stored signature differs
-      // (upgrades legacy snapshots that had studyTestsCount: 0).
       if (params.studyHistory.length > 0) {
         const initTimer = window.setTimeout(() => {
-          void executePublish({ force: false, interactive: false });
+          void executePublish({ force: false, interactive: false }).then(() =>
+            syncPendingExamReviews()
+          );
         }, 1200);
         return () => window.clearTimeout(initTimer);
       }
@@ -364,21 +499,34 @@ export function useCoachSync(params: UseCoachSyncParams) {
     if (prevHistoryFingerprintRef.current !== studyHistoryFingerprint) {
       prevHistoryFingerprintRef.current = studyHistoryFingerprint;
       const timer = window.setTimeout(() => {
-        void executePublish({ force: false, interactive: false });
+        void executePublish({ force: false, interactive: false }).then(() =>
+          syncPendingExamReviews()
+        );
       }, 500);
       return () => window.clearTimeout(timer);
     }
-  }, [params.authReady, params.user?.uid, params.studyHistory.length, studyHistoryFingerprint, executePublish]);
+  }, [
+    params.authReady,
+    params.user?.uid,
+    params.studyHistory.length,
+    studyHistoryFingerprint,
+    executePublish,
+    syncPendingExamReviews,
+  ]);
 
   const syncIfChanged = useCallback(async (): Promise<boolean> => {
-    return executePublish({ force: false, interactive: false });
-  }, [executePublish]);
+    const ok = await executePublish({ force: false, interactive: false });
+    if (ok) void syncPendingExamReviews();
+    return ok;
+  }, [executePublish, syncPendingExamReviews]);
 
   const publishNow = useCallback(
     async (options?: { force?: boolean }): Promise<boolean> => {
-      return executePublish({ force: options?.force ?? true, interactive: true });
+      const ok = await executePublish({ force: options?.force ?? true, interactive: true });
+      if (ok) await syncPendingExamReviews();
+      return ok;
     },
-    [executePublish]
+    [executePublish, syncPendingExamReviews]
   );
 
   const regenerateShareCode = useCallback(async () => {
@@ -408,6 +556,7 @@ export function useCoachSync(params: UseCoachSyncParams) {
     publishing,
     publishNow,
     syncIfChanged,
+    saveAndSyncExamReview,
     regenerateShareCode,
   };
 }

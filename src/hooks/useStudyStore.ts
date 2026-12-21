@@ -59,6 +59,7 @@ import {
   shouldApplyDriveBankUpdate,
   type DriveBankSyncMeta,
 } from '../utils/driveAppsScriptBank';
+import { shouldRunDriveBankAutoSync } from '../utils/driveAutoSync';
 import { sanitizeDriveTemarioIndex } from '../utils/driveTemarioSync';
 import {
   mergeTopicTouchMaps,
@@ -376,6 +377,9 @@ export function useStudyStore(user: User | null, authReady: boolean) {
   const studyStateSaveTimerRef = useRef<number | null>(null);
   const lastSyncedStudyStateSigRef = useRef<string | null>(null);
   const pendingStudyStatePayloadRef = useRef<StudyStateData | null>(null);
+  const lastDriveBankCheckAtRef = useRef<number>(0);
+  const driveBankMetaRef = useRef<DriveBankSyncMeta | null>(null);
+  driveBankMetaRef.current = driveBankMeta;
 
   const syncBankFromDriveAppsScript = useCallback(async (): Promise<{
     ok: boolean;
@@ -452,9 +456,88 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       };
     } finally {
       driveBankSyncInFlightRef.current = false;
+      lastDriveBankCheckAtRef.current = Date.now();
       setDriveBankSyncing(false);
     }
   }, [driveBankMeta]);
+
+  /**
+   * Silent, throttled background check of the Google Apps Script question bank.
+   * Safe to call on tab focus, network reconnect, and periodic intervals across the whole app.
+   */
+  const checkDriveBankInBackground = useCallback(async (force = false): Promise<boolean> => {
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+    if (
+      !shouldRunDriveBankAutoSync({
+        lastCheckedAtMs: lastDriveBankCheckAtRef.current,
+        isOnline,
+        inFlight: driveBankSyncInFlightRef.current,
+        force,
+      })
+    ) {
+      return false;
+    }
+
+    const checkEpoch = driveBankMutationEpochRef.current;
+    driveBankSyncInFlightRef.current = true;
+    lastDriveBankCheckAtRef.current = Date.now();
+
+    try {
+      const remoteBank = await fetchDriveAppsScriptBank(DRIVE_APPS_SCRIPT_BANK_URL);
+      if (driveBankMutationEpochRef.current !== checkEpoch) {
+        return false;
+      }
+
+      if (
+        !shouldApplyDriveBankUpdate(
+          driveBankMetaRef.current,
+          remoteBank.meta,
+          customQuestionsRef.current.length
+        )
+      ) {
+        return false;
+      }
+
+      const prevIds = new Set(customQuestionsRef.current.map((q) => q.id));
+      const { merged: rawMerged } = mergeDriveBankQuestions(
+        customQuestionsRef.current,
+        remoteBank.questions
+      );
+      const { nextQuestions: merged } = reclassifyQuestionBankLocally(rawMerged);
+      if (driveBankMutationEpochRef.current !== checkEpoch) {
+        return false;
+      }
+
+      customQuestionsRef.current = merged;
+      setCustomQuestions(merged);
+      setDriveBankMeta(remoteBank.meta);
+
+      await Promise.all([
+        saveCustomQuestionsToIdb(merged),
+        saveDriveBankMetaToIdb(remoteBank.meta),
+      ]);
+
+      const excludedNow = excludedQuestionIdsRef.current;
+      const activeTotalLoaded = merged.filter((q) => !excludedNow.has(q.id)).length;
+      const activeAddedCount = merged.filter(
+        (q) => !prevIds.has(q.id) && !excludedNow.has(q.id)
+      ).length;
+
+      if (activeAddedCount > 0) {
+        setDriveBankAutoUpdateNotice({
+          nonce: Date.now(),
+          totalLoaded: activeTotalLoaded,
+          addedCount: activeAddedCount,
+        });
+      }
+      return true;
+    } catch {
+      // Silent background error: keep local IndexedDB bank working seamlessly
+      return false;
+    } finally {
+      driveBankSyncInFlightRef.current = false;
+    }
+  }, []);
 
   // 1) Hydrate Schema v2 question bank and metadata immediately from IndexedDB (never blocking UI).
   // 2) In parallel, run a silent background check against the Google Apps Script URL when online:
@@ -519,6 +602,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
       // Wait for the parallel background Apps Script check without blocking initial render
       const remoteBank = await backgroundFetchPromise;
+      lastDriveBankCheckAtRef.current = Date.now();
       if (!active || !remoteBank) return;
       if (
         driveBankSyncInFlightRef.current ||
@@ -1632,6 +1716,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     driveBankSyncError,
     driveBankAutoUpdateNotice,
     syncBankFromDriveAppsScript,
+    checkDriveBankInBackground,
     markDriveFileProcessed,
     setCutoff,
     consumeNextPrintableSimNumber,

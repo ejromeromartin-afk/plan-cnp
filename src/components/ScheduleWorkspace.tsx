@@ -86,6 +86,7 @@ interface ScheduleWorkspaceProps {
     completedCount: number;
     totalSlots: number;
   };
+  nutritionDisabled?: boolean;
   customTopics: Partial<Record<DayKey, number>>;
   onSelectDailyTopic: (dayKey: DayKey, topicNum: number) => void;
   onSetBlockStatus: (dayKey: DayKey, blockId: string, status: ScheduleBlockStatus) => void;
@@ -125,6 +126,7 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
   logs,
   studyHistory,
   todayNutrition,
+  nutritionDisabled = false,
   customTopics,
   onSelectDailyTopic,
   onSetBlockStatus,
@@ -1057,21 +1059,23 @@ export const ScheduleWorkspace: React.FC<ScheduleWorkspaceProps> = ({
               </div>
             </button>
 
-            <button
-              type="button"
-              onClick={onOpenNutrition}
-              className="rounded-xl bg-[#090e17] border border-[#223047] hover:border-amber-400/60 p-2.5 text-left transition-colors cursor-pointer"
-            >
-              <div className="flex items-center gap-1.5 text-amber-300 text-[11px] font-bold">
-                <Utensils className="w-3.5 h-3.5" />
-                Nutrición
-              </div>
-              <div className="text-[10px] text-slate-400 mt-0.5 truncate">
-                {selectedDateIso === todayIso
-                  ? `${todayNutrition.eatenKcal} kcal`
-                  : 'Menú déficit'}
-              </div>
-            </button>
+            {!nutritionDisabled && (
+              <button
+                type="button"
+                onClick={onOpenNutrition}
+                className="rounded-xl bg-[#090e17] border border-[#223047] hover:border-amber-400/60 p-2.5 text-left transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-1.5 text-amber-300 text-[11px] font-bold">
+                  <Utensils className="w-3.5 h-3.5" />
+                  Nutrición
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5 truncate">
+                  {selectedDateIso === todayIso
+                    ? `${todayNutrition.eatenKcal} kcal`
+                    : 'Menú déficit'}
+                </div>
+              </button>
+            )}
 
             <button
               type="button"

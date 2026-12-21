@@ -514,6 +514,50 @@ service cloud.firestore {
             && data.recentTests[0].date is string
             && data.recentTests[0].label is string
             && data.recentTests[0].score is number))
+        && (!('nutritionDisabled' in data) || data.nutritionDisabled is bool)
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: CoachExamReview (on-demand full exam inspection for trainer)
+    function isValidCoachExamReview(data, shareCode, examId) {
+      return data.examId is string
+        && data.examId == examId
+        && isValidId(data.examId)
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.shareCode is string
+        && data.shareCode == shareCode
+        && data.shareCode.size() >= 16 && data.shareCode.size() <= 64
+        && isValidId(data.shareCode)
+        && data.date is string
+        && data.date.size() >= 1 && data.date.size() <= 40
+        && data.label is string
+        && data.label.size() >= 1 && data.label.size() <= 140
+        && data.examType in ['SIMULACRO_100', 'TEST_TEMA']
+        && data.total is number && data.total >= 1 && data.total <= 500
+        && data.correct is number && data.correct >= 0 && data.correct <= 500
+        && data.wrong is number && data.wrong >= 0 && data.wrong <= 500
+        && data.blank is number && data.blank >= 0 && data.blank <= 500
+        && data.score is number && data.score >= 0 && data.score <= 10
+        && data.scoreNoDudas is number && data.scoreNoDudas >= 0 && data.scoreNoDudas <= 10
+        && data.dudaCount is number && data.dudaCount >= 0 && data.dudaCount <= 500
+        && data.dudaRight is number && data.dudaRight >= 0 && data.dudaRight <= 500
+        && data.dudaWrong is number && data.dudaWrong >= 0 && data.dudaWrong <= 500
+        && data.timeSpent is number && data.timeSpent >= 0 && data.timeSpent <= 36000
+        && data.items is list
+        && data.items.size() <= 150
+        && (data.items.size() == 0
+          || (data.items[0] is map
+            && data.items[0].n is number
+            && data.items[0].enunciado is string && data.items[0].enunciado.size() <= 600
+            && data.items[0].optA is string && data.items[0].optA.size() <= 260
+            && data.items[0].optB is string && data.items[0].optB.size() <= 260
+            && data.items[0].optC is string && data.items[0].optC.size() <= 260
+            && data.items[0].correctIdx is number
+            && data.items[0].selectedIdx is number
+            && data.items[0].isDuda is bool
+            && data.items[0].retro is string && data.items[0].retro.size() <= 400))
         && data.updatedAt is timestamp;
     }
 
@@ -848,6 +892,7 @@ service cloud.firestore {
           'ownerId', 'shareCode', 'athleteName',
           'target1000mSec', 'projected1000mSec', 'currentPullupsMax', 'targetPullups',
           'currentWeightKg', 'targetWeightKg', 'todayKcal', 'targetKcal', 'todayProt', 'targetProt',
+          'nutritionDisabled',
           'scheduleDailyPct', 'scheduleWeeklyPct', 'scheduleMonthlyPct',
           'studyAvgScore', 'studyCutoff', 'studyTestsCount', 'studyBankCount',
           'recentWorkouts', 'recentWeights', 'recentTests', 'updatedAt'
@@ -865,6 +910,7 @@ service cloud.firestore {
           'athleteName',
           'target1000mSec', 'projected1000mSec', 'currentPullupsMax', 'targetPullups',
           'currentWeightKg', 'targetWeightKg', 'todayKcal', 'targetKcal', 'todayProt', 'targetProt',
+          'nutritionDisabled',
           'scheduleDailyPct', 'scheduleWeeklyPct', 'scheduleMonthlyPct',
           'studyAvgScore', 'studyCutoff', 'studyTestsCount', 'studyBankCount',
           'recentWorkouts', 'recentWeights', 'recentTests', 'updatedAt'
@@ -872,6 +918,54 @@ service cloud.firestore {
       allow delete: if isVerifiedOwner(existing().ownerId)
         && isValidId(shareCode)
         && shareCode.size() >= 16 && shareCode.size() <= 64;
+
+      // 12b. On-demand full exam reviews under coachSnapshots (Master Gate checks parent ownerId)
+      match /examReviews/{examId} {
+        allow get: if isValidId(shareCode)
+          && shareCode.size() >= 16 && shareCode.size() <= 64
+          && isValidId(examId);
+        allow list: if false;
+        allow create: if isVerifiedOwner(incoming().ownerId)
+          && isValidId(shareCode)
+          && shareCode.size() >= 16 && shareCode.size() <= 64
+          && isValidId(examId)
+          && incoming().keys().hasAll([
+            'examId', 'ownerId', 'shareCode', 'date', 'label', 'examType',
+            'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas',
+            'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'items', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'examId', 'ownerId', 'shareCode', 'date', 'label', 'examType',
+            'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas',
+            'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'items', 'updatedAt'
+          ])
+          && incoming().updatedAt == request.time
+          && isValidCoachExamReview(incoming(), shareCode, examId)
+          && exists(/databases/$(database)/documents/coachSnapshots/$(shareCode))
+          && get(/databases/$(database)/documents/coachSnapshots/$(shareCode)).data.ownerId == request.auth.uid;
+        allow update: if isVerifiedOwner(existing().ownerId)
+          && isValidId(shareCode)
+          && shareCode.size() >= 16 && shareCode.size() <= 64
+          && isValidId(examId)
+          && isValidCoachExamReview(incoming(), shareCode, examId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().shareCode == existing().shareCode
+          && incoming().examId == existing().examId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'date', 'label', 'examType',
+            'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas',
+            'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'items', 'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/coachSnapshots/$(shareCode))
+          && get(/databases/$(database)/documents/coachSnapshots/$(shareCode)).data.ownerId == request.auth.uid;
+        allow delete: if isVerifiedOwner(existing().ownerId)
+          && isValidId(shareCode)
+          && shareCode.size() >= 16 && shareCode.size() <= 64
+          && isValidId(examId)
+          && exists(/databases/$(database)/documents/coachSnapshots/$(shareCode))
+          && get(/databases/$(database)/documents/coachSnapshots/$(shareCode)).data.ownerId == request.auth.uid;
+      }
     }
   }
 }

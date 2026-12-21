@@ -744,6 +744,7 @@
         "targetKcal": { "type": "number" },
         "todayProt": { "type": "number" },
         "targetProt": { "type": "number" },
+        "nutritionDisabled": { "type": "boolean" },
         "scheduleDailyPct": { "type": "number" },
         "scheduleWeeklyPct": { "type": "number" },
         "scheduleMonthlyPct": { "type": "number" },
@@ -886,6 +887,81 @@
         }
       },
       "required": ["userId", "docKey", "pagesJson", "updatedAt"]
+    },
+    "CoachExamReview": {
+      "title": "CoachExamReview",
+      "description": "Zero-PII full question-by-question exam review document stored once per completed exam under /coachSnapshots/{shareCode}/examReviews/{examId} for on-demand trainer inspection.",
+      "type": "object",
+      "properties": {
+        "examId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shareCode": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "examType": {
+          "type": "string",
+          "enum": ["SIMULACRO_100", "TEST_TEMA"]
+        },
+        "total": { "type": "number" },
+        "correct": { "type": "number" },
+        "wrong": { "type": "number" },
+        "blank": { "type": "number" },
+        "score": { "type": "number" },
+        "scoreNoDudas": { "type": "number" },
+        "dudaCount": { "type": "number" },
+        "dudaRight": { "type": "number" },
+        "dudaWrong": { "type": "number" },
+        "timeSpent": { "type": "number" },
+        "items": {
+          "type": "array",
+          "description": "Bounded native list (max 150) of flat question review maps {n, tema, bloque, enunciado, optA, optB, optC, correctIdx, selectedIdx, isDuda, retro}."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "examId",
+        "ownerId",
+        "shareCode",
+        "date",
+        "label",
+        "examType",
+        "total",
+        "correct",
+        "wrong",
+        "blank",
+        "score",
+        "scoreNoDudas",
+        "dudaCount",
+        "dudaRight",
+        "dudaWrong",
+        "timeSpent",
+        "items",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -948,6 +1024,10 @@
     "/coachSnapshots/{shareCode}": {
       "schema": { "$ref": "#/entities/CoachSnapshot" },
       "description": "Read-only zero-PII progress snapshot for the athlete's personal trainer accessed via unguessable shareCode."
+    },
+    "/coachSnapshots/{shareCode}/examReviews/{examId}": {
+      "schema": { "$ref": "#/entities/CoachExamReview" },
+      "description": "On-demand zero-PII question-by-question exam review document for the personal trainer to inspect errors, blanks, and doubts."
     }
   }
 }
