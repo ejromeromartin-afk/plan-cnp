@@ -33,6 +33,7 @@ import type { PsicoHistoryRecord } from './data/psicosData';
 import { CoachPortalView } from './components/CoachPortalView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FocusWorkoutModal } from './components/FocusWorkoutModal';
+import { MondayScheduleReminderModal } from './components/MondayScheduleReminderModal';
 import { NotificationCenterModal } from './components/NotificationCenterModal';
 import { NutritionWorkspace } from './components/NutritionWorkspace';
 import { OfflineBanner, PWAInstallButton, PWAUpdateBanner } from './components/PWAInstallButton';
@@ -822,8 +823,12 @@ function PlanCnpApp() {
     [scheduleStore.schedule, todayIso, todayDayKey]
   );
 
-  // 30-min pre-session & Friday weigh-in notifications
-  const reminders = useReminders(scheduleStore.schedule, store.bodyWeights);
+  // 30-min pre-session, Friday weigh-in & Sunday/Monday weekly schedule update reminders
+  const reminders = useReminders(
+    scheduleStore.schedule,
+    store.bodyWeights,
+    scheduleStore.structureEditVersion
+  );
 
   // Separate Personal Trainer live sync (/coachSnapshots/{shareCode})
   const coachSync = useCoachSync({
@@ -1429,59 +1434,97 @@ function PlanCnpApp() {
         <PWAUpdateBanner />
         <OfflineBanner />
 
-        {/* Live In-App Reminder Banner (30-min pre-session or Friday weigh-in) */}
-        {reminders.activeBanner && (
-          <div
-            role="status"
-            className="mb-4 rounded-2xl bg-sky-500/15 border border-sky-400/50 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-          >
-            <div className="flex items-start gap-2.5">
-              {reminders.activeBanner.kind === 'friday_weigh_in' ? (
-                <Scale className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
-              ) : (
-                <BellRing className="w-5 h-5 text-sky-300 shrink-0 mt-0.5" />
-              )}
-              <div>
-                <div className="text-xs font-bold text-white">{reminders.activeBanner.title}</div>
-                <p className="text-xs text-slate-200 mt-0.5">{reminders.activeBanner.body}</p>
+        {/* Live In-App Reminder Banner (30-min pre-session, Friday weigh-in, or Sunday/Monday schedule update) */}
+        {reminders.activeBanner &&
+          !(
+            reminders.activeBanner.kind === 'monday_schedule_followup' &&
+            reminders.mondayScheduleModalOpen
+          ) && (
+            <div
+              role="status"
+              data-testid={`reminder-banner-${reminders.activeBanner.kind}`}
+              className={`mb-4 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                reminders.activeBanner.kind === 'sunday_schedule_update' ||
+                reminders.activeBanner.kind === 'monday_schedule_followup'
+                  ? 'bg-amber-500/15 border border-amber-400/50'
+                  : 'bg-sky-500/15 border border-sky-400/50'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                {reminders.activeBanner.kind === 'friday_weigh_in' ? (
+                  <Scale className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+                ) : reminders.activeBanner.kind === 'sunday_schedule_update' ||
+                  reminders.activeBanner.kind === 'monday_schedule_followup' ? (
+                  <CalendarRange className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+                ) : (
+                  <BellRing className="w-5 h-5 text-sky-300 shrink-0 mt-0.5" />
+                )}
+                <div>
+                  <div className="text-xs font-bold text-white">{reminders.activeBanner.title}</div>
+                  <p className="text-xs text-slate-200 mt-0.5">{reminders.activeBanner.body}</p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {reminders.activeBanner.kind === 'friday_weigh_in' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('progreso');
+                      setWeighInTriggerNonce((n) => n + 1);
+                      reminders.dismissBanner();
+                    }}
+                    className="min-h-[34px] px-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold cursor-pointer"
+                  >
+                    Registrar peso ahora
+                  </button>
+                ) : reminders.activeBanner.kind === 'sunday_schedule_update' ||
+                  reminders.activeBanner.kind === 'monday_schedule_followup' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('horarios');
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                        reminders.dismissBanner();
+                      }}
+                      className="min-h-[34px] px-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold cursor-pointer"
+                    >
+                      Actualizar horarios
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        reminders.markWeeklyScheduleUpdated();
+                        showToast('Horarios de la semana marcados como actualizados');
+                      }}
+                      className="min-h-[34px] px-3 rounded-lg bg-emerald-500/20 border border-emerald-400/45 hover:bg-emerald-500/30 text-emerald-200 text-xs font-bold cursor-pointer"
+                    >
+                      Ya actualizado
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('hoy');
+                      reminders.dismissBanner();
+                    }}
+                    className="min-h-[34px] px-3 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 text-xs font-bold cursor-pointer"
+                  >
+                    Ver horario
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={reminders.dismissBanner}
+                  aria-label="Cerrar recordatorio"
+                  className="p-1.5 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {reminders.activeBanner.kind === 'friday_weigh_in' ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTab('progreso');
-                    setWeighInTriggerNonce((n) => n + 1);
-                    reminders.dismissBanner();
-                  }}
-                  className="min-h-[34px] px-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold cursor-pointer"
-                >
-                  Registrar peso ahora
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTab('hoy');
-                    reminders.dismissBanner();
-                  }}
-                  className="min-h-[34px] px-3 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 text-xs font-bold cursor-pointer"
-                >
-                  Ver horario
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={reminders.dismissBanner}
-                aria-label="Cerrar recordatorio"
-                className="p-1.5 text-slate-300 hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-        )}
+          )}
 
         {(() => {
           const activeSyncMessage =
@@ -2194,6 +2237,23 @@ function PlanCnpApp() {
           }
         }}
         onToast={showToast}
+      />
+
+      {/* Monday First-Open Weekly Schedule Reminder Modal (when Sunday update was missed) */}
+      <MondayScheduleReminderModal
+        open={reminders.mondayScheduleModalOpen}
+        onGoToSchedule={() => {
+          reminders.snoozeMondayScheduleModal();
+          setActiveTab('horarios');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+        onMarkAlreadyUpdated={() => {
+          reminders.markWeeklyScheduleUpdated();
+          showToast('Horarios de esta semana marcados como actualizados');
+        }}
+        onRemindLater={() => {
+          reminders.snoozeMondayScheduleModal();
+        }}
       />
 
       {/* Non-blocking Raúl Visual Report Share Prompt (PNG Chart + Dynamic Text) */}

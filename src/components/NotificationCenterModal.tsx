@@ -68,7 +68,7 @@ export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = (
                 Notificaciones y Recordatorios
               </h2>
               <p className="text-xs text-slate-400">
-                Borradores de exámenes auditados, avisos 30 min antes y pesaje cada viernes
+                Borradores de exámenes, avisos 30 min antes, pesaje de viernes y horarios cada domingo
               </p>
             </div>
           </div>
@@ -275,6 +275,53 @@ export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = (
                   value={settings.fridayTime}
                   onChange={(e) => onUpdateSettings({ fridayTime: e.target.value || '08:00' })}
                   className="min-h-[36px] rounded-lg bg-[#111927] border border-[#223047] px-2.5 text-xs font-mono-num text-white outline-none focus:border-amber-400"
+                />
+              </div>
+            )}
+          </div>
+
+          <div
+            data-testid="sunday-schedule-reminder-setting"
+            className="rounded-xl bg-[#090e17] border border-[#223047] p-3.5 space-y-3"
+          >
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <div className="flex items-start gap-2.5">
+                <Calendar className="w-4 h-4 text-sky-300 mt-0.5 shrink-0" />
+                <div>
+                  <div className="text-sm font-semibold text-white">
+                    Actualizar horarios cada domingo
+                  </div>
+                  <div className="text-xs text-slate-400">
+                    Te avisa los domingos para preparar la semana siguiente; si no se hace, te lo recuerda lo primero al abrir la app el lunes
+                  </div>
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                disabled={!settings.enabled}
+                checked={settings.sundayScheduleUpdate}
+                onChange={(e) =>
+                  onUpdateSettings({ sundayScheduleUpdate: e.target.checked })
+                }
+                data-testid="sunday-schedule-reminder-toggle"
+                className="w-5 h-5 accent-sky-400 cursor-pointer"
+              />
+            </label>
+
+            {settings.enabled && settings.sundayScheduleUpdate && (
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-[#223047]">
+                <span className="text-xs text-slate-300 inline-flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-sky-300" />
+                  Hora del aviso de los domingos
+                </span>
+                <input
+                  type="time"
+                  value={settings.sundayScheduleTime}
+                  onChange={(e) =>
+                    onUpdateSettings({ sundayScheduleTime: e.target.value || '18:00' })
+                  }
+                  data-testid="sunday-schedule-reminder-time"
+                  className="min-h-[36px] rounded-lg bg-[#111927] border border-[#223047] px-2.5 text-xs font-mono-num text-white outline-none focus:border-sky-400"
                 />
               </div>
             )}

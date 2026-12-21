@@ -5,7 +5,9 @@ import {
   DEFAULT_REMINDER_SETTINGS,
   evaluateScheduleReminders,
   getNextUpcomingReminderText,
+  getTargetScheduleWeekMondayIso,
   sendBrowserNotification,
+  shouldShowMondayScheduleModal,
   type DueReminder,
   type ReminderSettings,
 } from '../utils/notifications';
@@ -13,6 +15,7 @@ import { getDayKeyFromDate, getTodayISO } from '../utils/trainingMath';
 
 const SETTINGS_KEY = 'plan_cnp_reminder_settings_v1';
 const SENT_KEYS_KEY = 'plan_cnp_reminder_sent_v1';
+const UPDATED_SCHEDULE_WEEKS_KEY = 'plan_cnp_schedule_updated_weeks_v1';
 
 function loadSettings(): ReminderSettings {
   try {
@@ -24,9 +27,19 @@ function loadSettings(): ReminderSettings {
       preSession30Min:
         typeof parsed.preSession30Min === 'boolean' ? parsed.preSession30Min : true,
       fridayWeighIn: typeof parsed.fridayWeighIn === 'boolean' ? parsed.fridayWeighIn : true,
-      fridayTime: typeof parsed.fridayTime === 'string' && /^\d{2}:\d{2}$/.test(parsed.fridayTime)
-        ? parsed.fridayTime
-        : '08:00',
+      fridayTime:
+        typeof parsed.fridayTime === 'string' && /^\d{2}:\d{2}$/.test(parsed.fridayTime)
+          ? parsed.fridayTime
+          : '08:00',
+      sundayScheduleUpdate:
+        typeof parsed.sundayScheduleUpdate === 'boolean'
+          ? parsed.sundayScheduleUpdate
+          : true,
+      sundayScheduleTime:
+        typeof parsed.sundayScheduleTime === 'string' &&
+        /^\d{2}:\d{2}$/.test(parsed.sundayScheduleTime)
+          ? parsed.sundayScheduleTime
+          : '18:00',
     };
   } catch {
     return DEFAULT_REMINDER_SETTINGS;
@@ -44,8 +57,19 @@ function loadSentKeys(): Record<string, boolean> {
   }
 }
 
-function trimSentKeys(map: Record<string, boolean>): Record<string, boolean> {
-  const keys = Object.keys(map).slice(-120);
+function loadUpdatedScheduleWeeks(): Record<string, boolean> {
+  try {
+    const raw = window.localStorage.getItem(UPDATED_SCHEDULE_WEEKS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, boolean>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function trimKeyMap(map: Record<string, boolean>, maxEntries = 120): Record<string, boolean> {
+  const keys = Object.keys(map).slice(-maxEntries);
   const out: Record<string, boolean> = {};
   for (const k of keys) out[k] = true;
   return out;
@@ -53,7 +77,8 @@ function trimSentKeys(map: Record<string, boolean>): Record<string, boolean> {
 
 export function useReminders(
   weeklySchedule: WeeklyScheduleData,
-  weights: BodyWeightEntry[]
+  weights: BodyWeightEntry[],
+  scheduleStructureVersion = 0
 ) {
   const [settings, setSettings] = useState<ReminderSettings>(() => loadSettings());
   const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>(() => {
@@ -65,8 +90,14 @@ export function useReminders(
     }
   });
   const [activeBanner, setActiveBanner] = useState<DueReminder | null>(null);
+  const [updatedScheduleWeeks, setUpdatedScheduleWeeks] = useState<Record<string, boolean>>(() =>
+    loadUpdatedScheduleWeeks()
+  );
+  const [mondayModalSnoozed, setMondayModalSnoozed] = useState(false);
 
   const sentKeysRef = useRef<Record<string, boolean>>(loadSentKeys());
+  const updatedScheduleWeeksRef = useRef<Record<string, boolean>>(updatedScheduleWeeks);
+  updatedScheduleWeeksRef.current = updatedScheduleWeeks;
   const scheduleRef = useRef(weeklySchedule);
   scheduleRef.current = weeklySchedule;
   const weightsRef = useRef(weights);
@@ -84,6 +115,43 @@ export function useReminders(
       }
       return next;
     });
+  }, []);
+
+  const markWeeklyScheduleUpdated = useCallback(() => {
+    const now = new Date();
+    const todayIso = getTodayISO();
+    const targetWeekIso = getTargetScheduleWeekMondayIso(todayIso, now.getDay());
+
+    setUpdatedScheduleWeeks((prev) => {
+      if (prev[targetWeekIso]) return prev;
+      const next = trimKeyMap({ ...prev, [targetWeekIso]: true }, 30);
+      updatedScheduleWeeksRef.current = next;
+      try {
+        window.localStorage.setItem(UPDATED_SCHEDULE_WEEKS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore quota issues
+      }
+      return next;
+    });
+
+    // Clear any active Sunday or Monday schedule-update banner immediately
+    setActiveBanner((prev) =>
+      prev &&
+      (prev.kind === 'sunday_schedule_update' || prev.kind === 'monday_schedule_followup')
+        ? null
+        : prev
+    );
+  }, []);
+
+  // Automatically satisfy the Sunday/Monday schedule reminder when the user edits their weekly schedule
+  useEffect(() => {
+    if (scheduleStructureVersion > 0) {
+      markWeeklyScheduleUpdated();
+    }
+  }, [scheduleStructureVersion, markWeeklyScheduleUpdated]);
+
+  const snoozeMondayScheduleModal = useCallback(() => {
+    setMondayModalSnoozed(true);
   }, []);
 
   const requestNotificationPermission = useCallback(async () => {
@@ -108,21 +176,21 @@ export function useReminders(
           key: `test_${Date.now()}`,
           kind: 'session_30m',
           title: 'Aviso de prueba · Plan CNP',
-          body: 'Los avisos 30 min antes de cada sesión y los viernes de pesaje están activos dentro de la app.',
+          body: 'Los avisos 30 min antes de cada sesión, los viernes de pesaje y los domingos para actualizar horarios están activos.',
         });
         return false;
       }
     }
     const delivered = await sendBrowserNotification(
       'Plan CNP · Notificaciones activas',
-      'Te avisaremos 30 min antes de cada sesión del horario y cada viernes para pesarte.',
+      'Te avisaremos 30 min antes de cada sesión, cada viernes para pesarte y cada domingo para actualizar horarios.',
       'plan_cnp_test'
     );
     setActiveBanner({
       key: `test_${Date.now()}`,
       kind: 'session_30m',
       title: 'Aviso de prueba enviado',
-      body: 'Recibirás recordatorios 30 min antes de cada bloque y cada viernes para tu pesaje en ayunas.',
+      body: 'Recibirás avisos 30 min antes de cada bloque, los viernes de pesaje y los domingos para actualizar horarios.',
     });
     return delivered;
   }, [permission, requestNotificationPermission]);
@@ -130,19 +198,25 @@ export function useReminders(
   const runCheck = useCallback(() => {
     const now = new Date();
     const todayIso = getTodayISO();
+    const dayOfWeek = now.getDay();
     const todayKey: DayKey = getDayKeyFromDate(todayIso);
     const blocks = scheduleRef.current.days[todayKey] || [];
     const nowMinutes = now.getHours() * 60 + now.getMinutes();
     const hasLoggedWeightToday = weightsRef.current.some((w) => w.date === todayIso);
+    const targetWeekIso = getTargetScheduleWeekMondayIso(todayIso, dayOfWeek);
+    const hasUpdatedScheduleForTargetWeek = Boolean(
+      updatedScheduleWeeksRef.current[targetWeekIso]
+    );
 
     const due = evaluateScheduleReminders({
       blocks,
       todayIso,
-      dayOfWeek: now.getDay(),
+      dayOfWeek,
       nowMinutes,
       settings: settingsRef.current,
       sentKeys: sentKeysRef.current,
       hasLoggedWeightToday,
+      hasUpdatedScheduleForTargetWeek,
     });
 
     if (due.length === 0) return;
@@ -152,7 +226,7 @@ export function useReminders(
       updatedSent[item.key] = true;
       void sendBrowserNotification(item.title, item.body, item.key);
     }
-    sentKeysRef.current = trimSentKeys(updatedSent);
+    sentKeysRef.current = trimKeyMap(updatedSent, 120);
     try {
       window.localStorage.setItem(SENT_KEYS_KEY, JSON.stringify(sentKeysRef.current));
     } catch {
@@ -165,7 +239,30 @@ export function useReminders(
     runCheck();
     const id = window.setInterval(runCheck, 30_000);
     return () => window.clearInterval(id);
-  }, [runCheck, settings.enabled, settings.preSession30Min, settings.fridayWeighIn, settings.fridayTime]);
+  }, [
+    runCheck,
+    settings.enabled,
+    settings.preSession30Min,
+    settings.fridayWeighIn,
+    settings.fridayTime,
+    settings.sundayScheduleUpdate,
+    settings.sundayScheduleTime,
+  ]);
+
+  const nowDate = new Date();
+  const todayIso = getTodayISO();
+  const todayDow = nowDate.getDay();
+  const currentTargetWeekIso = getTargetScheduleWeekMondayIso(todayIso, todayDow);
+  const hasUpdatedScheduleForTargetWeek = Boolean(
+    updatedScheduleWeeks[currentTargetWeekIso]
+  );
+
+  const mondayScheduleModalOpen = shouldShowMondayScheduleModal({
+    dayOfWeek: todayDow,
+    settings,
+    hasUpdatedScheduleForTargetWeek,
+    snoozedThisSession: mondayModalSnoozed,
+  });
 
   const nextUpcomingText = useMemo(() => {
     const now = new Date();
@@ -174,7 +271,8 @@ export function useReminders(
     return getNextUpcomingReminderText(
       blocks,
       now.getHours() * 60 + now.getMinutes(),
-      settings
+      settings,
+      now.getDay()
     );
   }, [weeklySchedule, settings]);
 
@@ -182,8 +280,12 @@ export function useReminders(
     settings,
     permission,
     activeBanner,
+    mondayScheduleModalOpen,
+    hasUpdatedScheduleForTargetWeek,
     nextUpcomingText,
     updateSettings,
+    markWeeklyScheduleUpdated,
+    snoozeMondayScheduleModal,
     requestNotificationPermission,
     sendTestNotification,
     dismissBanner: () => setActiveBanner(null),

@@ -122,6 +122,7 @@ export function useScheduleStore(
   const [schedule, setSchedule] = useState<WeeklyScheduleData>(() =>
     loadLocalSchedule(buildDefaultWeeklySchedule({ strengthPlans, runPlans }), metaRef.current)
   );
+  const [structureEditVersion, setStructureEditVersion] = useState(0);
 
   const scheduleRef = useRef(schedule);
   scheduleRef.current = schedule;
@@ -260,12 +261,19 @@ export function useScheduleStore(
   }, [authReady, user]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const commit = useCallback(
-    (updater: (prev: WeeklyScheduleData) => WeeklyScheduleData, editedDay: DayKey | 'all' = 'all') => {
+    (
+      updater: (prev: WeeklyScheduleData) => WeeklyScheduleData,
+      editedDay: DayKey | 'all' = 'all',
+      isStructuralEdit = true
+    ) => {
       const next = updater(scheduleRef.current);
       scheduleRef.current = next;
       metaRef.current = markDayEditedInMeta(metaRef.current, editedDay, Date.now());
       saveScheduleMeta(metaRef.current);
       setSchedule(next);
+      if (isStructuralEdit) {
+        setStructureEditVersion((v) => v + 1);
+      }
       scheduleCloudPersist();
     },
     [scheduleCloudPersist]
@@ -274,33 +282,37 @@ export function useScheduleStore(
   const setBlockStatus = useCallback(
     (dayKey: DayKey, blockId: string, nextStatus: ScheduleBlockStatus) => {
       const targetDateIso = getDateIsoForCurrentWeekDay(dayKey, getTodayISO());
-      commit((prev) => {
-        const updatedDay = (prev.days[dayKey] || []).map((b) =>
-          b.id === blockId
-            ? {
-                ...b,
-                status: nextStatus,
-                done: nextStatus === 'done',
-              }
-            : b
-        );
-        const dayEntry = buildDayHistoryEntry(targetDateIso, updatedDay);
-        const nextHistory = trimDailyHistory(
-          {
-            ...(prev.dailyHistory || {}),
-            [targetDateIso]: dayEntry,
-          },
-          90
-        );
-        return {
-          ...prev,
-          days: {
-            ...prev.days,
-            [dayKey]: updatedDay,
-          },
-          dailyHistory: nextHistory,
-        };
-      });
+      commit(
+        (prev) => {
+          const updatedDay = (prev.days[dayKey] || []).map((b) =>
+            b.id === blockId
+              ? {
+                  ...b,
+                  status: nextStatus,
+                  done: nextStatus === 'done',
+                }
+              : b
+          );
+          const dayEntry = buildDayHistoryEntry(targetDateIso, updatedDay);
+          const nextHistory = trimDailyHistory(
+            {
+              ...(prev.dailyHistory || {}),
+              [targetDateIso]: dayEntry,
+            },
+            90
+          );
+          return {
+            ...prev,
+            days: {
+              ...prev.days,
+              [dayKey]: updatedDay,
+            },
+            dailyHistory: nextHistory,
+          };
+        },
+        dayKey,
+        false
+      );
     },
     [commit]
   );
@@ -530,6 +542,7 @@ export function useScheduleStore(
 
   return {
     schedule,
+    structureEditVersion,
     setBlockStatus,
     toggleBlockDone,
     addBlock,
