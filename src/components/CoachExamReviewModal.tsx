@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  BarChart3,
   CheckCircle2,
   Clock,
   HelpCircle,
+  Info,
   Loader2,
   MinusCircle,
+  RefreshCw,
   Search,
   X,
   XCircle,
@@ -13,9 +16,11 @@ import {
 import type { CoachSnapshotTest } from '../hooks/useCoachSync';
 import {
   computeExamReviewCounts,
+  computeHistoricalExamSummaryMetrics,
   filterExamReviewItems,
   getExamReviewItemStatus,
   type CoachExamReviewDoc,
+  type CoachExamReviewLoadState,
   type ExamReviewFilter,
 } from '../utils/examReviewSnapshot';
 import { formatClock } from '../utils/trainingMath';
@@ -25,7 +30,8 @@ interface CoachExamReviewModalProps {
   summaryTest: CoachSnapshotTest | null;
   reviewDoc: CoachExamReviewDoc | null;
   loading: boolean;
-  error: string | null;
+  loadState: CoachExamReviewLoadState;
+  onRetry?: () => void;
   onClose: () => void;
 }
 
@@ -43,7 +49,8 @@ export const CoachExamReviewModal: React.FC<CoachExamReviewModalProps> = ({
   summaryTest,
   reviewDoc,
   loading,
-  error,
+  loadState,
+  onRetry,
   onClose,
 }) => {
   const [filter, setFilter] = useState<ExamReviewFilter>('all');
@@ -68,6 +75,21 @@ export const CoachExamReviewModal: React.FC<CoachExamReviewModalProps> = ({
     () => (reviewDoc ? computeExamReviewCounts(reviewDoc.items) : null),
     [reviewDoc]
   );
+
+  const summaryMetrics = useMemo(() => {
+    if (!summaryTest) return null;
+    return computeHistoricalExamSummaryMetrics({
+      total: reviewDoc?.total ?? summaryTest.total,
+      correct: reviewDoc?.correct ?? summaryTest.correct,
+      wrong: reviewDoc?.wrong ?? summaryTest.wrong,
+      blank: reviewDoc?.blank ?? summaryTest.blank,
+      score: reviewDoc?.score ?? summaryTest.score,
+      scoreNoDudas: reviewDoc?.scoreNoDudas ?? summaryTest.scoreNoDudas,
+      dudaCount: reviewDoc?.dudaCount ?? summaryTest.dudaCount,
+      timeSpent: reviewDoc?.timeSpent ?? summaryTest.timeSpent,
+      blockStats: summaryTest.blockStats,
+    });
+  }, [summaryTest, reviewDoc]);
 
   const visibleItems = useMemo(() => {
     if (!reviewDoc) return [];
@@ -105,7 +127,7 @@ export const CoachExamReviewModal: React.FC<CoachExamReviewModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`Revisión completa de ${title}`}
+      aria-label={`Revisión de ${title}`}
       data-testid="coach-exam-review-modal"
       className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-5"
       onClick={(e) => {
@@ -190,7 +212,7 @@ export const CoachExamReviewModal: React.FC<CoachExamReviewModalProps> = ({
           </div>
         </div>
 
-        {/* Filter Bar & Search (only when items exist) */}
+        {/* Filter Bar & Search (only when full per-question items exist) */}
         {reviewDoc && counts && (
           <div className="px-4 sm:px-6 py-3 border-b border-[#223047] bg-[#0d1421] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shrink-0">
             <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Filtrar preguntas del examen">
@@ -235,7 +257,7 @@ export const CoachExamReviewModal: React.FC<CoachExamReviewModalProps> = ({
           </div>
         )}
 
-        {/* Scrollable Question List */}
+        {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-3.5">
           {loading && (
             <div className="py-14 text-center space-y-2.5">
@@ -244,24 +266,219 @@ export const CoachExamReviewModal: React.FC<CoachExamReviewModalProps> = ({
             </div>
           )}
 
-          {!loading && error && (
-            <div className="rounded-xl bg-amber-500/10 border border-amber-400/35 p-5 text-center space-y-2">
-              <AlertCircle className="w-6 h-6 text-amber-300 mx-auto" />
-              <p className="text-sm font-semibold text-amber-100">{error}</p>
-              <p className="text-xs text-slate-400 max-w-md mx-auto">
-                Los exámenes nuevos que realice el opositor a partir de ahora se guardan completos pregunta a pregunta con respuestas, fallos y dudas.
-              </p>
+          {/* Clean Analytical Summary for Historical Tests (before per-question storage) */}
+          {!loading && !reviewDoc && loadState === 'historical_summary' && summaryMetrics && (
+            <div data-testid="coach-historical-summary-view" className="space-y-4">
+              {/* Segmented Accuracy Bar */}
+              <div className="rounded-xl bg-[#111927] border border-[#223047] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-bold text-white">
+                    <BarChart3 className="w-4 h-4 text-sky-400 shrink-0" />
+                    Distribución del examen ({summaryMetrics.total} preguntas)
+                  </div>
+                  <span className="font-mono-num text-xs font-bold text-emerald-300 shrink-0 whitespace-nowrap">
+                    {summaryMetrics.correctPct}% acierto
+                  </span>
+                </div>
+
+                <div className="h-3 rounded-full bg-[#090e17] border border-[#223047] overflow-hidden flex">
+                  {summaryMetrics.correctPct > 0 && (
+                    <div
+                      className="h-full bg-emerald-400"
+                      style={{ width: `${summaryMetrics.correctPct}%` }}
+                      title={`Aciertos: ${summaryMetrics.correct} (${summaryMetrics.correctPct}%)`}
+                    />
+                  )}
+                  {summaryMetrics.wrongPct > 0 && (
+                    <div
+                      className="h-full bg-rose-400"
+                      style={{ width: `${summaryMetrics.wrongPct}%` }}
+                      title={`Fallos: ${summaryMetrics.wrong} (${summaryMetrics.wrongPct}%)`}
+                    />
+                  )}
+                  {summaryMetrics.blankPct > 0 && (
+                    <div
+                      className="h-full bg-slate-500"
+                      style={{ width: `${summaryMetrics.blankPct}%` }}
+                      title={`En blanco: ${summaryMetrics.blank} (${summaryMetrics.blankPct}%)`}
+                    />
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-xs font-mono-num">
+                  <div className="rounded-lg bg-[#090e17] border border-[#223047] px-3 py-2">
+                    <div className="text-[10.5px] text-slate-400 font-sans">Aciertos</div>
+                    <div className="font-bold text-emerald-400 mt-0.5">
+                      {summaryMetrics.correct}{' '}
+                      <span className="text-[11px] font-normal text-slate-400">
+                        ({summaryMetrics.correctPct}%)
+                      </span>
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[#090e17] border border-[#223047] px-3 py-2">
+                    <div className="text-[10.5px] text-slate-400 font-sans">Fallos</div>
+                    <div className="font-bold text-rose-400 mt-0.5">
+                      {summaryMetrics.wrong}{' '}
+                      <span className="text-[11px] font-normal text-slate-400">
+                        ({summaryMetrics.wrongPct}%)
+                      </span>
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[#090e17] border border-[#223047] px-3 py-2">
+                    <div className="text-[10.5px] text-slate-400 font-sans">En blanco</div>
+                    <div className="font-bold text-slate-200 mt-0.5">
+                      {summaryMetrics.blank}{' '}
+                      <span className="text-[11px] font-normal text-slate-400">
+                        ({summaryMetrics.blankPct}%)
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Dudas Impact + Pace & Answering Strategy */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl bg-[#111927] border border-[#223047] p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-200 inline-flex items-center gap-1.5">
+                      <HelpCircle className="w-3.5 h-3.5 text-amber-300" />
+                      Impacto de las dudas
+                    </span>
+                    {summaryMetrics.dudaDelta !== null && (
+                      <span
+                        className={`font-mono-num text-xs font-bold ${
+                          summaryMetrics.dudaDelta >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                        }`}
+                      >
+                        {summaryMetrics.dudaDelta >= 0 ? '+' : ''}
+                        {summaryMetrics.dudaDelta.toFixed(2)} pts
+                      </span>
+                    )}
+                  </div>
+                  {dudaCount > 0 ? (
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      Marcó <span className="font-mono-num font-bold text-white">{dudaCount}</span>{' '}
+                      {dudaCount === 1 ? 'duda' : 'dudas'} ({dudaRight} bien · {dudaWrong} mal).{' '}
+                      {summaryMetrics.dudaDelta !== null && summaryMetrics.dudaDelta < 0
+                        ? `Arriesgar en ${dudaCount === 1 ? 'esa duda' : 'esas dudas'} restó ${Math.abs(summaryMetrics.dudaDelta).toFixed(2)} puntos frente a ${dudaCount === 1 ? 'dejarla' : 'dejarlas'} en blanco.`
+                        : summaryMetrics.dudaDelta !== null && summaryMetrics.dudaDelta > 0
+                          ? `Arriesgar en ${dudaCount === 1 ? 'esa duda' : 'esas dudas'} sumó +${summaryMetrics.dudaDelta.toFixed(2)} puntos a la nota final.`
+                          : 'El balance de las dudas fue neutro en la nota final.'}
+                    </p>
+                  ) : (
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      No se marcaron preguntas como duda en este examen.
+                    </p>
+                  )}
+                </div>
+
+                <div className="rounded-xl bg-[#111927] border border-[#223047] p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-200 inline-flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 text-sky-400" />
+                      Ritmo y estrategia
+                    </span>
+                    <span className="font-mono-num text-xs font-bold text-sky-300">
+                      {summaryMetrics.answeredPct}% respondido
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    {summaryMetrics.avgSecPerQuestion !== null ? (
+                      <>
+                        Ritmo medio de{' '}
+                        <span className="font-mono-num font-bold text-white">
+                          {summaryMetrics.avgSecPerQuestion} s
+                        </span>{' '}
+                        por pregunta ({formatClock(timeSpent)} en total).
+                      </>
+                    ) : (
+                      <>
+                        Respondidas{' '}
+                        <span className="font-mono-num font-bold text-white">
+                          {summaryMetrics.correct + summaryMetrics.wrong}
+                        </span>{' '}
+                        de {summaryMetrics.total} preguntas.
+                      </>
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              {/* Optional Per-Block Breakdown (when blockStats present) */}
+              {summaryMetrics.blocks.length > 0 && (
+                <div className="rounded-xl bg-[#111927] border border-[#223047] p-4 space-y-3">
+                  <div className="text-xs font-bold text-slate-200">Desglose por bloques</div>
+                  <div className="space-y-2.5">
+                    {summaryMetrics.blocks.map((b) => (
+                      <div key={b.key} className="space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-300 truncate">{b.label}</span>
+                          <span className="font-mono-num text-slate-300 shrink-0">
+                            <span className="text-emerald-400 font-bold">{b.correct}</span> ok ·{' '}
+                            <span className="text-rose-400 font-bold">{b.wrong}</span> fallos
+                            {b.blank > 0 ? ` · ${b.blank} bl.` : ''} ({b.accuracyPct}%)
+                          </span>
+                        </div>
+                        <div className="h-2 rounded-full bg-[#090e17] overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-sky-400"
+                            style={{ width: `${b.accuracyPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Discreet Neutral Info Footer (never a scary error box) */}
+              <div className="rounded-xl bg-[#0b111d] border border-[#223047] px-4 py-3 flex items-start gap-2.5 text-xs text-slate-400">
+                <Info className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <p className="leading-relaxed">
+                  Test guardado antes de activar el registro pregunta a pregunta, por lo que solo conserva este resumen analítico. Los exámenes nuevos ya muestran todas las preguntas, opciones elegidas, fallos y dudas automáticamente.
+                </p>
+              </div>
             </div>
           )}
 
-          {!loading && !error && reviewDoc && visibleItems.length === 0 && (
+          {/* Genuine Retryable Sync / Network State (only when full review was expected) */}
+          {!loading && !reviewDoc && (loadState === 'pending_sync' || loadState === 'network_error') && (
+            <div
+              data-testid="coach-exam-review-retry-panel"
+              className="rounded-xl bg-[#111927] border border-[#223047] p-6 text-center space-y-3"
+            >
+              <AlertCircle className="w-6 h-6 text-sky-400 mx-auto" />
+              <p className="text-sm font-semibold text-white">
+                {loadState === 'network_error'
+                  ? 'No se pudo descargar el examen completo en este momento.'
+                  : 'El detalle pregunta a pregunta de este examen aún se está subiendo a la nube.'}
+              </p>
+              <p className="text-xs text-slate-400 max-w-md mx-auto">
+                {loadState === 'network_error'
+                  ? 'Comprueba tu conexión a internet y vuelve a intentarlo.'
+                  : 'Espera unos segundos y pulsa Reintentar para cargar todas las preguntas, fallos y dudas.'}
+              </p>
+              {onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  data-testid="retry-coach-exam-review-btn"
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-4 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 text-xs font-bold transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reintentar
+                </button>
+              )}
+            </div>
+          )}
+
+          {!loading && reviewDoc && visibleItems.length === 0 && (
             <div className="rounded-xl border border-dashed border-[#223047] py-10 px-4 text-center text-sm text-slate-400">
               No hay preguntas que coincidan con este filtro.
             </div>
           )}
 
           {!loading &&
-            !error &&
             reviewDoc &&
             visibleItems.map((item) => {
               const status = getExamReviewItemStatus(item);

@@ -50,6 +50,13 @@ export interface CoachSnapshotWeight {
   weightKg: number;
 }
 
+export interface CoachSnapshotTestBlockStat {
+  c: number;
+  w: number;
+  b: number;
+  t: number;
+}
+
 export interface CoachSnapshotTest {
   id?: string;
   date: string;
@@ -66,6 +73,7 @@ export interface CoachSnapshotTest {
   total: number;
   examType: StudyExamType;
   hasFullReview?: boolean;
+  blockStats?: Partial<Record<'A' | 'B' | 'C', CoachSnapshotTestBlockStat>>;
 }
 
 export interface CoachSnapshotDoc {
@@ -155,9 +163,36 @@ function saveUploadedReviewIds(uid: string, shareCode: string, ids: ReadonlySet<
   }
 }
 
-function selectBalancedCoachTests(history: StudyHistoryRecord[], maxTotal = 10): CoachSnapshotTest[] {
+function sanitizeBlockStats(
+  raw: StudyHistoryRecord['blockStats']
+): Partial<Record<'A' | 'B' | 'C', CoachSnapshotTestBlockStat>> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Partial<Record<'A' | 'B' | 'C', CoachSnapshotTestBlockStat>> = {};
+  let hasAny = false;
+  (['A', 'B', 'C'] as const).forEach((key) => {
+    const item = raw[key];
+    if (!item || typeof item !== 'object') return;
+    const t = Math.max(0, Math.round(Number(item.t) || 0));
+    if (t <= 0) return;
+    hasAny = true;
+    out[key] = {
+      c: Math.max(0, Math.round(Number(item.c) || 0)),
+      w: Math.max(0, Math.round(Number(item.w) || 0)),
+      b: Math.max(0, Math.round(Number(item.b) || 0)),
+      t,
+    };
+  });
+  return hasAny ? out : undefined;
+}
+
+function selectBalancedCoachTests(
+  history: StudyHistoryRecord[],
+  maxTotal = 10,
+  uploadedIds?: ReadonlySet<string>
+): CoachSnapshotTest[] {
   const tagged: CoachSnapshotTest[] = history.map((t) => {
     const safeId = sanitizeFirestoreDocId(t.id, 'sh');
+    const safeBlocks = sanitizeBlockStats(t.blockStats);
     return {
       id: safeId,
       date: String(t.date || ''),
@@ -173,7 +208,8 @@ function selectBalancedCoachTests(history: StudyHistoryRecord[], maxTotal = 10):
       timeSpent: t.timeSpent ?? 0,
       total: t.total,
       examType: classifyStudyExamType(t),
-      hasFullReview: hasLocalExamReview(safeId),
+      hasFullReview: hasLocalExamReview(safeId) || Boolean(uploadedIds?.has(safeId)),
+      ...(safeBlocks ? { blockStats: safeBlocks } : {}),
     };
   });
 
@@ -290,7 +326,11 @@ export function useCoachSync(params: UseCoachSyncParams) {
         date: w.date,
         weightKg: Number(w.weightKg.toFixed(1)),
       })),
-      recentTests: selectBalancedCoachTests(params.studyHistory, 10),
+      recentTests: selectBalancedCoachTests(
+        params.studyHistory,
+        10,
+        params.user?.uid ? loadUploadedReviewIds(params.user.uid, shareCode) : undefined
+      ),
     };
   })();
 
@@ -311,9 +351,11 @@ export function useCoachSync(params: UseCoachSyncParams) {
   };
 
   const lastPublishedSignatureRef = useRef<string | null>(null);
-  const inFlightRef = useRef(false);
+  const inFlightPublishPromiseRef = useRef<Promise<boolean> | null>(null);
+  const parentConfirmedCloudKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
+    parentConfirmedCloudKeyRef.current = null;
     if (!params.user?.uid) {
       lastPublishedSignatureRef.current = null;
       return;
@@ -340,11 +382,19 @@ export function useCoachSync(params: UseCoachSyncParams) {
 
   const executePublish = useCallback(
     async (options?: { force?: boolean; interactive?: boolean }): Promise<boolean> => {
+      // Wait for any in-flight publish instead of returning false and racing past the Master Gate
+      if (inFlightPublishPromiseRef.current) {
+        try {
+          await inFlightPublishPromiseRef.current;
+        } catch {
+          // Handled inside active promise
+        }
+      }
+
       const { userId, payload, signature } = latestPayloadRef.current;
       if (!userId) return false;
       const force = Boolean(options?.force);
       const interactive = Boolean(options?.interactive);
-      if (inFlightRef.current) return false;
       if (
         !shouldPublishCoachSnapshot({
           currentSignature: signature,
@@ -356,35 +406,46 @@ export function useCoachSync(params: UseCoachSyncParams) {
         return true;
       }
 
-      inFlightRef.current = true;
-      if (interactive) setPublishing(true);
-      const path = `coachSnapshots/${payload.shareCode}`;
-      try {
-        await raceWithFirestoreQuotaPause(
-          setDoc(doc(db, 'coachSnapshots', payload.shareCode), {
-            ...payload,
-            updatedAt: serverTimestamp(),
-          })
-        );
-        lastPublishedSignatureRef.current = signature;
+      const cloudKey = `${userId}_${payload.shareCode}`;
+      const run = (async (): Promise<boolean> => {
+        if (interactive) setPublishing(true);
+        const path = `coachSnapshots/${payload.shareCode}`;
         try {
-          window.localStorage.setItem(
-            `plan_cnp_coach_sig_v1_${userId}_${payload.shareCode}`,
-            signature
+          await raceWithFirestoreQuotaPause(
+            setDoc(doc(db, 'coachSnapshots', payload.shareCode), {
+              ...payload,
+              updatedAt: serverTimestamp(),
+            })
           );
-        } catch {
-          // Ignore storage errors
+          lastPublishedSignatureRef.current = signature;
+          parentConfirmedCloudKeyRef.current = cloudKey;
+          try {
+            window.localStorage.setItem(
+              `plan_cnp_coach_sig_v1_${userId}_${payload.shareCode}`,
+              signature
+            );
+          } catch {
+            // Ignore storage errors
+          }
+          setLastPublishedAt(
+            new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
+          );
+          return true;
+        } catch (error) {
+          reportFirestoreError(error, OperationType.WRITE, path);
+          return false;
+        } finally {
+          if (interactive) setPublishing(false);
         }
-        setLastPublishedAt(
-          new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
-        );
-        return true;
-      } catch (error) {
-        reportFirestoreError(error, OperationType.WRITE, path);
-        return false;
+      })();
+
+      inFlightPublishPromiseRef.current = run;
+      try {
+        return await run;
       } finally {
-        inFlightRef.current = false;
-        if (interactive) setPublishing(false);
+        if (inFlightPublishPromiseRef.current === run) {
+          inFlightPublishPromiseRef.current = null;
+        }
       }
     },
     []
@@ -399,10 +460,16 @@ export function useCoachSync(params: UseCoachSyncParams) {
       const uploadedIds = loadUploadedReviewIds(uid, activeShareCode);
       if (uploadedIds.has(reviewDoc.examId)) return true;
 
-      // Ensure parent coachSnapshots/{shareCode} exists first so Master Gate passes
-      const parentReady = await executePublish({ force: false, interactive: false });
+      // Guarantee parent coachSnapshots/{shareCode} exists in Firestore before subcollection write
+      const cloudKey = `${uid}_${activeShareCode}`;
+      const needsConfirmedParent = parentConfirmedCloudKeyRef.current !== cloudKey;
+      const parentReady = await executePublish({
+        force: needsConfirmedParent,
+        interactive: false,
+      });
       if (!parentReady) {
-        await executePublish({ force: true, interactive: false });
+        const retryParent = await executePublish({ force: true, interactive: false });
+        if (!retryParent) return false;
       }
 
       const path = `coachSnapshots/${activeShareCode}/examReviews/${reviewDoc.examId}`;
@@ -417,6 +484,7 @@ export function useCoachSync(params: UseCoachSyncParams) {
         );
         uploadedIds.add(reviewDoc.examId);
         saveUploadedReviewIds(uid, activeShareCode, uploadedIds);
+        setReviewVersion((v) => v + 1);
         return true;
       } catch (error) {
         reportFirestoreError(error, OperationType.WRITE, path);
@@ -447,10 +515,16 @@ export function useCoachSync(params: UseCoachSyncParams) {
       setReviewVersion((v) => v + 1);
 
       if (latestPayloadRef.current.userId) {
-        await uploadExamReviewDoc(reviewDoc);
+        const uploaded = await uploadExamReviewDoc(reviewDoc);
+        if (uploaded) {
+          // Ensure parent coachSnapshots/{shareCode} immediately reflects hasFullReview: true
+          window.setTimeout(() => {
+            void executePublish({ force: false, interactive: false });
+          }, 150);
+        }
       }
     },
-    [uploadExamReviewDoc]
+    [executePublish, uploadExamReviewDoc]
   );
 
   // Sync any locally stored exam reviews belonging to recentTests that haven't been uploaded yet

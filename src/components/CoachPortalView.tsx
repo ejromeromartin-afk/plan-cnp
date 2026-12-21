@@ -20,9 +20,11 @@ import {
   type CoachSnapshotTest,
 } from '../hooks/useCoachSync';
 import {
+  classifyCoachExamReviewLoadResult,
   loadLocalExamReview,
   sanitizeCoachExamReviewDoc,
   type CoachExamReviewDoc,
+  type CoachExamReviewLoadState,
 } from '../utils/examReviewSnapshot';
 import {
   computeGeneralSimulacroStats,
@@ -105,20 +107,18 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
   const [selectedExam, setSelectedExam] = useState<CoachSnapshotTest | null>(null);
   const [examReviewDoc, setExamReviewDoc] = useState<CoachExamReviewDoc | null>(null);
   const [examReviewLoading, setExamReviewLoading] = useState(false);
-  const [examReviewError, setExamReviewError] = useState<string | null>(null);
+  const [examReviewState, setExamReviewState] = useState<CoachExamReviewLoadState>('ready');
 
   const handleOpenExamReview = useCallback(
     async (test: CoachSnapshotTest) => {
       setSelectedExam(test);
       setExamReviewDoc(null);
-      setExamReviewError(null);
+      setExamReviewState('ready');
 
       const examId = test.id?.trim();
       if (!examId) {
         setExamReviewLoading(false);
-        setExamReviewError(
-          'Este examen es anterior al registro pregunta a pregunta, así que solo dispone del resumen de nota y aciertos.'
-        );
+        setExamReviewState('historical_summary');
         return;
       }
 
@@ -131,31 +131,30 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
         setExamReviewLoading(true);
       }
 
+      let remoteDoc: CoachExamReviewDoc | null = null;
+      let fetchFailed = false;
       try {
         const snap = await getDoc(doc(db, 'coachSnapshots', shareCode, 'examReviews', examId));
         if (snap.exists()) {
-          const parsed = sanitizeCoachExamReviewDoc(snap.data());
-          if (parsed) {
-            setExamReviewDoc(parsed);
-            setExamReviewError(null);
-            setExamReviewLoading(false);
-            return;
-          }
-        }
-        if (!localDoc) {
-          setExamReviewError(
-            'El detalle completo de este examen no está sincronizado todavía. Pide al opositor que pulse Sync o complete un nuevo examen.'
-          );
+          remoteDoc = sanitizeCoachExamReviewDoc(snap.data());
         }
       } catch {
-        if (!localDoc) {
-          setExamReviewError(
-            'No se pudo cargar el detalle del examen desde la nube. Comprueba tu conexión o inténtalo de nuevo.'
-          );
-        }
-      } finally {
-        setExamReviewLoading(false);
+        fetchFailed = true;
       }
+
+      if (remoteDoc) {
+        setExamReviewDoc(remoteDoc);
+      }
+
+      setExamReviewState(
+        classifyCoachExamReviewLoadResult({
+          hasLocalDoc: Boolean(localDoc),
+          hasRemoteDoc: Boolean(remoteDoc),
+          testHasFullReview: test.hasFullReview,
+          fetchFailed,
+        })
+      );
+      setExamReviewLoading(false);
     },
     [shareCode]
   );
@@ -483,7 +482,11 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                     </h2>
                     <p className="text-[11px] text-slate-400">
                       {derived.simulacros100.length > 0
-                        ? `${derived.simulacros100.length} simulacro${derived.simulacros100.length === 1 ? '' : 's'} oficiales · Escala 0–10`
+                        ? `${derived.simulacros100.length} ${
+                            derived.simulacros100.length === 1
+                              ? 'simulacro oficial'
+                              : 'simulacros oficiales'
+                          } · Escala 0–10`
                         : 'Solo simulacros oficiales completos · Escala 0–10'}
                     </p>
                   </div>
@@ -626,11 +629,21 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                             <div className="font-semibold text-white group-hover:text-emerald-300 transition-colors truncate">
                               {t.label}
                             </div>
-                            <div className="text-[11px] text-slate-400 font-mono-num">
-                              {formatShortDate(t.date)} · {t.correct} ok · {wrongCount} fallos
-                              {typeof t.dudaCount === 'number' && t.dudaCount > 0
-                                ? ` · ${t.dudaCount} dudas`
-                                : ''}
+                            <div className="text-[11px] text-slate-400 font-mono-num flex flex-wrap items-center gap-x-1.5">
+                              <span>
+                                {formatShortDate(t.date)} · {t.correct} ok · {wrongCount} fallos
+                                {typeof t.dudaCount === 'number' && t.dudaCount > 0
+                                  ? ` · ${t.dudaCount} ${t.dudaCount === 1 ? 'duda' : 'dudas'}`
+                                  : ''}
+                              </span>
+                              <span className="text-slate-600">·</span>
+                              <span
+                                className={
+                                  t.hasFullReview ? 'text-emerald-300 font-sans font-semibold' : 'text-slate-500 font-sans'
+                                }
+                              >
+                                {t.hasFullReview ? 'Examen completo' : 'Resumen'}
+                              </span>
                             </div>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
@@ -649,7 +662,7 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                       );
                     })}
                     <p className="pt-2 text-[11px] text-slate-400">
-                      Pulsa en cualquier simulacro para abrir el examen completo con fallos, blancas y dudas.
+                      Pulsa en cualquier simulacro para abrir el examen completo o su resumen analítico.
                     </p>
                   </div>
                 )}
@@ -669,7 +682,11 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                     </h2>
                     <p className="text-[11px] text-slate-400">
                       {derived.topicTests.length > 0
-                        ? `${derived.topicTests.length} test${derived.topicTests.length === 1 ? '' : 's'} parciales o por bloque`
+                        ? `${derived.topicTests.length} ${
+                            derived.topicTests.length === 1
+                              ? 'test parcial o por bloque'
+                              : 'tests parciales o por bloque'
+                          }`
                         : 'Solo tests parciales, por temas, bloques o fallos'}
                     </p>
                   </div>
@@ -791,11 +808,21 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                             <div className="font-semibold text-white group-hover:text-sky-300 transition-colors truncate">
                               {t.label}
                             </div>
-                            <div className="text-[11px] text-slate-400 font-mono-num">
-                              {formatShortDate(t.date)} · {t.correct} ok · {wrongCount} fallos
-                              {typeof t.dudaCount === 'number' && t.dudaCount > 0
-                                ? ` · ${t.dudaCount} dudas`
-                                : ''}
+                            <div className="text-[11px] text-slate-400 font-mono-num flex flex-wrap items-center gap-x-1.5">
+                              <span>
+                                {formatShortDate(t.date)} · {t.correct} ok · {wrongCount} fallos
+                                {typeof t.dudaCount === 'number' && t.dudaCount > 0
+                                  ? ` · ${t.dudaCount} ${t.dudaCount === 1 ? 'duda' : 'dudas'}`
+                                  : ''}
+                              </span>
+                              <span className="text-slate-600">·</span>
+                              <span
+                                className={
+                                  t.hasFullReview ? 'text-sky-300 font-sans font-semibold' : 'text-slate-500 font-sans'
+                                }
+                              >
+                                {t.hasFullReview ? 'Examen completo' : 'Resumen'}
+                              </span>
                             </div>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
@@ -808,7 +835,7 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
                       );
                     })}
                     <p className="pt-2 text-[11px] text-slate-400">
-                      Pulsa en cualquier test para revisar todas las preguntas, fallos y dudas.
+                      Pulsa en cualquier test para abrir las preguntas completas o su resumen analítico.
                     </p>
                   </div>
                 )}
@@ -1015,11 +1042,14 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
         summaryTest={selectedExam}
         reviewDoc={examReviewDoc}
         loading={examReviewLoading}
-        error={examReviewError}
+        loadState={examReviewState}
+        onRetry={() => {
+          if (selectedExam) void handleOpenExamReview(selectedExam);
+        }}
         onClose={() => {
           setSelectedExam(null);
           setExamReviewDoc(null);
-          setExamReviewError(null);
+          setExamReviewState('ready');
         }}
       />
     </div>

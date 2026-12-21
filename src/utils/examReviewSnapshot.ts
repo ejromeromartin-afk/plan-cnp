@@ -10,6 +10,36 @@ export const MAX_COACH_EXAM_REVIEW_ITEMS = 150;
 
 export type ExamReviewFilter = 'all' | 'wrong' | 'duda' | 'blank' | 'correct';
 
+export type CoachExamReviewLoadState =
+  | 'ready'
+  | 'historical_summary'
+  | 'pending_sync'
+  | 'network_error';
+
+export interface HistoricalExamBlockSummary {
+  key: 'A' | 'B' | 'C';
+  label: string;
+  correct: number;
+  wrong: number;
+  blank: number;
+  total: number;
+  accuracyPct: number;
+}
+
+export interface HistoricalExamSummaryMetrics {
+  total: number;
+  correct: number;
+  wrong: number;
+  blank: number;
+  correctPct: number;
+  wrongPct: number;
+  blankPct: number;
+  answeredPct: number;
+  dudaDelta: number | null;
+  avgSecPerQuestion: number | null;
+  blocks: HistoricalExamBlockSummary[];
+}
+
 export interface CoachExamReviewItem {
   n: number;
   tema: number | null;
@@ -50,6 +80,101 @@ export interface ExamReviewCounts {
   duda: number;
   blank: number;
   correct: number;
+}
+
+const BLOCK_LABELS: Record<'A' | 'B' | 'C', string> = {
+  A: 'Bloque A · Ciencias Jurídicas',
+  B: 'Bloque B · Ciencias Sociales',
+  C: 'Bloque C · Técnico-Científicas',
+};
+
+export function classifyCoachExamReviewLoadResult(params: {
+  hasLocalDoc: boolean;
+  hasRemoteDoc: boolean;
+  testHasFullReview?: boolean;
+  fetchFailed: boolean;
+}): CoachExamReviewLoadState {
+  if (params.hasLocalDoc || params.hasRemoteDoc) return 'ready';
+  if (params.testHasFullReview) {
+    return params.fetchFailed ? 'network_error' : 'pending_sync';
+  }
+  return 'historical_summary';
+}
+
+export function computeHistoricalExamSummaryMetrics(input: {
+  total: number;
+  correct: number;
+  wrong?: number;
+  blank?: number;
+  score: number;
+  scoreNoDudas?: number;
+  dudaCount?: number;
+  timeSpent?: number;
+  blockStats?: Partial<
+    Record<'A' | 'B' | 'C', { c: number; w: number; b: number; t: number }>
+  >;
+}): HistoricalExamSummaryMetrics {
+  const correct = Math.max(0, Math.round(Number(input.correct) || 0));
+  const blank = Math.max(0, Math.round(Number(input.blank) || 0));
+  const inferredWrong = Math.max(0, Math.round(Number(input.total) || 0) - correct - blank);
+  const wrong =
+    typeof input.wrong === 'number' && Number.isFinite(input.wrong)
+      ? Math.max(0, Math.round(input.wrong))
+      : inferredWrong;
+  const total = Math.max(1, Math.round(Number(input.total) || correct + wrong + blank || 1));
+
+  const correctPct = Math.round((correct / total) * 100);
+  const wrongPct = Math.round((wrong / total) * 100);
+  const blankPct = Math.max(0, 100 - correctPct - wrongPct);
+  const answeredPct = Math.min(100, Math.round(((correct + wrong) / total) * 100));
+
+  const dudaDelta =
+    typeof input.scoreNoDudas === 'number' &&
+    Number.isFinite(input.scoreNoDudas) &&
+    (input.dudaCount ?? 0) > 0
+      ? Number((input.score - input.scoreNoDudas).toFixed(2))
+      : null;
+
+  const avgSecPerQuestion =
+    typeof input.timeSpent === 'number' && input.timeSpent > 0 && total > 0
+      ? Math.round(input.timeSpent / total)
+      : null;
+
+  const blocks: HistoricalExamBlockSummary[] = [];
+  if (input.blockStats && typeof input.blockStats === 'object') {
+    (['A', 'B', 'C'] as const).forEach((key) => {
+      const b = input.blockStats?.[key];
+      if (!b || typeof b !== 'object') return;
+      const bTotal = Math.max(0, Math.round(Number(b.t) || 0));
+      if (bTotal <= 0) return;
+      const bCorrect = Math.max(0, Math.round(Number(b.c) || 0));
+      const bWrong = Math.max(0, Math.round(Number(b.w) || 0));
+      const bBlank = Math.max(0, Math.round(Number(b.b) || 0));
+      blocks.push({
+        key,
+        label: BLOCK_LABELS[key],
+        correct: bCorrect,
+        wrong: bWrong,
+        blank: bBlank,
+        total: bTotal,
+        accuracyPct: Math.round((bCorrect / bTotal) * 100),
+      });
+    });
+  }
+
+  return {
+    total,
+    correct,
+    wrong,
+    blank,
+    correctPct,
+    wrongPct,
+    blankPct,
+    answeredPct,
+    dudaDelta,
+    avgSecPerQuestion,
+    blocks,
+  };
 }
 
 function clampInt(val: number, min: number, max: number): number {
