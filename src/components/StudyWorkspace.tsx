@@ -183,6 +183,10 @@ interface StudyWorkspaceProps {
   todayCorrectionSlot?: TodayCorrectionSlot;
   notificationPermission?: NotificationPermission | 'unsupported';
   onSimulacroGenerated?: (pack: PaperSimulacroPack, simNumber: number) => Promise<unknown> | void;
+  onUpdateSimulacroQuestions?: (
+    simId: string,
+    updatedPack: PaperSimulacroPack
+  ) => Promise<OfficialPdfSimulacroRecord | null> | void;
   onOpenCorrectionModal?: (simId?: string | null) => void;
   onToggleCorrectionAlarm?: (enabled: boolean) => Promise<void> | void;
   onUpdateSimulacroCoachPrefs?: (patch: Partial<SimulacroCoachPrefs>) => void;
@@ -312,6 +316,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   todayCorrectionSlot,
   notificationPermission,
   onSimulacroGenerated,
+  onUpdateSimulacroQuestions,
   onOpenCorrectionModal,
   onToggleCorrectionAlarm,
   onUpdateSimulacroCoachPrefs,
@@ -3040,6 +3045,8 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               todayCorrectionSlot={todayCorrectionSlot}
               notificationPermission={notificationPermission}
               onSimulacroGenerated={onSimulacroGenerated}
+              onUpdateSimulacroQuestions={onUpdateSimulacroQuestions}
+              onUpdateBankQuestion={onUpdateQuestion}
               onOpenCorrectionModal={onOpenCorrectionModal}
               onToggleCorrectionAlarm={onToggleCorrectionAlarm}
               onUpdateSimulacroCoachPrefs={onUpdateSimulacroCoachPrefs}

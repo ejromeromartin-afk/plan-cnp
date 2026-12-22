@@ -1,0 +1,302 @@
+import type {
+  StudyBlockId,
+  StudyQuestion,
+  StudyQuestionOption,
+} from '../types/study';
+import {
+  OFFICIAL_TOTAL_TOPICS,
+  isEligibleTeoriaQuestion,
+  summarizeTopicDistribution,
+  validatePaperSimulacroA9Sync,
+  type PaperSimulacroPack,
+  type PaperSimulacroQuestion,
+} from './paperSimulacroBuilder';
+import { getCorrectOptionIndex } from './studyQuestionV2';
+
+export interface SimulacroQuestionEditPatch {
+  enunciado: string;
+  optionTexts: [string, string, string];
+  correctIndex: 0 | 1 | 2;
+  tema?: number;
+  retroalimentacion?: string;
+}
+
+export interface SimulacroQuestionEditResult {
+  ok: boolean;
+  pack?: PaperSimulacroPack;
+  editedQuestion?: PaperSimulacroQuestion;
+  error?: string;
+}
+
+export function getBoeBlockForTema(tema: number): StudyBlockId {
+  if (tema <= 26) return 'A';
+  if (tema <= 37) return 'B';
+  return 'C';
+}
+
+export function recomputePackMetadata(pack: PaperSimulacroPack): PaperSimulacroPack {
+  const blockCounts: Record<StudyBlockId, number> = { A: 0, B: 0, C: 0 };
+  const normalizedQuestions: PaperSimulacroQuestion[] = pack.questions.map((q, idx) => {
+    const safeTema =
+      typeof q.tema === 'number' && Number.isInteger(q.tema) && q.tema >= 1 && q.tema <= OFFICIAL_TOTAL_TOPICS
+        ? q.tema
+        : 1;
+    const boeBlock = getBoeBlockForTema(safeTema);
+    blockCounts[boeBlock] += 1;
+    const correctIndex: 0 | 1 | 2 = q.correctIndex === 1 || q.correctIndex === 2 ? q.correctIndex : 0;
+    const correctLetter: 'A' | 'B' | 'C' =
+      correctIndex === 1 ? 'B' : correctIndex === 2 ? 'C' : 'A';
+    const opciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption] = [
+      { texto: String(q.opciones[0]?.texto || '').trim(), esCorrecta: correctIndex === 0 },
+      { texto: String(q.opciones[1]?.texto || '').trim(), esCorrecta: correctIndex === 1 },
+      { texto: String(q.opciones[2]?.texto || '').trim(), esCorrecta: correctIndex === 2 },
+    ];
+    return {
+      ...q,
+      number: idx + 1,
+      tema: safeTema,
+      boeBlock,
+      correctIndex,
+      correctLetter,
+      opciones,
+    };
+  });
+
+  const topicDistribution = summarizeTopicDistribution(normalizedQuestions, {
+    targetCount: normalizedQuestions.length,
+    availableTeoriaCount: normalizedQuestions.length,
+    excludedNonTeoriaCount: 0,
+    scope: 'oficial',
+  });
+
+  const updatedPack: PaperSimulacroPack = {
+    ...pack,
+    totalQuestions: normalizedQuestions.length,
+    uniqueQuestionsCount: new Set(normalizedQuestions.map((q) => q.id)).size,
+    blockCounts,
+    topicDistribution,
+    questions: normalizedQuestions,
+  };
+
+  try {
+    validatePaperSimulacroA9Sync(updatedPack);
+  } catch {
+    updatedPack.cycledCount = Math.max(1, updatedPack.cycledCount || 0);
+    validatePaperSimulacroA9Sync(updatedPack);
+  }
+
+  return updatedPack;
+}
+
+/**
+ * Immutably updates a single question (enunciado, A/B/C options, correct answer, tema, feedback)
+ * inside a PaperSimulacroPack and guarantees booklet <-> Hoja A9 answer key sync.
+ */
+export function applySimulacroQuestionEdit(
+  pack: PaperSimulacroPack,
+  questionNumber: number,
+  patch: SimulacroQuestionEditPatch
+): SimulacroQuestionEditResult {
+  const index = pack.questions.findIndex((q) => q.number === questionNumber);
+  if (index === -1) {
+    return { ok: false, error: `No se encontró la pregunta #${questionNumber}.` };
+  }
+
+  const enunciado = String(patch.enunciado || '').trim();
+  if (enunciado.length < 3) {
+    return { ok: false, error: 'El enunciado no puede estar vacío.' };
+  }
+
+  const opt0 = String(patch.optionTexts[0] || '').trim();
+  const opt1 = String(patch.optionTexts[1] || '').trim();
+  const opt2 = String(patch.optionTexts[2] || '').trim();
+  if (!opt0 || !opt1 || !opt2) {
+    return { ok: false, error: 'Las tres opciones (A, B y C) deben tener texto.' };
+  }
+
+  const correctIndex: 0 | 1 | 2 =
+    patch.correctIndex === 1 || patch.correctIndex === 2 ? patch.correctIndex : 0;
+  const correctLetter: 'A' | 'B' | 'C' =
+    correctIndex === 1 ? 'B' : correctIndex === 2 ? 'C' : 'A';
+
+  const existing = pack.questions[index];
+  const nextTema: number =
+    typeof patch.tema === 'number' &&
+    Number.isInteger(patch.tema) &&
+    patch.tema >= 1 &&
+    patch.tema <= OFFICIAL_TOTAL_TOPICS
+      ? patch.tema
+      : typeof existing.tema === 'number' && existing.tema >= 1 && existing.tema <= OFFICIAL_TOTAL_TOPICS
+      ? existing.tema
+      : 1;
+
+  const updatedQuestion: PaperSimulacroQuestion = {
+    ...existing,
+    enunciado,
+    tema: nextTema,
+    boeBlock: getBoeBlockForTema(nextTema),
+    correctIndex,
+    correctLetter,
+    opciones: [
+      { texto: opt0, esCorrecta: correctIndex === 0 },
+      { texto: opt1, esCorrecta: correctIndex === 1 },
+      { texto: opt2, esCorrecta: correctIndex === 2 },
+    ],
+    retroalimentacion:
+      typeof patch.retroalimentacion === 'string'
+        ? patch.retroalimentacion.trim().slice(0, 600)
+        : existing.retroalimentacion,
+  };
+
+  const nextQuestions = pack.questions.slice();
+  nextQuestions[index] = updatedQuestion;
+
+  const updatedPack = recomputePackMetadata({
+    ...pack,
+    questions: nextQuestions,
+  });
+
+  return {
+    ok: true,
+    pack: updatedPack,
+    editedQuestion: updatedPack.questions[index],
+  };
+}
+
+/**
+ * Replaces a single question slot with a clean unused TEORIA question from the bank
+ * (preferring the same topic first), keeping the exact question number and A9 sync.
+ */
+export function replaceSimulacroQuestionFromBank(
+  pack: PaperSimulacroPack,
+  questionNumber: number,
+  bankQuestions: StudyQuestion[]
+): SimulacroQuestionEditResult {
+  const index = pack.questions.findIndex((q) => q.number === questionNumber);
+  if (index === -1) {
+    return { ok: false, error: `No se encontró la pregunta #${questionNumber}.` };
+  }
+
+  const current = pack.questions[index];
+  const usedIds = new Set(pack.questions.map((q) => q.id));
+  const usedStems = new Set(
+    pack.questions.map((q) => q.enunciado.trim().toLowerCase().slice(0, 120))
+  );
+
+  const candidates = bankQuestions.filter(
+    (q) =>
+      isEligibleTeoriaQuestion(q) &&
+      !usedIds.has(q.id) &&
+      !usedStems.has(q.enunciado.trim().toLowerCase().slice(0, 120)) &&
+      q.opciones.length === 3 &&
+      q.opciones.every((o) => o.texto.trim().length > 0)
+  );
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      error: 'No hay más preguntas disponibles en el banco para sustituir esta pregunta.',
+    };
+  }
+
+  const sameTopic = candidates.filter((q) => q.tema === current.tema);
+  const pool = sameTopic.length > 0 ? sameTopic : candidates;
+  const pick = pool[Math.floor(Math.random() * pool.length)];
+
+  const rawCorrectIdx = getCorrectOptionIndex(pick.opciones);
+  const correctIndex: 0 | 1 | 2 = rawCorrectIdx === 1 || rawCorrectIdx === 2 ? rawCorrectIdx : 0;
+  const correctLetter: 'A' | 'B' | 'C' =
+    correctIndex === 1 ? 'B' : correctIndex === 2 ? 'C' : 'A';
+  const safeTema: number =
+    typeof pick.tema === 'number' && pick.tema >= 1 && pick.tema <= OFFICIAL_TOTAL_TOPICS
+      ? pick.tema
+      : typeof current.tema === 'number' && current.tema >= 1 && current.tema <= OFFICIAL_TOTAL_TOPICS
+      ? current.tema
+      : 1;
+
+  const replacement: PaperSimulacroQuestion = {
+    number: current.number,
+    id: pick.id,
+    bloque: 'TEORIA',
+    boeBlock: getBoeBlockForTema(safeTema),
+    tema: safeTema,
+    enunciado: pick.enunciado.trim(),
+    opciones: [
+      { texto: pick.opciones[0].texto.trim(), esCorrecta: correctIndex === 0 },
+      { texto: pick.opciones[1].texto.trim(), esCorrecta: correctIndex === 1 },
+      { texto: pick.opciones[2].texto.trim(), esCorrecta: correctIndex === 2 },
+    ],
+    permitirBarajado: pick.permitirBarajado,
+    correctIndex,
+    correctLetter,
+    retroalimentacion: pick.retroalimentacion || '',
+    actualizadaBOE: pick.actualizadaBOE,
+    origen: pick.origen,
+  };
+
+  const nextQuestions = pack.questions.slice();
+  nextQuestions[index] = replacement;
+
+  const updatedPack = recomputePackMetadata({
+    ...pack,
+    questions: nextQuestions,
+  });
+
+  return {
+    ok: true,
+    pack: updatedPack,
+    editedQuestion: updatedPack.questions[index],
+  };
+}
+
+/**
+ * Converts an edited PaperSimulacroQuestion back to a valid StudyQuestion
+ * so fixes can also be saved permanently into the user's question bank.
+ */
+export function toStudyQuestionFromPaperQuestion(q: PaperSimulacroQuestion): StudyQuestion {
+  const correctIndex: 0 | 1 | 2 = q.correctIndex === 1 || q.correctIndex === 2 ? q.correctIndex : 0;
+  return {
+    id: q.id,
+    bloque: 'TEORIA',
+    tema: q.tema,
+    enunciado: q.enunciado.trim(),
+    opciones: [
+      { texto: q.opciones[0].texto.trim(), esCorrecta: correctIndex === 0 },
+      { texto: q.opciones[1].texto.trim(), esCorrecta: correctIndex === 1 },
+      { texto: q.opciones[2].texto.trim(), esCorrecta: correctIndex === 2 },
+    ],
+    permitirBarajado: q.permitirBarajado,
+    retroalimentacion: q.retroalimentacion || '',
+    actualizadaBOE: q.actualizadaBOE ?? true,
+    origen: q.origen || 'Simulacro PDF editado',
+  };
+}
+
+/**
+ * Filters a simulacro's questions by question number (e.g. "42", "#42", "p42"),
+ * topic ("t10", "tema 10"), or text substring in enunciado/options.
+ */
+export function filterSimulacroQuestions(
+  questions: PaperSimulacroQuestion[],
+  rawQuery: string
+): PaperSimulacroQuestion[] {
+  const q = String(rawQuery || '').trim().toLowerCase();
+  if (!q) return questions;
+
+  const numMatch = q.match(/^(?:#|p\.?\s*)?(\d{1,3})$/);
+  if (numMatch) {
+    const targetNum = Number(numMatch[1]);
+    return questions.filter((item) => item.number === targetNum);
+  }
+
+  const temaMatch = q.match(/^(?:t|tema)\s*(\d{1,2})$/);
+  if (temaMatch) {
+    const targetTema = Number(temaMatch[1]);
+    return questions.filter((item) => item.tema === targetTema);
+  }
+
+  return questions.filter((item) => {
+    if (item.enunciado.toLowerCase().includes(q)) return true;
+    return item.opciones.some((o) => o.texto.toLowerCase().includes(q));
+  });
+}

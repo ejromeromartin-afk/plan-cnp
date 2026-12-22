@@ -925,7 +925,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'status', 'aciertos', 'fallos', 'blancas', 'nota', 'correctedAt',
-          'notes', 'sentToCoachAt', 'reportId', 'historyRecordId', 'updatedAt'
+          'notes', 'sentToCoachAt', 'reportId', 'historyRecordId',
+          'questionsJson', 'questionIds', 'totalQuestions', 'updatedAt'
         ]);
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(simId);
     }

@@ -38,6 +38,7 @@ import {
   sanitizeSimulacroCoachPrefs,
   saveLocalOfficialSimulacros,
   saveLocalSimulacroReport,
+  serializePackQuestionsCompact,
   shouldTriggerCorrectionReminder,
   SIMULACRO_ALARM_DISMISSED_KEY,
   SIMULACRO_ALARM_NOTIFIED_KEY,
@@ -340,6 +341,58 @@ export function useOfficialPdfSimulacros({
       return record;
     },
     [user, updateList, buildFirestoreCreatePayload]
+  );
+
+  const updateOfficialSimulacroQuestions = useCallback(
+    async (
+      simId: string,
+      updatedPack: PaperSimulacroPack
+    ): Promise<OfficialPdfSimulacroRecord | null> => {
+      const target = simulacrosRef.current.find((item) => item.id === simId);
+      if (!target) return null;
+
+      const nowIso = new Date().toISOString();
+      const nextQuestionIds = updatedPack.questions
+        .slice(0, 150)
+        .map((q) => String(q.id).slice(0, 80));
+      const nextQuestionsJson = serializePackQuestionsCompact(updatedPack.questions).slice(
+        0,
+        499000
+      );
+      const nextTotal = Math.max(1, Math.min(150, updatedPack.questions.length));
+
+      const updatedRecord: OfficialPdfSimulacroRecord = {
+        ...target,
+        totalQuestions: nextTotal,
+        questionIds: nextQuestionIds,
+        questionsJson: nextQuestionsJson,
+        updatedAt: nowIso,
+      };
+
+      updateList((prev) =>
+        prev.map((item) => (item.id === simId ? updatedRecord : item))
+      );
+
+      if (user && !isFirestoreQuotaPaused()) {
+        const docPath = `users/${user.uid}/officialPdfSimulacros/${simId}`;
+        try {
+          await raceWithFirestoreQuotaPause(
+            updateDoc(doc(db, `users/${user.uid}/officialPdfSimulacros`, simId), {
+              questionIds: nextQuestionIds,
+              questionsJson: nextQuestionsJson,
+              totalQuestions: nextTotal,
+              updatedAt: serverTimestamp(),
+            })
+          );
+          clearFirestoreSyncError();
+        } catch (error) {
+          reportFirestoreError(error, OperationType.UPDATE, docPath);
+        }
+      }
+
+      return updatedRecord;
+    },
+    [user, updateList]
   );
 
   const deleteOfficialSimulacro = useCallback(
@@ -726,6 +779,7 @@ export function useOfficialPdfSimulacros({
     closeCorrectionModal,
     requestCorrectionAlarmToggle,
     saveGeneratedSimulacro,
+    updateOfficialSimulacroQuestions,
     deleteOfficialSimulacro,
     saveCorrectionAndCreateReport,
     refreshFromFirestore,

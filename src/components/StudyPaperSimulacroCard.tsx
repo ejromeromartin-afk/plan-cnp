@@ -14,6 +14,7 @@ import {
   FileCheck2,
   FileText,
   Loader2,
+  Pencil,
   Printer,
   RotateCcw,
   Settings2,
@@ -76,6 +77,11 @@ import {
   loadCustomCoverPdfFromIdb,
   saveCustomCoverPdfToIdb,
 } from '../lib/localStudyBankDb';
+import {
+  SimulacroQuestionsEditorModal,
+  type SimulacroQuestionsEditorSavePayload,
+} from './SimulacroQuestionsEditorModal';
+import { toStudyQuestionFromPaperQuestion } from '../utils/simulacroQuestionEditor';
 
 interface StudyPaperSimulacroCardProps {
   allQuestions: StudyQuestion[];
@@ -90,6 +96,13 @@ interface StudyPaperSimulacroCardProps {
   todayCorrectionSlot?: TodayCorrectionSlot;
   notificationPermission?: NotificationPermission | 'unsupported';
   onSimulacroGenerated?: (pack: PaperSimulacroPack, simNumber: number) => Promise<unknown> | void;
+  onUpdateSimulacroQuestions?: (
+    simId: string,
+    updatedPack: PaperSimulacroPack
+  ) => Promise<OfficialPdfSimulacroRecord | null> | void;
+  onUpdateBankQuestion?: (
+    updated: StudyQuestion
+  ) => Promise<{ ok: boolean; syncedToCloud: boolean; errorMessage?: string }>;
   onOpenCorrectionModal?: (simId?: string | null) => void;
   onToggleCorrectionAlarm?: (enabled: boolean) => Promise<void> | void;
   onUpdateSimulacroCoachPrefs?: (patch: Partial<SimulacroCoachPrefs>) => void;
@@ -119,6 +132,8 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
   todayCorrectionSlot,
   notificationPermission = 'default',
   onSimulacroGenerated,
+  onUpdateSimulacroQuestions,
+  onUpdateBankQuestion,
   onOpenCorrectionModal,
   onToggleCorrectionAlarm,
   onUpdateSimulacroCoachPrefs,
@@ -130,6 +145,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
   const [autoAlternateModel, setAutoAlternateModel] = useState<boolean>(loadAutoAlternatePref);
   const [phase, setPhase] = useState<GenerationPhase>('idle');
   const [lastPdf, setLastPdf] = useState<GeneratedPaperSimulacroPdf | null>(null);
+  const [lastGeneratedSimId, setLastGeneratedSimId] = useState<string | null>(null);
   const [showReportDetails, setShowReportDetails] = useState(false);
   const [counterEditorOpen, setCounterEditorOpen] = useState(false);
   const [counterInput, setCounterInput] = useState('');
@@ -139,6 +155,13 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
     record: OfficialPdfSimulacroRecord;
     pack: PaperSimulacroPack;
   } | null>(null);
+  const [questionsEditorState, setQuestionsEditorState] = useState<{
+    simId: string | null;
+    title: string;
+    pack: PaperSimulacroPack;
+    initialQuestionNumber: number;
+  } | null>(null);
+  const [savingQuestionEdits, setSavingQuestionEdits] = useState(false);
   const [raulSettingsOpen, setRaulSettingsOpen] = useState(false);
   const [raulPhoneDraft, setRaulPhoneDraft] = useState<string>(simulacroCoachPrefs?.raulPhone || '');
   const [raulEmailDraft, setRaulEmailDraft] = useState<string>(simulacroCoachPrefs?.raulEmail || '');
@@ -460,7 +483,11 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
       setLastPdf(generated);
       triggerDownload(generated.pdfBytes, generated.fileName);
       if (onSimulacroGenerated) {
-        void onSimulacroGenerated(pack, assignedSimNumber);
+        void Promise.resolve(onSimulacroGenerated(pack, assignedSimNumber)).then((saved) => {
+          if (saved && typeof saved === 'object' && 'id' in saved && typeof (saved as { id?: unknown }).id === 'string') {
+            setLastGeneratedSimId((saved as { id: string }).id);
+          }
+        });
       }
 
       const auditBits: string[] = [];
@@ -535,6 +562,83 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
       return;
     }
     setSolutionsModalData({ record, pack });
+  };
+
+  const handleOpenQuestionsEditorForHistory = (
+    record: OfficialPdfSimulacroRecord,
+    initialQuestionNumber = 1
+  ) => {
+    const pack = reconstructPaperSimulacroPack(record);
+    if (!pack) {
+      onToast('No se pudieron cargar las preguntas de este simulacro para editar.');
+      return;
+    }
+    setSolutionsModalData(null);
+    setQuestionsEditorState({
+      simId: record.id,
+      title: record.title,
+      pack,
+      initialQuestionNumber,
+    });
+  };
+
+  const handleOpenQuestionsEditorForLastPdf = (initialQuestionNumber = 1) => {
+    if (!lastPdf) return;
+    const matchedSimId =
+      lastGeneratedSimId ||
+      officialSimulacros.find((s) => s.examCode === lastPdf.pack.examCode)?.id ||
+      null;
+    setQuestionsEditorState({
+      simId: matchedSimId,
+      title: lastPdf.pack.examCode,
+      pack: lastPdf.pack,
+      initialQuestionNumber,
+    });
+  };
+
+  const handleSaveQuestionEdits = async (payload: SimulacroQuestionsEditorSavePayload) => {
+    if (!questionsEditorState) return;
+    setSavingQuestionEdits(true);
+    try {
+      if (questionsEditorState.simId && onUpdateSimulacroQuestions) {
+        await onUpdateSimulacroQuestions(questionsEditorState.simId, payload.updatedPack);
+      }
+
+      let syncedBankCount = 0;
+      if (payload.syncToBank && onUpdateBankQuestion && payload.editedQuestions.length > 0) {
+        for (const q of payload.editedQuestions) {
+          const res = await onUpdateBankQuestion(toStudyQuestionFromPaperQuestion(q));
+          if (res?.ok) syncedBankCount += 1;
+        }
+      }
+
+      const regenerated = await generatePaperSimulacroPdf(payload.updatedPack, {
+        coverTemplateBytes: customCover?.bytes,
+        customCoverStamp: customCover?.stamp,
+      });
+      setLastPdf(regenerated);
+
+      if (payload.regenerateAndDownload) {
+        triggerDownload(regenerated.pdfBytes, regenerated.fileName);
+      }
+
+      const editedCount = payload.editedQuestions.length;
+      const bankNote = syncedBankCount > 0 ? ` y actualizadas en tu banco` : '';
+      onToast(
+        payload.regenerateAndDownload
+          ? `Simulacro actualizado (${editedCount} cambio${editedCount === 1 ? '' : 's'}${bankNote}) y PDF regenerado.`
+          : `Cambios guardados (${editedCount} pregunta${editedCount === 1 ? '' : 's'}${bankNote}).`
+      );
+      setQuestionsEditorState(null);
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? `No se pudieron guardar los cambios: ${err.message}`
+          : 'No se pudieron guardar los cambios del simulacro.'
+      );
+    } finally {
+      setSavingQuestionEdits(false);
+    }
   };
 
   const handleSaveRaulContact = (e: React.FormEvent) => {
@@ -1122,6 +1226,16 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
                 Plantilla A9 resuelta
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => handleOpenQuestionsEditorForLastPdf(1)}
+              data-testid="edit-last-pdf-questions-btn"
+              className="w-full min-h-[36px] px-3 rounded-lg bg-[#090e17] border border-sky-400/45 hover:border-sky-300 text-sky-200 hover:text-white font-semibold text-[11px] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Pencil className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+              Editar preguntas y respuestas
+            </button>
           </div>
         </div>
       )}
@@ -1341,7 +1455,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
                     </div>
                   )}
 
-                  <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                  <div className="grid grid-cols-2 gap-1.5 pt-0.5">
                     <button
                       type="button"
                       disabled={Boolean(busyHistoryActionId)}
@@ -1355,7 +1469,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
                       ) : (
                         <FileText className="w-3 h-3 text-sky-400 shrink-0" />
                       )}
-                      <span>PDF</span>
+                      <span>Abrir PDF</span>
                     </button>
 
                     <button
@@ -1372,6 +1486,18 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
 
                     <button
                       type="button"
+                      disabled={Boolean(busyHistoryActionId)}
+                      onClick={() => handleOpenQuestionsEditorForHistory(sim, 1)}
+                      data-testid={`sim-edit-questions-${sim.number}`}
+                      title="Editar enunciados, opciones o respuesta correcta de este simulacro"
+                      className="min-h-[32px] px-2 rounded-lg bg-[#111927] border border-[#24344d] hover:border-sky-400 text-[11px] font-semibold text-sky-300 hover:text-white inline-flex items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <Pencil className="w-3 h-3 shrink-0" />
+                      <span>Editar preg.</span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => onOpenCorrectionModal?.(sim.id)}
                       data-testid={`sim-correct-btn-${sim.number}`}
                       className={`min-h-[32px] px-2 rounded-lg border text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
@@ -1381,7 +1507,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
                       }`}
                     >
                       <ClipboardCheck className="w-3 h-3 shrink-0" />
-                      <span>{isCorrected ? 'Editar' : 'Corregir'}</span>
+                      <span>{isCorrected ? 'Editar nota' : 'Corregir'}</span>
                     </button>
                   </div>
                 </article>
@@ -1429,30 +1555,51 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-5 py-4">
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-2.5">
+              <p className="text-[11px] text-slate-400">
+                Pulsa en cualquier número si quieres corregir su enunciado, opciones o letra correcta.
+              </p>
               <div className="grid grid-cols-4 sm:grid-cols-5 gap-2">
                 {solutionsModalData.pack.questions.map((q) => (
-                  <div
+                  <button
                     key={q.number}
-                    className="flex items-center justify-between rounded-lg border border-[#1e2c42] bg-[#090e17] px-2.5 py-1.5 text-xs tabular-nums"
+                    type="button"
+                    onClick={() =>
+                      handleOpenQuestionsEditorForHistory(solutionsModalData.record, q.number)
+                    }
+                    title={`Editar pregunta ${q.number}`}
+                    className="flex items-center justify-between rounded-lg border border-[#1e2c42] hover:border-sky-400 bg-[#090e17] px-2.5 py-1.5 text-xs tabular-nums transition-colors cursor-pointer"
                   >
                     <span className="text-slate-400 font-medium">{q.number}.</span>
                     <span className="font-extrabold text-amber-300">{q.correctLetter}</span>
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1d2a3f] bg-[#0a101b] px-5 py-3">
-              <button
-                type="button"
-                disabled={Boolean(busyHistoryActionId)}
-                onClick={() => void handleOpenHistoryPdf(solutionsModalData.record, 'download')}
-                className="min-h-[36px] px-3 rounded-lg bg-[#111927] border border-[#24344d] hover:border-sky-400 text-xs font-semibold text-sky-300 inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Descargar Cuadernillo PDF
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleOpenQuestionsEditorForHistory(solutionsModalData.record, 1)
+                  }
+                  data-testid="solutions-modal-edit-questions-btn"
+                  className="min-h-[36px] px-3 rounded-lg bg-sky-500/15 border border-sky-400/50 hover:bg-sky-500/25 text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  Editar preguntas
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyHistoryActionId)}
+                  onClick={() => void handleOpenHistoryPdf(solutionsModalData.record, 'download')}
+                  className="min-h-[36px] px-3 rounded-lg bg-[#111927] border border-[#24344d] hover:border-sky-400 text-xs font-semibold text-sky-300 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Cuadernillo PDF
+                </button>
+              </div>
               <button
                 type="button"
                 disabled={Boolean(busyHistoryActionId)}
@@ -1465,6 +1612,22 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
             </div>
           </div>
         </div>
+      )}
+
+      {/* Question & Answer Editor Modal for Printable Simulacros */}
+      {questionsEditorState && (
+        <SimulacroQuestionsEditorModal
+          open={true}
+          title={questionsEditorState.title}
+          initialPack={questionsEditorState.pack}
+          initialQuestionNumber={questionsEditorState.initialQuestionNumber}
+          bankQuestions={allQuestions}
+          saving={savingQuestionEdits}
+          onClose={() => {
+            if (!savingQuestionEdits) setQuestionsEditorState(null);
+          }}
+          onSave={handleSaveQuestionEdits}
+        />
       )}
 
       {/* Cover Preview Modal (Custom Uploaded PDF Cover with Live Position Controls OR Official A4 Cover) */}

@@ -2111,6 +2111,7 @@ function PlanCnpApp() {
             todayCorrectionSlot={officialSimulacros.todayCorrectionSlot}
             notificationPermission={officialSimulacros.notificationPermission}
             onSimulacroGenerated={officialSimulacros.saveGeneratedSimulacro}
+            onUpdateSimulacroQuestions={officialSimulacros.updateOfficialSimulacroQuestions}
             onOpenCorrectionModal={officialSimulacros.openCorrectionModal}
             onToggleCorrectionAlarm={officialSimulacros.requestCorrectionAlarmToggle}
             onUpdateSimulacroCoachPrefs={officialSimulacros.updatePrefs}
