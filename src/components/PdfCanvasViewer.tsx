@@ -738,6 +738,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     docId,
     pages: annotationsByPage,
     imagesByPage,
+    saveStatus,
     addStroke,
     eraseStrokes,
     replacePageStrokes,
@@ -757,7 +758,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     if (prevPageRef.current !== currentPage) {
       prevPageRef.current = currentPage;
       setConfirmClearPage(null);
-      flushNow();
+      flushNow({ forceCloud: false });
     }
   }, [currentPage, flushNow]);
 
@@ -793,7 +794,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         setSelectedImageId(null);
         setIsManagingImages(false);
         setImageError(null);
-        flushNow();
+        flushNow({ forceCloud: true });
       }
       return next;
     });
@@ -806,7 +807,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     setSelectedImageId(null);
     setIsManagingImages(false);
     setImageError(null);
-    flushNow();
+    flushNow({ forceCloud: true });
   };
 
   const handleInsertImageBlob = useCallback(
@@ -1723,6 +1724,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         <div
           data-testid="pdf-annotation-toolbar"
           data-doc-id={docId}
+          data-save-status={saveStatus}
           className="w-full max-w-full overflow-x-hidden px-2.5 sm:px-3 py-1.5 bg-[#0a101c] border-b border-[#223047] flex flex-col gap-1.5 shrink-0"
         >
           {/* Row 1: Primary Tools + Image Insert + Page History Actions */}

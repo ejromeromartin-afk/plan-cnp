@@ -11,14 +11,21 @@ import {
   reportFirestoreError,
 } from '../lib/firebase';
 import {
+  loadPdfAnnotationBackupFromIdb,
   loadPdfAnnotationFromIdb,
   savePdfAnnotationToIdb,
 } from '../lib/localPdfAnnotationsDb';
 import {
+  countTotalImages,
+  countTotalStrokes,
   parseAnnotationsPayload,
+  pickBestLocalAnnotationCandidate,
+  reconcileAnnotationSources,
   sanitizeAnnotationDocId,
-  serializeAnnotationsPayload,
+  serializeAnnotationsForLocalStorage,
   serializeStrokesOnlyForCloud,
+  type CloudAnnotationSnapshot,
+  type LocalAnnotationSnapshot,
   type PdfAnnotationImage,
   type PdfAnnotationImagesByPage,
   type PdfAnnotationsByPage,
@@ -26,16 +33,20 @@ import {
 } from '../utils/pdfAnnotations';
 
 const LOCAL_PREFIX = 'plan_cnp_pdf_annotations_v1_';
-// Coalesce stylus strokes into a single lightweight cloud write every 15s (and flush on close/unmount)
-// to protect Firebase Firestore daily free-tier write quotas.
-const DEBOUNCE_SAVE_MS = 15_000;
-const LOCAL_STORAGE_MIRROR_MAX_CHARS = 220_000;
-const MAX_UNDO_HISTORY_PER_PAGE = 30;
+// Coalesce stylus strokes into a single lightweight compact-v2 cloud write every 8s
+// (plus immediate flush on exit annotating, backgrounding, or closing the viewer).
+const DEBOUNCE_CLOUD_SAVE_MS = 8_000;
+const DEBOUNCE_LOCAL_SAVE_MS = 80;
+const LOCAL_STORAGE_MIRROR_MAX_CHARS = 280_000;
+const MAX_UNDO_HISTORY_PER_PAGE = 40;
+
+export type PdfAnnotationSaveStatus = 'idle' | 'saving' | 'saved_local' | 'saved_cloud';
 
 interface LocalAnnotationCache {
   pagesJson: string;
   updatedAtMs: number;
   dirty?: boolean;
+  truncatedMirror?: boolean;
 }
 
 interface PageUndoSnapshot {
@@ -47,57 +58,76 @@ function getStorageKey(docId: string): string {
   return `${LOCAL_PREFIX}${docId}`;
 }
 
-function readLocalCache(docId: string): LocalAnnotationCache | null {
+function readLocalStorageCandidate(docId: string): LocalAnnotationSnapshot | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(getStorageKey(docId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<LocalAnnotationCache>;
     if (typeof parsed.pagesJson !== 'string') return null;
+    const payload = parsed.pagesJson ? parseAnnotationsPayload(parsed.pagesJson) : { pages: {}, images: {}, updatedAtMs: 0 };
+    const updatedAtMs = Math.max(
+      typeof parsed.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs) ? parsed.updatedAtMs : 0,
+      payload.updatedAtMs ?? 0
+    );
     return {
-      pagesJson: parsed.pagesJson,
-      updatedAtMs: typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : 0,
+      pages: payload.pages,
+      images: payload.images,
+      updatedAtMs,
       dirty: Boolean(parsed.dirty),
+      truncatedMirror: Boolean(parsed.truncatedMirror || payload.truncated || !parsed.pagesJson),
     };
   } catch {
     return null;
   }
 }
 
-function writeLocalCache(docId: string, pagesJson: string, dirty: boolean): void {
-  // Primary durable storage: IndexedDB (supports large base64 esquemas without 5 MB localStorage limits)
-  void savePdfAnnotationToIdb(docId, pagesJson, dirty);
+function writeLocalDurableStorage(
+  docId: string,
+  pages: PdfAnnotationsByPage,
+  images: PdfAnnotationImagesByPage,
+  updatedAtMs: number,
+  dirty: boolean
+): Promise<boolean> {
+  const strokeCount = countTotalStrokes(pages);
+  const imageCount = countTotalImages(images);
+  // Primary durable storage: IndexedDB with ZERO destructive size cap + rolling non-empty backup
+  const fullLocalJson = serializeAnnotationsForLocalStorage(pages, images, updatedAtMs);
+  const idbPromise = savePdfAnnotationToIdb(docId, fullLocalJson, dirty, {
+    updatedAtMs,
+    strokeCount,
+    imageCount,
+  });
 
-  if (typeof window === 'undefined') return;
-  try {
-    // Only keep a fast synchronous mirror in localStorage when payload is modest;
-    // otherwise store strokes-only metadata so localStorage never overflows.
-    const mirrorJson =
-      pagesJson.length <= LOCAL_STORAGE_MIRROR_MAX_CHARS
-        ? pagesJson
-        : serializeStrokesOnlyForCloud(parseAnnotationsPayload(pagesJson).pages);
-    const payload: LocalAnnotationCache = {
-      pagesJson: mirrorJson,
-      updatedAtMs: Date.now(),
-      dirty,
-    };
-    window.localStorage.setItem(getStorageKey(docId), JSON.stringify(payload));
-  } catch {
-    // Ignore private browsing / storage quota errors (IndexedDB holds the full payload)
-  }
-}
-
-function mergeImageMaps(
-  base: PdfAnnotationImagesByPage,
-  override: PdfAnnotationImagesByPage
-): PdfAnnotationImagesByPage {
-  const merged: PdfAnnotationImagesByPage = { ...base };
-  for (const [pageKey, list] of Object.entries(override)) {
-    if (list && list.length > 0) {
-      merged[pageKey] = list;
+  if (typeof window !== 'undefined') {
+    try {
+      // Fast synchronous localStorage mirror ONLY when full payload fits cleanly;
+      // otherwise store a tiny sentinel pointing to IndexedDB so localStorage NEVER truncates strokes!
+      if (fullLocalJson.length <= LOCAL_STORAGE_MIRROR_MAX_CHARS) {
+        const payload: LocalAnnotationCache = {
+          pagesJson: fullLocalJson,
+          updatedAtMs,
+          dirty,
+          truncatedMirror: false,
+        };
+        window.localStorage.setItem(getStorageKey(docId), JSON.stringify(payload));
+      } else {
+        const strokesOnly = serializeAnnotationsForLocalStorage(pages, {}, updatedAtMs);
+        const mirrorFits = strokesOnly.length <= LOCAL_STORAGE_MIRROR_MAX_CHARS;
+        const payload: LocalAnnotationCache = {
+          pagesJson: mirrorFits ? strokesOnly : '',
+          updatedAtMs,
+          dirty,
+          truncatedMirror: true,
+        };
+        window.localStorage.setItem(getStorageKey(docId), JSON.stringify(payload));
+      }
+    } catch {
+      // Ignore private browsing / localStorage 5 MB quota errors (IndexedDB holds the full lossless payload)
     }
   }
-  return merged;
+
+  return idbPromise;
 }
 
 export interface UsePdfAnnotationsOptions {
@@ -111,19 +141,22 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
   const docKey = docId.slice(0, 160);
 
   const [user, setUser] = useState<User | null>(() => auth.currentUser);
-  const initialPayloadRef = useRef(
-    (() => {
-      const cached = readLocalCache(docId);
-      return cached ? parseAnnotationsPayload(cached.pagesJson) : { pages: {}, images: {} };
-    })()
+  const initialCandidateRef = useRef<LocalAnnotationSnapshot>(
+    readLocalStorageCandidate(docId) ?? {
+      pages: {},
+      images: {},
+      updatedAtMs: 0,
+      dirty: false,
+    }
   );
 
-  const [pages, setPages] = useState<PdfAnnotationsByPage>(() => initialPayloadRef.current.pages);
+  const [pages, setPages] = useState<PdfAnnotationsByPage>(() => initialCandidateRef.current.pages);
   const [imagesByPage, setImagesByPage] = useState<PdfAnnotationImagesByPage>(
-    () => initialPayloadRef.current.images
+    () => initialCandidateRef.current.images
   );
   const [undoStacks, setUndoStacks] = useState<Record<string, PageUndoSnapshot[]>>({});
   const [redoStacks, setRedoStacks] = useState<Record<string, PageUndoSnapshot[]>>({});
+  const [saveStatus, setSaveStatus] = useState<PdfAnnotationSaveStatus>('idle');
 
   const pagesRef = useRef<PdfAnnotationsByPage>(pages);
   pagesRef.current = pages;
@@ -134,17 +167,109 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
   const userRef = useRef<User | null>(user);
   userRef.current = user;
 
-  const docIdRef = useRef<string>(docId);
-  docIdRef.current = docId;
+  const activeDocIdRef = useRef<string>(docId);
+  const activeDocKeyRef = useRef<string>(docKey);
 
-  const docKeyRef = useRef<string>(docKey);
-  docKeyRef.current = docKey;
-
-  const dirtyRef = useRef<boolean>(Boolean(readLocalCache(docId)?.dirty));
+  const updatedAtMsRef = useRef<number>(initialCandidateRef.current.updatedAtMs);
+  const dirtyRef = useRef<boolean>(initialCandidateRef.current.dirty);
   const lastSyncedCloudJsonRef = useRef<string | null>(null);
-  const debounceTimerRef = useRef<number | null>(null);
+  const debounceCloudTimerRef = useRef<number | null>(null);
   const localCacheTimerRef = useRef<number | null>(null);
   const localMutatedSinceDocOpenRef = useRef<boolean>(false);
+  const hadLocalMarksBeforeOpenRef = useRef<boolean>(
+    countTotalStrokes(initialCandidateRef.current.pages) > 0 ||
+      countTotalImages(initialCandidateRef.current.images) > 0
+  );
+  const mountedRef = useRef<boolean>(true);
+  const lastCloudWriteAtRef = useRef<number>(0);
+
+  const setSaveStatusSafe = useCallback((next: PdfAnnotationSaveStatus) => {
+    if (mountedRef.current) {
+      setSaveStatus(next);
+    }
+  }, []);
+
+  const persistSnapshotToCloud = useCallback(
+    async (snapshot: {
+      docId: string;
+      docKey: string;
+      pages: PdfAnnotationsByPage;
+      images: PdfAnnotationImagesByPage;
+      updatedAtMs: number;
+      dirty: boolean;
+    }): Promise<void> => {
+      const targetDocId = snapshot.docId;
+      const targetDocKey = snapshot.docKey;
+      const ts = snapshot.updatedAtMs || Date.now();
+
+      // Always ensure full lossless copy is written to IndexedDB first
+      await writeLocalDurableStorage(
+        targetDocId,
+        snapshot.pages,
+        snapshot.images,
+        ts,
+        snapshot.dirty
+      );
+
+      const cloudStrokesJson = serializeStrokesOnlyForCloud(
+        snapshot.pages,
+        undefined,
+        ts
+      );
+
+      const isSameDoc = activeDocIdRef.current === targetDocId;
+      if (isSameDoc && !snapshot.dirty && lastSyncedCloudJsonRef.current === cloudStrokesJson) {
+        return;
+      }
+
+      const activeUser = userRef.current || auth.currentUser;
+      if (!activeUser || isFirestoreQuotaPaused()) {
+        if (isSameDoc) {
+          setSaveStatusSafe('saved_local');
+        }
+        return;
+      }
+
+      // If only local base64 images changed and strokes match cloud, mark clean locally without spending a Firestore write
+      if (isSameDoc && lastSyncedCloudJsonRef.current === cloudStrokesJson) {
+        dirtyRef.current = false;
+        await writeLocalDurableStorage(targetDocId, snapshot.pages, snapshot.images, ts, false);
+        setSaveStatusSafe('saved_cloud');
+        return;
+      }
+
+      if (isSameDoc) {
+        setSaveStatusSafe('saving');
+      }
+
+      const path = `users/${activeUser.uid}/pdfAnnotations/${targetDocId}`;
+      try {
+        await raceWithFirestoreQuotaPause(
+          setDoc(doc(db, `users/${activeUser.uid}/pdfAnnotations`, targetDocId), {
+            userId: activeUser.uid,
+            docKey: targetDocKey,
+            pagesJson: cloudStrokesJson,
+            updatedAt: serverTimestamp(),
+          })
+        );
+        lastCloudWriteAtRef.current = Date.now();
+        // Only clear dirty flag if user hasn't made even newer edits while setDoc was in flight!
+        if (activeDocIdRef.current === targetDocId && updatedAtMsRef.current === ts) {
+          lastSyncedCloudJsonRef.current = cloudStrokesJson;
+          dirtyRef.current = false;
+          await writeLocalDurableStorage(targetDocId, snapshot.pages, snapshot.images, ts, false);
+          setSaveStatusSafe('saved_cloud');
+        }
+        clearFirestoreSyncError();
+      } catch (error) {
+        if (activeDocIdRef.current === targetDocId) {
+          setSaveStatusSafe('saved_local');
+        }
+        reportFirestoreError(error, OperationType.WRITE, path);
+      }
+    },
+    [setSaveStatusSafe]
+  );
 
   const flushLocalCacheNow = useCallback(
     (
@@ -155,248 +280,350 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
         window.clearTimeout(localCacheTimerRef.current);
         localCacheTimerRef.current = null;
       }
-      const activeDocId = docIdRef.current;
+      const targetDocId = activeDocIdRef.current;
       const currentPages = overridePages ?? pagesRef.current;
       const currentImages = overrideImages ?? imagesRef.current;
-      const fullJson = serializeAnnotationsPayload(currentPages, currentImages);
-      writeLocalCache(activeDocId, fullJson, dirtyRef.current);
-      return fullJson;
+      const ts = updatedAtMsRef.current || Date.now();
+      void writeLocalDurableStorage(targetDocId, currentPages, currentImages, ts, dirtyRef.current);
     },
     []
   );
-
-  // Subscribe to Firebase Auth state
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-    });
-    return () => unsub();
-  }, []);
-
-  // Reload local cache (localStorage fast path + IndexedDB full payload with images) when switching PDF
-  useEffect(() => {
-    let active = true;
-    localMutatedSinceDocOpenRef.current = false;
-
-    if (localCacheTimerRef.current !== null) {
-      window.clearTimeout(localCacheTimerRef.current);
-      localCacheTimerRef.current = null;
-    }
-    const cached = readLocalCache(docId);
-    const parsed = cached ? parseAnnotationsPayload(cached.pagesJson) : { pages: {}, images: {} };
-    setPages(parsed.pages);
-    pagesRef.current = parsed.pages;
-    setImagesByPage(parsed.images);
-    imagesRef.current = parsed.images;
-    setUndoStacks({});
-    setRedoStacks({});
-    dirtyRef.current = Boolean(cached?.dirty);
-    lastSyncedCloudJsonRef.current = null;
-
-    void loadPdfAnnotationFromIdb(docId).then((idbRec) => {
-      if (!active || localMutatedSinceDocOpenRef.current) return;
-      if (idbRec) {
-        const idbParsed = parseAnnotationsPayload(idbRec.pagesJson);
-        const idbIsNewerOrRicher =
-          idbRec.updatedAtMs >= (cached?.updatedAtMs ?? 0) ||
-          Object.keys(idbParsed.images).length > Object.keys(parsed.images).length;
-        if (idbIsNewerOrRicher) {
-          setPages(idbParsed.pages);
-          pagesRef.current = idbParsed.pages;
-          setImagesByPage(idbParsed.images);
-          imagesRef.current = idbParsed.images;
-          dirtyRef.current = Boolean(idbRec.dirty || cached?.dirty);
-        }
-      } else if (cached && cached.pagesJson) {
-        // One-time migration from legacy localStorage into IndexedDB
-        void savePdfAnnotationToIdb(docId, cached.pagesJson, Boolean(cached.dirty));
-      }
-    });
-
-    return () => {
-      active = false;
-    };
-  }, [docId]);
 
   const persistToFirestoreNow = useCallback(
     async (
       overridePages?: PdfAnnotationsByPage,
       overrideImages?: PdfAnnotationImagesByPage
     ) => {
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
+      if (debounceCloudTimerRef.current !== null) {
+        window.clearTimeout(debounceCloudTimerRef.current);
+        debounceCloudTimerRef.current = null;
       }
       if (localCacheTimerRef.current !== null) {
         window.clearTimeout(localCacheTimerRef.current);
         localCacheTimerRef.current = null;
       }
 
-      const activeUser = userRef.current || auth.currentUser;
-      const activeDocId = docIdRef.current;
-      const activeDocKey = docKeyRef.current;
       const currentPages = overridePages ?? pagesRef.current;
       const currentImages = overrideImages ?? imagesRef.current;
+      const ts = updatedAtMsRef.current || Date.now();
+      updatedAtMsRef.current = ts;
 
-      // Always persist FULL payload (strokes + images) locally in IndexedDB immediately
-      const fullLocalJson = serializeAnnotationsPayload(currentPages, currentImages);
-      // Cloud syncs ONLY lightweight strokes (<= 64 KiB, zero base64 images)
-      const cloudStrokesJson = serializeStrokesOnlyForCloud(currentPages);
-
-      if (!dirtyRef.current && lastSyncedCloudJsonRef.current === cloudStrokesJson) {
-        return;
-      }
-
-      writeLocalCache(activeDocId, fullLocalJson, true);
-
-      if (!activeUser || isFirestoreQuotaPaused()) {
-        return;
-      }
-
-      // Skip cloud write completely if strokes did not change (e.g. only local image moved/added)
-      if (lastSyncedCloudJsonRef.current === cloudStrokesJson) {
-        dirtyRef.current = false;
-        writeLocalCache(activeDocId, fullLocalJson, false);
-        return;
-      }
-
-      const path = `users/${activeUser.uid}/pdfAnnotations/${activeDocId}`;
-      try {
-        await raceWithFirestoreQuotaPause(
-          setDoc(doc(db, `users/${activeUser.uid}/pdfAnnotations`, activeDocId), {
-            userId: activeUser.uid,
-            docKey: activeDocKey,
-            pagesJson: cloudStrokesJson,
-            updatedAt: serverTimestamp(),
-          })
-        );
-        lastSyncedCloudJsonRef.current = cloudStrokesJson;
-        dirtyRef.current = false;
-        writeLocalCache(activeDocId, fullLocalJson, false);
-        clearFirestoreSyncError();
-      } catch (error) {
-        reportFirestoreError(error, OperationType.WRITE, path);
-      }
+      await persistSnapshotToCloud({
+        docId: activeDocIdRef.current,
+        docKey: activeDocKeyRef.current,
+        pages: currentPages,
+        images: currentImages,
+        updatedAtMs: ts,
+        dirty: dirtyRef.current,
+      });
     },
-    []
+    [persistSnapshotToCloud]
   );
 
   const scheduleDebouncedSave = useCallback(
-    (_nextPages: PdfAnnotationsByPage, _nextImages: PdfAnnotationImagesByPage) => {
+    (nextPages: PdfAnnotationsByPage, nextImages: PdfAnnotationImagesByPage) => {
+      const now = Date.now();
       localMutatedSinceDocOpenRef.current = true;
       dirtyRef.current = true;
+      updatedAtMsRef.current = now;
+      setSaveStatusSafe('saving');
 
-      // Defer local IndexedDB serialization by 250ms so rapid stylus strokes never stall the main thread.
+      // Fast durable local IndexedDB write (80ms coalescing so rapid stylus strokes never drop)
       if (localCacheTimerRef.current !== null) {
         window.clearTimeout(localCacheTimerRef.current);
       }
+      const snapDocId = activeDocIdRef.current;
       localCacheTimerRef.current = window.setTimeout(() => {
         localCacheTimerRef.current = null;
-        flushLocalCacheNow();
-      }, 250);
+        if (activeDocIdRef.current !== snapDocId) return;
+        void writeLocalDurableStorage(
+          snapDocId,
+          pagesRef.current,
+          imagesRef.current,
+          updatedAtMsRef.current,
+          dirtyRef.current
+        ).then(() => {
+          if (activeDocIdRef.current === snapDocId && dirtyRef.current) {
+            setSaveStatusSafe('saved_local');
+          }
+        });
+      }, DEBOUNCE_LOCAL_SAVE_MS);
 
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
+      // Keep local snapshot in sync synchronously on the very first stroke of a session too
+      if (countTotalStrokes(nextPages) === 1 && countTotalImages(nextImages) === 0) {
+        void writeLocalDurableStorage(snapDocId, nextPages, nextImages, now, true);
       }
-      debounceTimerRef.current = window.setTimeout(() => {
-        debounceTimerRef.current = null;
+
+      if (debounceCloudTimerRef.current !== null) {
+        window.clearTimeout(debounceCloudTimerRef.current);
+      }
+      debounceCloudTimerRef.current = window.setTimeout(() => {
+        debounceCloudTimerRef.current = null;
         void persistToFirestoreNow();
-      }, DEBOUNCE_SAVE_MS);
+      }, DEBOUNCE_CLOUD_SAVE_MS);
     },
-    [flushLocalCacheNow, persistToFirestoreNow]
+    [persistToFirestoreNow, setSaveStatusSafe]
   );
 
-  // Load cloud annotations once when docId or authenticated user becomes available
+  // Subscribe to Firebase Auth state
   useEffect(() => {
-    if (!user || isFirestoreQuotaPaused()) return;
+    mountedRef.current = true;
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+    });
+    return () => {
+      mountedRef.current = false;
+      unsub();
+    };
+  }, []);
+
+  // Hydrate atomically from localStorage + IndexedDB (+ rolling backup) + Firestore when docId or user changes.
+  // Guarantees: switching docId flushes previous doc first; cloud NEVER wipes richer/dirty/in-progress local marks.
+  useEffect(() => {
     let active = true;
-    const path = `users/${user.uid}/pdfAnnotations/${docId}`;
+    const targetDocId = docId;
+    const targetDocKey = docKey;
 
-    void Promise.all([
-      loadPdfAnnotationFromIdb(docId),
-      getDoc(doc(db, `users/${user.uid}/pdfAnnotations`, docId)),
-    ])
-      .then(([idbRec, snap]) => {
-        if (!active) return;
+    const switchedDoc = activeDocIdRef.current !== targetDocId;
+    if (switchedDoc) {
+      activeDocIdRef.current = targetDocId;
+      activeDocKeyRef.current = targetDocKey;
+      localMutatedSinceDocOpenRef.current = false;
+      lastSyncedCloudJsonRef.current = null;
+      setUndoStacks({});
+      setRedoStacks({});
+    }
 
-        // Preserve any locally stored base64 images from IndexedDB so cloud strokes-only docs never wipe them
-        const idbParsed = idbRec ? parseAnnotationsPayload(idbRec.pagesJson) : { pages: {}, images: {} };
-        const localImages = mergeImageMaps(idbParsed.images, imagesRef.current);
-        const hasLocalStrokes = Object.keys(pagesRef.current).length > 0;
+    // Step 1: Immediate synchronous read from localStorage mirror (only if user hasn't drawn yet in this open session)
+    const lsCandidate = readLocalStorageCandidate(targetDocId);
+    if (!localMutatedSinceDocOpenRef.current && lsCandidate && !lsCandidate.truncatedMirror) {
+      setPages(lsCandidate.pages);
+      pagesRef.current = lsCandidate.pages;
+      setImagesByPage(lsCandidate.images);
+      imagesRef.current = lsCandidate.images;
+      updatedAtMsRef.current = lsCandidate.updatedAtMs;
+      dirtyRef.current = lsCandidate.dirty;
+      hadLocalMarksBeforeOpenRef.current =
+        countTotalStrokes(lsCandidate.pages) > 0 || countTotalImages(lsCandidate.images) > 0;
+    } else if (switchedDoc) {
+      setPages({});
+      pagesRef.current = {};
+      setImagesByPage({});
+      imagesRef.current = {};
+      updatedAtMsRef.current = 0;
+      dirtyRef.current = false;
+      hadLocalMarksBeforeOpenRef.current = false;
+    }
 
-        if (!snap.exists()) {
-          // If we already have local unsynced strokes, push lightweight strokes up once
-          if (dirtyRef.current && hasLocalStrokes) {
-            void persistToFirestoreNow(pagesRef.current, localImages);
-          }
-          return;
+    // Step 2: Load full lossless IndexedDB record (+ rolling safety backup) AND Cloud Firestore together
+    const activeUser = user;
+    const canFetchCloud = Boolean(activeUser && !isFirestoreQuotaPaused());
+    const cloudPath = activeUser ? `users/${activeUser.uid}/pdfAnnotations/${targetDocId}` : null;
+
+    const loadIdbBest = async (): Promise<LocalAnnotationSnapshot> => {
+      const [idbRec, backupRec] = await Promise.all([
+        loadPdfAnnotationFromIdb(targetDocId),
+        loadPdfAnnotationBackupFromIdb(targetDocId),
+      ]);
+
+      const toCandidate = (
+        rec: Awaited<ReturnType<typeof loadPdfAnnotationFromIdb>>
+      ): LocalAnnotationSnapshot | null => {
+        if (!rec) return null;
+        const parsed = parseAnnotationsPayload(rec.pagesJson);
+        return {
+          pages: parsed.pages,
+          images: parsed.images,
+          updatedAtMs: Math.max(rec.updatedAtMs, parsed.updatedAtMs ?? 0),
+          dirty: rec.dirty,
+          truncatedMirror: false,
+        };
+      };
+
+      const idbCandidate = toCandidate(idbRec);
+      const backupCandidate = toCandidate(backupRec);
+
+      // If main IndexedDB record is missing or unexpectedly empty while backup exists and main wasn't explicitly updated after backup,
+      // treat backup as a safety net candidate when localStorage is also empty.
+      const effectiveBackup =
+        backupCandidate &&
+        (countTotalStrokes(backupCandidate.pages) > 0 || countTotalImages(backupCandidate.images) > 0) &&
+        (!idbCandidate ||
+          (countTotalStrokes(idbCandidate.pages) === 0 &&
+            countTotalImages(idbCandidate.images) === 0 &&
+            idbCandidate.updatedAtMs === 0))
+          ? backupCandidate
+          : null;
+
+      return pickBestLocalAnnotationCandidate(lsCandidate, idbCandidate, effectiveBackup);
+    };
+
+    void (async () => {
+      // First apply IndexedDB immediately so offline/slow-network users see full lossless strokes + images right away
+      const bestLocal = await loadIdbBest();
+      if (!active || activeDocIdRef.current !== targetDocId) return;
+
+      const localHasAny =
+        countTotalStrokes(bestLocal.pages) > 0 || countTotalImages(bestLocal.images) > 0;
+      if (localHasAny) {
+        hadLocalMarksBeforeOpenRef.current = true;
+      }
+
+      if (!localMutatedSinceDocOpenRef.current) {
+        setPages(bestLocal.pages);
+        pagesRef.current = bestLocal.pages;
+        setImagesByPage(bestLocal.images);
+        imagesRef.current = bestLocal.images;
+        updatedAtMsRef.current = bestLocal.updatedAtMs;
+        dirtyRef.current = bestLocal.dirty;
+
+        // Migrate legacy localStorage-only annotations into IndexedDB if IndexedDB was empty
+        if (localHasAny) {
+          void writeLocalDurableStorage(
+            targetDocId,
+            bestLocal.pages,
+            bestLocal.images,
+            bestLocal.updatedAtMs || Date.now(),
+            bestLocal.dirty
+          );
+          setSaveStatusSafe(bestLocal.dirty ? 'saved_local' : 'saved_cloud');
+        }
+      }
+
+      if (!canFetchCloud || !activeUser || !cloudPath) {
+        return;
+      }
+
+      try {
+        const snap = await getDoc(doc(db, `users/${activeUser.uid}/pdfAnnotations`, targetDocId));
+        if (!active || activeDocIdRef.current !== targetDocId) return;
+
+        let cloudSnapshot: CloudAnnotationSnapshot = {
+          exists: false,
+          pages: {},
+          images: {},
+          updatedAtMs: 0,
+          truncated: false,
+          version: 1,
+        };
+
+        if (snap.exists()) {
+          const data = snap.data() as {
+            pagesJson?: string;
+            updatedAt?: { toMillis?: () => number };
+          } | undefined;
+          const cloudJson = typeof data?.pagesJson === 'string' ? data.pagesJson : '{}';
+          const parsedCloud = parseAnnotationsPayload(cloudJson);
+          // For v2 docs, prefer embedded client _ts; for legacy v1 docs keep 0 so reconciliation knows it may be a legacy 64 KB truncated doc!
+          const cloudUpdatedAtMs =
+            parsedCloud.version === 2
+              ? parsedCloud.updatedAtMs || (typeof data?.updatedAt?.toMillis === 'function' ? data.updatedAt.toMillis() : 0)
+              : 0;
+          cloudSnapshot = {
+            exists: true,
+            pages: parsedCloud.pages,
+            images: parsedCloud.images,
+            updatedAtMs: cloudUpdatedAtMs,
+            truncated: Boolean(parsedCloud.truncated),
+            version: parsedCloud.version ?? 1,
+          };
+          lastSyncedCloudJsonRef.current = cloudJson;
         }
 
-        const data = snap.data() as { pagesJson?: string } | undefined;
-        const cloudJson = typeof data?.pagesJson === 'string' ? data.pagesJson : '{}';
-        const cloudPayload = parseAnnotationsPayload(cloudJson);
-        lastSyncedCloudJsonRef.current = serializeStrokesOnlyForCloud(cloudPayload.pages);
+        const currentLocalSnapshot: LocalAnnotationSnapshot = localMutatedSinceDocOpenRef.current
+          ? {
+              pages: pagesRef.current,
+              images: imagesRef.current,
+              updatedAtMs: updatedAtMsRef.current,
+              dirty: true,
+            }
+          : bestLocal;
 
-        // Respect unsynced local stroke edits if user edited offline before sign-in
-        if (dirtyRef.current && hasLocalStrokes) {
-          void persistToFirestoreNow(pagesRef.current, localImages);
-          return;
-        }
+        const reconciled = reconcileAnnotationSources({
+          local: currentLocalSnapshot,
+          cloud: cloudSnapshot,
+          localMutatedSinceOpen: localMutatedSinceDocOpenRef.current,
+          hadLocalMarksBeforeOpen: hadLocalMarksBeforeOpenRef.current,
+        });
 
-        const mergedImages = mergeImageMaps(cloudPayload.images, localImages);
-        setPages(cloudPayload.pages);
-        pagesRef.current = cloudPayload.pages;
-        setImagesByPage(mergedImages);
-        imagesRef.current = mergedImages;
-        dirtyRef.current = false;
-        writeLocalCache(
-          docId,
-          serializeAnnotationsPayload(cloudPayload.pages, mergedImages),
-          false
+        setPages(reconciled.pages);
+        pagesRef.current = reconciled.pages;
+        setImagesByPage(reconciled.images);
+        imagesRef.current = reconciled.images;
+        updatedAtMsRef.current = reconciled.updatedAtMs;
+        dirtyRef.current = reconciled.dirty;
+
+        await writeLocalDurableStorage(
+          targetDocId,
+          reconciled.pages,
+          reconciled.images,
+          reconciled.updatedAtMs || Date.now(),
+          reconciled.dirty
         );
-      })
-      .catch((error) => {
-        if (active) {
-          reportFirestoreError(error, OperationType.GET, path);
+
+        if (reconciled.shouldPushToCloud) {
+          void persistSnapshotToCloud({
+            docId: targetDocId,
+            docKey: targetDocKey,
+            pages: reconciled.pages,
+            images: reconciled.images,
+            updatedAtMs: reconciled.updatedAtMs || Date.now(),
+            dirty: true,
+          });
+        } else if (countTotalStrokes(reconciled.pages) > 0 || countTotalImages(reconciled.images) > 0) {
+          setSaveStatusSafe('saved_cloud');
         }
-      });
+      } catch (error) {
+        if (active) {
+          reportFirestoreError(error, OperationType.GET, cloudPath);
+        }
+      }
+    })();
 
     return () => {
       active = false;
-    };
-  }, [docId, user, persistToFirestoreNow]);
-
-  // Flush any pending unsynced annotations when closing the viewer, backgrounding, or unmounting
-  useEffect(() => {
-    const onPageHideOrHidden = () => {
-      if (dirtyRef.current) {
-        flushLocalCacheNow();
-      }
-    };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden' && dirtyRef.current) {
-        flushLocalCacheNow();
-      }
-    };
-    window.addEventListener('pagehide', onPageHideOrHidden);
-    window.addEventListener('beforeunload', onPageHideOrHidden);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-
-    return () => {
-      window.removeEventListener('pagehide', onPageHideOrHidden);
-      window.removeEventListener('beforeunload', onPageHideOrHidden);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      // Flush any unsaved mutations for THIS exact docId before switching PDFs or unmounting
       if (localCacheTimerRef.current !== null) {
         window.clearTimeout(localCacheTimerRef.current);
         localCacheTimerRef.current = null;
       }
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
+      if (debounceCloudTimerRef.current !== null) {
+        window.clearTimeout(debounceCloudTimerRef.current);
+        debounceCloudTimerRef.current = null;
       }
-      if (dirtyRef.current) {
-        void persistToFirestoreNow(pagesRef.current, imagesRef.current);
+      if (activeDocIdRef.current === targetDocId && dirtyRef.current) {
+        void persistSnapshotToCloud({
+          docId: targetDocId,
+          docKey: targetDocKey,
+          pages: pagesRef.current,
+          images: imagesRef.current,
+          updatedAtMs: updatedAtMsRef.current || Date.now(),
+          dirty: true,
+        });
       }
+    };
+  }, [docId, docKey, user, persistSnapshotToCloud, setSaveStatusSafe]);
+
+  // Flush any pending unsynced annotations when backgrounding, hiding tab, or closing browser
+  useEffect(() => {
+    const flushOnLeave = () => {
+      if (!dirtyRef.current) return;
+      flushLocalCacheNow();
+      void persistToFirestoreNow(pagesRef.current, imagesRef.current);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden' && dirtyRef.current) {
+        flushOnLeave();
+      }
+    };
+    window.addEventListener('pagehide', flushOnLeave);
+    window.addEventListener('beforeunload', flushOnLeave);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      window.removeEventListener('pagehide', flushOnLeave);
+      window.removeEventListener('beforeunload', flushOnLeave);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [flushLocalCacheNow, persistToFirestoreNow]);
 
@@ -650,11 +877,18 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
     [scheduleDebouncedSave]
   );
 
-  const flushNow = useCallback(() => {
-    if (dirtyRef.current) {
-      void persistToFirestoreNow(pagesRef.current, imagesRef.current);
-    }
-  }, [persistToFirestoreNow]);
+  const flushNow = useCallback(
+    (options?: { forceCloud?: boolean }) => {
+      if (!dirtyRef.current) return;
+      flushLocalCacheNow();
+      const forceCloud = options?.forceCloud !== false;
+      const elapsedSinceCloud = Date.now() - lastCloudWriteAtRef.current;
+      if (forceCloud || elapsedSinceCloud >= DEBOUNCE_CLOUD_SAVE_MS) {
+        void persistToFirestoreNow(pagesRef.current, imagesRef.current);
+      }
+    },
+    [flushLocalCacheNow, persistToFirestoreNow]
+  );
 
   const canUndoPage = useCallback(
     (pageNumber: number) => (undoStacks[String(pageNumber)]?.length ?? 0) > 0,
@@ -670,6 +904,7 @@ export function usePdfAnnotations({ temaNum, fileId, fileName }: UsePdfAnnotatio
     docId,
     pages,
     imagesByPage,
+    saveStatus,
     addStroke,
     eraseStroke,
     eraseStrokes,

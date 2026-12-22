@@ -3062,9 +3062,16 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
                 }
               }}
               onPreviewGeneratedPdf={(pdfBytes, fileName, subtitle) => {
+                const stableSimKey =
+                  fileName
+                    .normalize('NFD')
+                    .replace(/[\u0300-\u036f]/g, '')
+                    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                    .replace(/^_+|_+$/g, '')
+                    .slice(0, 80) || 'simulacro';
                 setViewingPdf({
                   file: {
-                    id: `generated_simulacro_${Date.now()}`,
+                    id: `generated_simulacro_${stableSimKey}`,
                     name: fileName,
                     mimeType: 'application/pdf',
                     matchedTema: null,

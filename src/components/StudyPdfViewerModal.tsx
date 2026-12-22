@@ -140,15 +140,29 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
     }
   }, [exitNativeFullscreen, isFullscreen]);
 
+  const loadedFileIdRef = useRef<string | null>(directPdfBytes ? file.id : null);
+  const fileRef = useRef(file);
+  fileRef.current = file;
+  const onDrivePdfCachedRef = useRef(onDrivePdfCached);
+  onDrivePdfCachedRef.current = onDrivePdfCached;
+
   useEffect(() => {
     if (directPdfBytes) {
+      loadedFileIdRef.current = file.id;
       setPdfBytes(directPdfBytes);
       setLoading(false);
       setError(null);
       return;
     }
 
+    // If this exact PDF file is already loaded and open, NEVER reset pdfBytes or unmount PdfCanvasViewer
+    // just because accessToken or background Drive metadata refreshed!
+    if (loadedFileIdRef.current === file.id) {
+      return;
+    }
+
     let active = true;
+    const currentFile = fileRef.current;
 
     setLoading(true);
     setError(null);
@@ -156,7 +170,7 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
     setLoadedFromDriveCache(false);
 
     if (isLocal) {
-      void getLocalPdfBlob(file.id)
+      void getLocalPdfBlob(currentFile.id)
         .then(async (blob) => {
           if (!active) return;
           if (!blob) {
@@ -167,6 +181,7 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
           }
           const buf = await blob.arrayBuffer();
           if (!active) return;
+          loadedFileIdRef.current = currentFile.id;
           setPdfBytes(new Uint8Array(buf));
         })
         .catch((err: unknown) => {
@@ -180,23 +195,22 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
       void (async () => {
         try {
           // 1. Instant cache-first open from IndexedDB (works offline and even without an active OAuth token!)
-          const cached = await getCachedDrivePdfBytes(file.id);
+          const cached = await getCachedDrivePdfBytes(currentFile.id);
           if (!active) return;
 
           if (cached) {
+            loadedFileIdRef.current = currentFile.id;
             setPdfBytes(cached.bytes);
             setLoadedFromDriveCache(true);
             setLoading(false);
 
-            // If we have an active Drive token and the remote file is newer, silently refresh cache in background
-            if (accessToken && needsDrivePdfDownload(cached.meta, file)) {
-              void fetchDrivePdfBytes(file.id, accessToken)
+            // If we have an active Drive token and the remote file is newer, silently refresh the IndexedDB cache
+            // for the next open WITHOUT replacing pdfBytes mid-session (which would reset scroll & active strokes!)
+            if (accessToken && needsDrivePdfDownload(cached.meta, currentFile)) {
+              void fetchDrivePdfBytes(currentFile.id, accessToken)
                 .then(async (freshBytes) => {
-                  const saved = await saveCachedDrivePdfBytes(file, freshBytes);
-                  if (saved) onDrivePdfCached?.(file.id);
-                  if (active) {
-                    setPdfBytes(freshBytes);
-                  }
+                  const saved = await saveCachedDrivePdfBytes(currentFile, freshBytes);
+                  if (saved) onDrivePdfCachedRef.current?.(currentFile.id);
                 })
                 .catch(() => {
                   // Ignore silent refresh error: user is already reading cached copy seamlessly
@@ -214,14 +228,15 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
             return;
           }
 
-          const bytes = await fetchDrivePdfBytes(file.id, accessToken);
+          const bytes = await fetchDrivePdfBytes(currentFile.id, accessToken);
           if (!active) return;
+          loadedFileIdRef.current = currentFile.id;
           setPdfBytes(bytes);
           setLoading(false);
 
           // Persist to IndexedDB so every future tap on this topic opens in 1 tap with zero network wait
-          void saveCachedDrivePdfBytes(file, bytes).then((saved) => {
-            if (saved) onDrivePdfCached?.(file.id);
+          void saveCachedDrivePdfBytes(currentFile, bytes).then((saved) => {
+            if (saved) onDrivePdfCachedRef.current?.(currentFile.id);
           });
         } catch (err: unknown) {
           if (!active) return;
@@ -241,7 +256,7 @@ export const StudyPdfViewerModal: React.FC<StudyPdfViewerModalProps> = ({
     return () => {
       active = false;
     };
-  }, [file.id, file.modifiedTime, file.name, file.size, file.matchedTema, isLocal, accessToken, directPdfBytes, onDrivePdfCached]);
+  }, [file.id, isLocal, accessToken, directPdfBytes]);
 
   const driveOpenUrl =
     file.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(file.id)}/view`;

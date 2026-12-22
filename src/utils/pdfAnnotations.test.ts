@@ -476,3 +476,281 @@ test('serializeAnnotationsPayload and parseAnnotationsPayload round-trip strokes
   assert.equal(strokesOnlyJson.includes('_images'), false);
 });
 
+test('compact v2 serialization handles 1,200+ dense handwriting strokes without truncation and keeps local IndexedDB 100% lossless even with large images', async () => {
+  const mod = await import('./pdfAnnotations');
+  const {
+    CLOUD_STROKES_MAX_JSON_LENGTH,
+    countTotalStrokes,
+    MAX_STROKES_PER_PAGE,
+    parseAnnotationsPayload,
+    serializeAnnotationsForLocalStorage,
+    serializeStrokesOnlyForCloud,
+  } = mod;
+
+  assert.ok(CLOUD_STROKES_MAX_JSON_LENGTH >= 700_000);
+  assert.ok(MAX_STROKES_PER_PAGE >= 5000);
+
+  // Build 1,200 realistic handwriting + highlighter strokes across 12 pages (100 strokes/page, 12 pts each)
+  // Previously this blew past the 64 KB cloud limit and silently deleted Page 1..8 strokes!
+  const densePages: Record<string, PdfAnnotationStroke[]> = {};
+  for (let p = 1; p <= 12; p++) {
+    const list: PdfAnnotationStroke[] = [];
+    for (let s = 0; s < 100; s++) {
+      const pts = [];
+      for (let k = 0; k < 12; k++) {
+        pts.push({
+          x: Number((0.05 + k * 0.04 + (s % 5) * 0.01).toFixed(6)),
+          y: Number((0.05 + s * 0.008).toFixed(6)),
+          p: s % 3 === 0 ? 0.5 : Number((0.4 + (k % 4) * 0.1).toFixed(2)),
+        });
+      }
+      list.push({
+        id: `st_p${p}_${s}`,
+        tool: s % 4 === 0 ? 'highlighter' : 'pen',
+        color: s % 4 === 0 ? '#fde047' : '#dc2626',
+        width: s % 4 === 0 ? 0.022 : 0.0014,
+        opacity: s % 4 === 0 ? 0.42 : 1,
+        points: pts,
+      });
+    }
+    densePages[String(p)] = list;
+  }
+
+  const ts = 1766380000000;
+  const cloudJson = serializeStrokesOnlyForCloud(densePages, undefined, ts);
+  assert.ok(cloudJson.length <= CLOUD_STROKES_MAX_JSON_LENGTH);
+
+  const parsedCloud = parseAnnotationsPayload(cloudJson);
+  assert.equal(parsedCloud.version, 2);
+  assert.equal(parsedCloud.truncated, false);
+  assert.equal(parsedCloud.updatedAtMs, ts);
+  // Every single one of the 1,200 strokes across all 12 pages MUST survive intact!
+  assert.equal(countTotalStrokes(parsedCloud.pages), 1200);
+  assert.equal(parsedCloud.pages['1'].length, 100);
+  assert.equal(parsedCloud.pages['1'][0].id, 'st_p1_0');
+  assert.equal(parsedCloud.pages['12'].length, 100);
+
+  // Even a single dense page with 600 handwritten strokes must NOT hit the old 450 cap!
+  const denseSinglePage = {
+    '1': Array.from({ length: 600 }, (_, i) => ({
+      id: `dense_${i}`,
+      tool: 'pen' as const,
+      color: '#111827',
+      width: 0.0012,
+      opacity: 1,
+      points: [
+        { x: 0.1, y: 0.1, p: 0.5 },
+        { x: 0.2, y: 0.2, p: 0.5 },
+      ],
+    })),
+  };
+  const singlePageParsed = parseAnnotationsPayload(
+    serializeAnnotationsForLocalStorage(denseSinglePage, {}, ts)
+  );
+  assert.equal(singlePageParsed.pages['1'].length, 600);
+
+  // Local IndexedDB serialization MUST NEVER drop strokes even when > 1 MB of base64 images are attached!
+  const bigFakeImg = `data:image/jpeg;base64,${'A'.repeat(160_000)}`;
+  const manyImages: Record<string, PdfAnnotationImage[]> = {
+    '1': Array.from({ length: 6 }, (_, i) => ({
+      id: `big_img_${i}`,
+      dataUrl: bigFakeImg,
+      x: 0.1,
+      y: 0.1,
+      width: 0.3,
+      height: 0.2,
+      naturalRatio: 1,
+    })),
+  };
+  const localFullJson = serializeAnnotationsForLocalStorage(densePages, manyImages, ts);
+  assert.ok(localFullJson.length > 960_000);
+  const parsedLocal = parseAnnotationsPayload(localFullJson);
+  assert.equal(countTotalStrokes(parsedLocal.pages), 1200);
+  assert.equal(parsedLocal.images['1'].length, 6);
+
+  // Backwards compatibility: legacy v1 payload still parses cleanly
+  const legacyV1 = JSON.stringify({
+    '1': [densePages['1'][0]],
+  });
+  const parsedV1 = parseAnnotationsPayload(legacyV1);
+  assert.equal(parsedV1.version, 1);
+  assert.equal(parsedV1.pages['1'].length, 1);
+  assert.equal(parsedV1.pages['1'][0].id, 'st_p1_0');
+});
+
+test('reconcileAnnotationSources and pickBestLocalAnnotationCandidate NEVER allow cloud or truncated caches to wipe local strokes', async () => {
+  const mod = await import('./pdfAnnotations');
+  const {
+    countTotalStrokes,
+    pickBestLocalAnnotationCandidate,
+    reconcileAnnotationSources,
+    serializeStrokesOnlyForCloud,
+    parseAnnotationsPayload,
+  } = mod;
+
+  const mkStroke = (id: string, tool: 'pen' | 'highlighter' = 'pen'): PdfAnnotationStroke => ({
+    id,
+    tool,
+    color: tool === 'highlighter' ? '#fde047' : '#dc2626',
+    width: tool === 'highlighter' ? 0.022 : 0.0014,
+    opacity: tool === 'highlighter' ? 0.42 : 1,
+    points: [
+      { x: 0.1, y: 0.2, p: 0.5 },
+      { x: 0.5, y: 0.2, p: 0.6 },
+    ],
+  });
+
+  // Scenario 1: localStorage wrote a truncated mirror with a newer/equal timestamp -> IndexedDB MUST win!
+  const picked = pickBestLocalAnnotationCandidate(
+    {
+      pages: { '1': [mkStroke('st_only_last')] },
+      images: {},
+      updatedAtMs: 5000,
+      dirty: false,
+      truncatedMirror: true,
+    },
+    {
+      pages: { '1': [mkStroke('st_1'), mkStroke('st_2'), mkStroke('st_3')] },
+      images: {},
+      updatedAtMs: 4999,
+      dirty: true,
+      truncatedMirror: false,
+    }
+  );
+  assert.equal(countTotalStrokes(picked.pages), 3);
+  assert.equal(picked.dirty, true);
+
+  // Scenario 2: Cloud has a truncated payload (`_trunc: 1`) -> NEVER overwrites fuller local IndexedDB!
+  const forcedTinyCloud = serializeStrokesOnlyForCloud(
+    { '1': [mkStroke('a'), mkStroke('b'), mkStroke('c'), mkStroke('d'), mkStroke('e')] },
+    180,
+    9000
+  );
+  const parsedTinyCloud = parseAnnotationsPayload(forcedTinyCloud);
+  assert.equal(parsedTinyCloud.truncated, true);
+
+  const resTrunc = reconcileAnnotationSources({
+    local: {
+      pages: { '1': [mkStroke('a'), mkStroke('b'), mkStroke('c'), mkStroke('d'), mkStroke('e')] },
+      images: {},
+      updatedAtMs: 8000,
+      dirty: false,
+    },
+    cloud: {
+      exists: true,
+      pages: parsedTinyCloud.pages,
+      images: {},
+      updatedAtMs: 9000,
+      truncated: true,
+      version: 2,
+    },
+    localMutatedSinceOpen: false,
+  });
+  assert.equal(countTotalStrokes(resTrunc.pages), 5);
+
+  // Scenario 3: Legacy v1 cloud doc (previously truncated at 64 KB, no _ts) vs fuller local IndexedDB -> merges & upgrades cloud!
+  const resLegacyV1 = reconcileAnnotationSources({
+    local: {
+      pages: { '1': [mkStroke('p1_old'), mkStroke('p1_old_2')], '2': [mkStroke('p2_keep')] },
+      images: {},
+      updatedAtMs: 5000,
+      dirty: false,
+    },
+    cloud: {
+      exists: true,
+      pages: { '2': [mkStroke('p2_keep')] },
+      images: {},
+      updatedAtMs: 0,
+      truncated: false,
+      version: 1,
+    },
+    localMutatedSinceOpen: false,
+  });
+  assert.equal(countTotalStrokes(resLegacyV1.pages), 3);
+  assert.equal(resLegacyV1.shouldPushToCloud, true);
+
+  // Scenario 4: Cloud doc is missing or empty while local IndexedDB has strokes -> NEVER wipes local; heals cloud!
+  const resEmptyCloud = reconcileAnnotationSources({
+    local: {
+      pages: { '1': [mkStroke('s1', 'highlighter'), mkStroke('s2', 'pen')] },
+      images: {},
+      updatedAtMs: 5000,
+      dirty: false,
+    },
+    cloud: {
+      exists: true,
+      pages: {},
+      images: {},
+      updatedAtMs: 0,
+      version: 1,
+    },
+    localMutatedSinceOpen: false,
+  });
+  assert.equal(countTotalStrokes(resEmptyCloud.pages), 2);
+  assert.equal(resEmptyCloud.shouldPushToCloud, true);
+
+  // Scenario 5: User opens PDF on fresh device and draws 1 stroke BEFORE getDoc() resolves -> merges cloud + live stroke!
+  const resInFlight = reconcileAnnotationSources({
+    local: {
+      pages: { '1': [mkStroke('new_live_stroke', 'pen')] },
+      images: {},
+      updatedAtMs: 10000,
+      dirty: true,
+    },
+    cloud: {
+      exists: true,
+      pages: { '1': [mkStroke('cloud_highlight_1', 'highlighter')] },
+      images: {},
+      updatedAtMs: 8000,
+      version: 2,
+    },
+    localMutatedSinceOpen: true,
+    hadLocalMarksBeforeOpen: false,
+  });
+  assert.equal(countTotalStrokes(resInFlight.pages), 2);
+  assert.equal(resInFlight.shouldPushToCloud, true);
+
+  // Scenario 6: Dirty local IndexedDB edit (e.g. offline/quota paused erasure) ALWAYS wins over stale cloud!
+  const resDirtyLocal = reconcileAnnotationSources({
+    local: {
+      pages: { '1': [mkStroke('kept_only')] },
+      images: {},
+      updatedAtMs: 12000,
+      dirty: true,
+    },
+    cloud: {
+      exists: true,
+      pages: { '1': [mkStroke('kept_only'), mkStroke('erased_offline')] },
+      images: {},
+      updatedAtMs: 9000,
+      version: 2,
+    },
+    localMutatedSinceOpen: false,
+  });
+  assert.equal(countTotalStrokes(resDirtyLocal.pages), 1);
+  assert.equal(resDirtyLocal.pages['1'][0].id, 'kept_only');
+  assert.equal(resDirtyLocal.shouldPushToCloud, true);
+
+  // Scenario 7: Newer clean v2 cloud edit from another device syncs cleanly when local is clean & older!
+  const resNewerCloud = reconcileAnnotationSources({
+    local: {
+      pages: { '1': [mkStroke('old_stroke')] },
+      images: {},
+      updatedAtMs: 5000,
+      dirty: false,
+    },
+    cloud: {
+      exists: true,
+      pages: { '1': [mkStroke('old_stroke'), mkStroke('from_ipad', 'highlighter')] },
+      images: {},
+      updatedAtMs: 15000,
+      truncated: false,
+      version: 2,
+    },
+    localMutatedSinceOpen: false,
+  });
+  assert.equal(countTotalStrokes(resNewerCloud.pages), 2);
+  assert.equal(resNewerCloud.shouldPushToCloud, false);
+});
+
+
