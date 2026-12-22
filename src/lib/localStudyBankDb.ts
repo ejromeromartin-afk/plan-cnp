@@ -24,12 +24,23 @@ let memoryDriveMetaCache: DriveBankSyncMeta | null = null;
 let memoryExcludedIdsCache: Set<string> | null = null;
 let memoryCustomCoverCache: StoredCustomCoverPdf | null | undefined = undefined;
 
-function openBankDb(): Promise<IDBDatabase> {
+function openBankDb(timeoutMs = 3500): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
       reject(new Error('IndexedDB no disponible.'));
       return;
     }
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error('Tiempo de espera agotado abriendo el banco local.')));
+    }, timeoutMs);
+
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -43,8 +54,22 @@ function openBankDb(): Promise<IDBDatabase> {
         db.createObjectStore(EXCLUDED_IDS_STORE, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('No se pudo abrir el banco local.'));
+    req.onblocked = () => {
+      finish(() => reject(new Error('El banco local está bloqueado por otra pestaña.')));
+    };
+    req.onsuccess = () => {
+      if (settled) {
+        try {
+          req.result.close();
+        } catch {
+          // Ignore close error
+        }
+        return;
+      }
+      finish(() => resolve(req.result));
+    };
+    req.onerror = () =>
+      finish(() => reject(req.error || new Error('No se pudo abrir el banco local.')));
   });
 }
 

@@ -13,6 +13,12 @@ import {
   type PaperSimulacroQuestion,
 } from './paperSimulacroBuilder';
 import { sanitizeFirestoreDocId } from './cloudSyncPolicy';
+import {
+  enforceDependentOptionRule,
+  getCorrectOptionIndex,
+  getCorrectOptionLetter,
+  shouldLockOptionsOrder,
+} from './studyQuestionV2';
 import { getDayKeyFromDate } from './trainingMath';
 
 export const OFFICIAL_PDF_SIMULACROS_LOCAL_KEY = 'plan_cnp_official_pdf_simulacros_v1';
@@ -219,9 +225,7 @@ export function reconstructPaperSimulacroPack(
       if (!raw || typeof raw !== 'object' || !Array.isArray(raw.o) || raw.o.length < 3) {
         continue;
       }
-      const correctIndex: 0 | 1 | 2 = raw.c === 1 || raw.c === 2 ? raw.c : 0;
-      const correctLetter: 'A' | 'B' | 'C' =
-        correctIndex === 1 ? 'B' : correctIndex === 2 ? 'C' : 'A';
+      const rawCorrectIndex: 0 | 1 | 2 = raw.c === 1 || raw.c === 2 ? raw.c : 0;
       const tema =
         typeof raw.t === 'number' && Number.isInteger(raw.t) && raw.t >= 1 && raw.t <= OFFICIAL_TOTAL_TOPICS
           ? raw.t
@@ -236,11 +240,16 @@ export function reconstructPaperSimulacroPack(
               : 'C';
       blockCounts[boeBlock] += 1;
 
-      const opciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption] = [
-        { texto: String(raw.o[0] || 'Opción A'), esCorrecta: correctIndex === 0 },
-        { texto: String(raw.o[1] || 'Opción B'), esCorrecta: correctIndex === 1 },
-        { texto: String(raw.o[2] || 'Opción C'), esCorrecta: correctIndex === 2 },
+      const rawOpciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption] = [
+        { texto: String(raw.o[0] || 'Opción A'), esCorrecta: rawCorrectIndex === 0 },
+        { texto: String(raw.o[1] || 'Opción B'), esCorrecta: rawCorrectIndex === 1 },
+        { texto: String(raw.o[2] || 'Opción C'), esCorrecta: rawCorrectIndex === 2 },
       ];
+      const enforced = enforceDependentOptionRule(rawOpciones, raw.p !== 0);
+      const permitirBarajado =
+        enforced.permitirBarajado && !shouldLockOptionsOrder(enforced.opciones);
+      const correctIndex = getCorrectOptionIndex(enforced.opciones);
+      const correctLetter = getCorrectOptionLetter(enforced.opciones);
 
       questions.push({
         number: questions.length + 1,
@@ -249,8 +258,8 @@ export function reconstructPaperSimulacroPack(
         boeBlock,
         tema,
         enunciado: String(raw.e || 'Pregunta sin enunciado'),
-        opciones,
-        permitirBarajado: raw.p === 0 ? false : true,
+        opciones: enforced.opciones,
+        permitirBarajado,
         correctIndex,
         correctLetter,
         retroalimentacion: String(raw.r || ''),

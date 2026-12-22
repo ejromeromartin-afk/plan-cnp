@@ -1570,7 +1570,12 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     async (
       updates: StudyQuestion[]
     ): Promise<{ ok: boolean; updatedCount: number; syncedToCloud: boolean; errorMessage?: string }> => {
-      const valid = updates.filter((q) => isValidStudyQuestionV2(q));
+      const valid = updates
+        .map((q) => ({
+          ...q,
+          topicVerifiedVersion: q.topicVerifiedVersion || CURRENT_TOPIC_AUDIT_VERSION,
+        }))
+        .filter((q) => isValidStudyQuestionV2(q));
       if (valid.length === 0) {
         return { ok: true, updatedCount: 0, syncedToCloud: false };
       }
@@ -1579,7 +1584,22 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         updateMap.set(q.id, q);
       }
 
-      const nextList = customQuestionsRef.current.map((existing) => updateMap.get(existing.id) ?? existing);
+      const seenExisting = new Set<string>();
+      const mapped = customQuestionsRef.current.map((existing) => {
+        const replacement = updateMap.get(existing.id);
+        if (replacement) {
+          seenExisting.add(existing.id);
+          return replacement;
+        }
+        return existing;
+      });
+      const newlyInserted: StudyQuestion[] = [];
+      for (const [id, q] of updateMap.entries()) {
+        if (!seenExisting.has(id)) {
+          newlyInserted.push(q);
+        }
+      }
+      const nextList = newlyInserted.length > 0 ? [...newlyInserted, ...mapped] : mapped;
       customQuestionsRef.current = nextList;
       setCustomQuestions(nextList);
       await upsertCustomQuestionsInIdb(valid);

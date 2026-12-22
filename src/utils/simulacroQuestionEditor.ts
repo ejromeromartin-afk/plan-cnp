@@ -11,7 +11,12 @@ import {
   type PaperSimulacroPack,
   type PaperSimulacroQuestion,
 } from './paperSimulacroBuilder';
-import { getCorrectOptionIndex } from './studyQuestionV2';
+import {
+  enforceDependentOptionRule,
+  getCorrectOptionIndex,
+  getCorrectOptionLetter,
+  shouldLockOptionsOrder,
+} from './studyQuestionV2';
 
 export interface SimulacroQuestionEditPatch {
   enunciado: string;
@@ -26,6 +31,33 @@ export interface SimulacroQuestionEditResult {
   pack?: PaperSimulacroPack;
   editedQuestion?: PaperSimulacroQuestion;
   error?: string;
+}
+
+/**
+ * Awaits a background persistence promise up to `timeoutMs` so a stalled offline
+ * network/IndexedDB call can never freeze the UI save button indefinitely.
+ * Returns `{ timedOut: true }` if the work continues in the background.
+ */
+export async function runWithSoftTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = 3000
+): Promise<{ timedOut: boolean; value?: T }> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const result = await Promise.race<
+      { timedOut: false; value: T } | { timedOut: true }
+    >([
+      promise.then((value) => ({ timedOut: false as const, value })),
+      new Promise<{ timedOut: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+      }),
+    ]);
+    return result;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 export function getBoeBlockForTema(tema: number): StudyBlockId {
@@ -43,22 +75,30 @@ export function recomputePackMetadata(pack: PaperSimulacroPack): PaperSimulacroP
         : 1;
     const boeBlock = getBoeBlockForTema(safeTema);
     blockCounts[boeBlock] += 1;
-    const correctIndex: 0 | 1 | 2 = q.correctIndex === 1 || q.correctIndex === 2 ? q.correctIndex : 0;
-    const correctLetter: 'A' | 'B' | 'C' =
-      correctIndex === 1 ? 'B' : correctIndex === 2 ? 'C' : 'A';
-    const opciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption] = [
-      { texto: String(q.opciones[0]?.texto || '').trim(), esCorrecta: correctIndex === 0 },
-      { texto: String(q.opciones[1]?.texto || '').trim(), esCorrecta: correctIndex === 1 },
-      { texto: String(q.opciones[2]?.texto || '').trim(), esCorrecta: correctIndex === 2 },
+    const rawCorrectIndex: 0 | 1 | 2 = q.correctIndex === 1 || q.correctIndex === 2 ? q.correctIndex : 0;
+    const rawOpciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption] = [
+      { texto: String(q.opciones[0]?.texto || '').trim(), esCorrecta: rawCorrectIndex === 0 },
+      { texto: String(q.opciones[1]?.texto || '').trim(), esCorrecta: rawCorrectIndex === 1 },
+      { texto: String(q.opciones[2]?.texto || '').trim(), esCorrecta: rawCorrectIndex === 2 },
     ];
+    // Always enforce dependent-option ordering & shuffle lock so validatePaperSimulacroA9Sync
+    // never throws when a user edits an option containing phrases like "Todas son correctas",
+    // "Ninguna...", "Ambas", or "A y B".
+    const enforced = enforceDependentOptionRule(rawOpciones, q.permitirBarajado !== false);
+    const permitirBarajado =
+      enforced.permitirBarajado && !shouldLockOptionsOrder(enforced.opciones);
+    const correctIndex = getCorrectOptionIndex(enforced.opciones);
+    const correctLetter = getCorrectOptionLetter(enforced.opciones);
     return {
       ...q,
+      bloque: 'TEORIA',
       number: idx + 1,
       tema: safeTema,
       boeBlock,
+      permitirBarajado,
       correctIndex,
       correctLetter,
-      opciones,
+      opciones: enforced.opciones,
     };
   });
 
@@ -114,10 +154,8 @@ export function applySimulacroQuestionEdit(
     return { ok: false, error: 'Las tres opciones (A, B y C) deben tener texto.' };
   }
 
-  const correctIndex: 0 | 1 | 2 =
+  const rawCorrectIndex: 0 | 1 | 2 =
     patch.correctIndex === 1 || patch.correctIndex === 2 ? patch.correctIndex : 0;
-  const correctLetter: 'A' | 'B' | 'C' =
-    correctIndex === 1 ? 'B' : correctIndex === 2 ? 'C' : 'A';
 
   const existing = pack.questions[index];
   const nextTema: number =
@@ -130,18 +168,27 @@ export function applySimulacroQuestionEdit(
       ? existing.tema
       : 1;
 
+  const rawOpciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption] = [
+    { texto: opt0, esCorrecta: rawCorrectIndex === 0 },
+    { texto: opt1, esCorrecta: rawCorrectIndex === 1 },
+    { texto: opt2, esCorrecta: rawCorrectIndex === 2 },
+  ];
+  const enforced = enforceDependentOptionRule(rawOpciones, true);
+  const permitirBarajado =
+    enforced.permitirBarajado && !shouldLockOptionsOrder(enforced.opciones);
+  const correctIndex = getCorrectOptionIndex(enforced.opciones);
+  const correctLetter = getCorrectOptionLetter(enforced.opciones);
+
   const updatedQuestion: PaperSimulacroQuestion = {
     ...existing,
+    bloque: 'TEORIA',
     enunciado,
     tema: nextTema,
     boeBlock: getBoeBlockForTema(nextTema),
+    permitirBarajado,
     correctIndex,
     correctLetter,
-    opciones: [
-      { texto: opt0, esCorrecta: correctIndex === 0 },
-      { texto: opt1, esCorrecta: correctIndex === 1 },
-      { texto: opt2, esCorrecta: correctIndex === 2 },
-    ],
+    opciones: enforced.opciones,
     retroalimentacion:
       typeof patch.retroalimentacion === 'string'
         ? patch.retroalimentacion.trim().slice(0, 600)
@@ -151,16 +198,26 @@ export function applySimulacroQuestionEdit(
   const nextQuestions = pack.questions.slice();
   nextQuestions[index] = updatedQuestion;
 
-  const updatedPack = recomputePackMetadata({
-    ...pack,
-    questions: nextQuestions,
-  });
+  try {
+    const updatedPack = recomputePackMetadata({
+      ...pack,
+      questions: nextQuestions,
+    });
 
-  return {
-    ok: true,
-    pack: updatedPack,
-    editedQuestion: updatedPack.questions[index],
-  };
+    return {
+      ok: true,
+      pack: updatedPack,
+      editedQuestion: updatedPack.questions[index],
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'No se pudo validar la pregunta editada. Revisa el enunciado y las 3 opciones.',
+    };
+  }
 }
 
 /**
@@ -204,9 +261,17 @@ export function replaceSimulacroQuestionFromBank(
   const pick = pool[Math.floor(Math.random() * pool.length)];
 
   const rawCorrectIdx = getCorrectOptionIndex(pick.opciones);
-  const correctIndex: 0 | 1 | 2 = rawCorrectIdx === 1 || rawCorrectIdx === 2 ? rawCorrectIdx : 0;
-  const correctLetter: 'A' | 'B' | 'C' =
-    correctIndex === 1 ? 'B' : correctIndex === 2 ? 'C' : 'A';
+  const rawOpciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption] = [
+    { texto: pick.opciones[0].texto.trim(), esCorrecta: rawCorrectIdx === 0 },
+    { texto: pick.opciones[1].texto.trim(), esCorrecta: rawCorrectIdx === 1 },
+    { texto: pick.opciones[2].texto.trim(), esCorrecta: rawCorrectIdx === 2 },
+  ];
+  const enforced = enforceDependentOptionRule(rawOpciones, pick.permitirBarajado !== false);
+  const permitirBarajado =
+    enforced.permitirBarajado && !shouldLockOptionsOrder(enforced.opciones);
+  const correctIndex = getCorrectOptionIndex(enforced.opciones);
+  const correctLetter = getCorrectOptionLetter(enforced.opciones);
+
   const safeTema: number =
     typeof pick.tema === 'number' && pick.tema >= 1 && pick.tema <= OFFICIAL_TOTAL_TOPICS
       ? pick.tema
@@ -221,12 +286,8 @@ export function replaceSimulacroQuestionFromBank(
     boeBlock: getBoeBlockForTema(safeTema),
     tema: safeTema,
     enunciado: pick.enunciado.trim(),
-    opciones: [
-      { texto: pick.opciones[0].texto.trim(), esCorrecta: correctIndex === 0 },
-      { texto: pick.opciones[1].texto.trim(), esCorrecta: correctIndex === 1 },
-      { texto: pick.opciones[2].texto.trim(), esCorrecta: correctIndex === 2 },
-    ],
-    permitirBarajado: pick.permitirBarajado,
+    opciones: enforced.opciones,
+    permitirBarajado,
     correctIndex,
     correctLetter,
     retroalimentacion: pick.retroalimentacion || '',
@@ -237,16 +298,26 @@ export function replaceSimulacroQuestionFromBank(
   const nextQuestions = pack.questions.slice();
   nextQuestions[index] = replacement;
 
-  const updatedPack = recomputePackMetadata({
-    ...pack,
-    questions: nextQuestions,
-  });
+  try {
+    const updatedPack = recomputePackMetadata({
+      ...pack,
+      questions: nextQuestions,
+    });
 
-  return {
-    ok: true,
-    pack: updatedPack,
-    editedQuestion: updatedPack.questions[index],
-  };
+    return {
+      ok: true,
+      pack: updatedPack,
+      editedQuestion: updatedPack.questions[index],
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'No se pudo sustituir la pregunta en este momento.',
+    };
+  }
 }
 
 /**
@@ -254,18 +325,22 @@ export function replaceSimulacroQuestionFromBank(
  * so fixes can also be saved permanently into the user's question bank.
  */
 export function toStudyQuestionFromPaperQuestion(q: PaperSimulacroQuestion): StudyQuestion {
-  const correctIndex: 0 | 1 | 2 = q.correctIndex === 1 || q.correctIndex === 2 ? q.correctIndex : 0;
+  const rawCorrectIndex: 0 | 1 | 2 = q.correctIndex === 1 || q.correctIndex === 2 ? q.correctIndex : 0;
+  const rawOpciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption] = [
+    { texto: q.opciones[0].texto.trim(), esCorrecta: rawCorrectIndex === 0 },
+    { texto: q.opciones[1].texto.trim(), esCorrecta: rawCorrectIndex === 1 },
+    { texto: q.opciones[2].texto.trim(), esCorrecta: rawCorrectIndex === 2 },
+  ];
+  const enforced = enforceDependentOptionRule(rawOpciones, q.permitirBarajado !== false);
+  const permitirBarajado =
+    enforced.permitirBarajado && !shouldLockOptionsOrder(enforced.opciones);
   return {
     id: q.id,
     bloque: 'TEORIA',
     tema: q.tema,
     enunciado: q.enunciado.trim(),
-    opciones: [
-      { texto: q.opciones[0].texto.trim(), esCorrecta: correctIndex === 0 },
-      { texto: q.opciones[1].texto.trim(), esCorrecta: correctIndex === 1 },
-      { texto: q.opciones[2].texto.trim(), esCorrecta: correctIndex === 2 },
-    ],
-    permitirBarajado: q.permitirBarajado,
+    opciones: enforced.opciones,
+    permitirBarajado,
     retroalimentacion: q.retroalimentacion || '',
     actualizadaBOE: q.actualizadaBOE ?? true,
     origen: q.origen || 'Simulacro PDF editado',

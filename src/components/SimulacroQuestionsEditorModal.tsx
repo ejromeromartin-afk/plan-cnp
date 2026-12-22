@@ -33,8 +33,11 @@ interface SimulacroQuestionsEditorModalProps {
   initialQuestionNumber?: number;
   bankQuestions: StudyQuestion[];
   saving?: boolean;
+  savingPhaseLabel?: string | null;
   onClose: () => void;
-  onSave: (payload: SimulacroQuestionsEditorSavePayload) => Promise<void> | void;
+  onSave: (
+    payload: SimulacroQuestionsEditorSavePayload
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
 }
 
 const OPTION_LETTERS: readonly ['A', 'B', 'C'] = ['A', 'B', 'C'];
@@ -46,6 +49,7 @@ export const SimulacroQuestionsEditorModal: React.FC<SimulacroQuestionsEditorMod
   initialQuestionNumber = 1,
   bankQuestions,
   saving = false,
+  savingPhaseLabel = null,
   onClose,
   onSave,
 }) => {
@@ -56,6 +60,7 @@ export const SimulacroQuestionsEditorModal: React.FC<SimulacroQuestionsEditorMod
   const [syncToBank, setSyncToBank] = useState(true);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [swapFeedback, setSwapFeedback] = useState<string | null>(null);
+  const [localSavingMode, setLocalSavingMode] = useState<'idle' | 'save' | 'pdf'>('idle');
 
   // Local field state for the currently selected question
   const [enunciadoDraft, setEnunciadoDraft] = useState('');
@@ -90,6 +95,7 @@ export const SimulacroQuestionsEditorModal: React.FC<SimulacroQuestionsEditorMod
     setSearchQuery('');
     setModifiedNumbers(new Set());
     setSyncToBank(true);
+    setLocalSavingMode('idle');
     hydrateFormFromQuestion(initialPack.questions[clampedStart - 1]);
   }, [open, initialPack, initialQuestionNumber]);
 
@@ -99,6 +105,8 @@ export const SimulacroQuestionsEditorModal: React.FC<SimulacroQuestionsEditorMod
   );
 
   if (!open) return null;
+
+  const isBusy = saving || localSavingMode !== 'idle';
 
   const activeQuestion =
     draftPack.questions.find((q) => q.number === selectedNumber) || draftPack.questions[0];
@@ -124,27 +132,36 @@ export const SimulacroQuestionsEditorModal: React.FC<SimulacroQuestionsEditorMod
     if (!activeQuestion || !hasUnsavedCurrentFieldEdits(activeQuestion)) {
       return { ok: true, nextPack: draftPack, nextModified: modifiedNumbers };
     }
-    const result = applySimulacroQuestionEdit(draftPack, activeQuestion.number, {
-      enunciado: enunciadoDraft,
-      optionTexts: optionDrafts,
-      correctIndex: correctIndexDraft,
-      tema: temaDraft,
-      retroalimentacion: retroDraft,
-    });
-    if (!result.ok || !result.pack) {
-      setValidationError(result.error || 'Revisa los campos de la pregunta.');
+    try {
+      const result = applySimulacroQuestionEdit(draftPack, activeQuestion.number, {
+        enunciado: enunciadoDraft,
+        optionTexts: optionDrafts,
+        correctIndex: correctIndexDraft,
+        tema: temaDraft,
+        retroalimentacion: retroDraft,
+      });
+      if (!result.ok || !result.pack) {
+        setValidationError(result.error || 'Revisa los campos de la pregunta.');
+        return { ok: false, nextPack: draftPack, nextModified: modifiedNumbers };
+      }
+      const nextModified = new Set(modifiedNumbers);
+      nextModified.add(activeQuestion.number);
+      setDraftPack(result.pack);
+      setModifiedNumbers(nextModified);
+      setValidationError(null);
+      return { ok: true, nextPack: result.pack, nextModified };
+    } catch (err) {
+      setValidationError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo aplicar el cambio en esta pregunta. Revisa el enunciado y las opciones.'
+      );
       return { ok: false, nextPack: draftPack, nextModified: modifiedNumbers };
     }
-    const nextModified = new Set(modifiedNumbers);
-    nextModified.add(activeQuestion.number);
-    setDraftPack(result.pack);
-    setModifiedNumbers(nextModified);
-    setValidationError(null);
-    return { ok: true, nextPack: result.pack, nextModified };
   };
 
   const handleSelectQuestion = (targetNum: number) => {
-    if (targetNum === selectedNumber) return;
+    if (isBusy || targetNum === selectedNumber) return;
     const committed = commitCurrentQuestionDraft();
     if (!committed.ok) return;
     const targetQ = committed.nextPack.questions.find((q) => q.number === targetNum);
@@ -154,7 +171,7 @@ export const SimulacroQuestionsEditorModal: React.FC<SimulacroQuestionsEditorMod
   };
 
   const handleReplaceFromBank = () => {
-    if (!activeQuestion) return;
+    if (isBusy || !activeQuestion) return;
     const res = replaceSimulacroQuestionFromBank(draftPack, activeQuestion.number, bankQuestions);
     if (!res.ok || !res.pack || !res.editedQuestion) {
       setValidationError(res.error || 'No se pudo sustituir la pregunta.');
@@ -169,18 +186,34 @@ export const SimulacroQuestionsEditorModal: React.FC<SimulacroQuestionsEditorMod
   };
 
   const handleFinalSave = async (regenerateAndDownload: boolean) => {
+    if (isBusy) return;
+    setValidationError(null);
     const committed = commitCurrentQuestionDraft();
     if (!committed.ok) return;
 
     const editedList = committed.nextPack.questions.filter((q) =>
       committed.nextModified.has(q.number)
     );
-    await onSave({
-      updatedPack: committed.nextPack,
-      editedQuestions: editedList,
-      syncToBank,
-      regenerateAndDownload,
-    });
+    setLocalSavingMode(regenerateAndDownload ? 'pdf' : 'save');
+    try {
+      const outcome = await onSave({
+        updatedPack: committed.nextPack,
+        editedQuestions: editedList,
+        syncToBank,
+        regenerateAndDownload,
+      });
+      if (outcome && outcome.ok === false) {
+        setValidationError(outcome.error || 'No se pudieron guardar los cambios.');
+      }
+    } catch (err) {
+      setValidationError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudieron guardar los cambios. Inténtalo de nuevo.'
+      );
+    } finally {
+      setLocalSavingMode('idle');
+    }
   };
 
   const totalQ = draftPack.questions.length;
@@ -198,7 +231,7 @@ export const SimulacroQuestionsEditorModal: React.FC<SimulacroQuestionsEditorMod
       data-testid="simulacro-questions-editor-modal"
       className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-start sm:items-center justify-center p-2 sm:p-4 overflow-y-auto"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !saving) onClose();
+        if (e.target === e.currentTarget && !isBusy) onClose();
       }}
     >
       <div className="w-full max-w-5xl max-h-[94vh] flex flex-col overflow-hidden rounded-2xl border border-[#223047] bg-[#0d1421] text-slate-100 shadow-2xl my-auto">
@@ -225,11 +258,10 @@ export const SimulacroQuestionsEditorModal: React.FC<SimulacroQuestionsEditorMod
           </div>
           <button
             type="button"
-            disabled={saving}
             onClick={onClose}
             aria-label="Cerrar editor de preguntas"
             data-testid="sim-editor-close-btn"
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#24344d] bg-[#131d2e] text-slate-400 hover:text-white cursor-pointer shrink-0 disabled:opacity-50"
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#24344d] bg-[#131d2e] text-slate-400 hover:text-white cursor-pointer shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
@@ -493,23 +525,35 @@ export const SimulacroQuestionsEditorModal: React.FC<SimulacroQuestionsEditorMod
           <div className="flex flex-wrap items-center gap-2 ml-auto">
             <button
               type="button"
-              disabled={saving}
+              disabled={isBusy}
               onClick={() => void handleFinalSave(false)}
               data-testid="sim-editor-save-only-btn"
               className="min-h-[38px] px-3.5 rounded-lg bg-[#111927] border border-[#2a3c58] hover:border-sky-400 text-xs font-semibold text-slate-200 hover:text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
             >
-              {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5 text-sky-400" />}
-              <span>Solo guardar</span>
+              {isBusy && localSavingMode === 'save' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Save className="w-3.5 h-3.5 text-sky-400" />
+              )}
+              <span>{isBusy && localSavingMode === 'save' ? 'Guardando...' : 'Solo guardar'}</span>
             </button>
             <button
               type="button"
-              disabled={saving}
+              disabled={isBusy}
               onClick={() => void handleFinalSave(true)}
               data-testid="sim-editor-save-pdf-btn"
               className="min-h-[38px] px-4 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
             >
-              {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-              <span>Guardar y regenerar PDF</span>
+              {isBusy && localSavingMode === 'pdf' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {isBusy && localSavingMode === 'pdf'
+                  ? savingPhaseLabel || 'Generando PDF...'
+                  : 'Guardar y regenerar PDF'}
+              </span>
             </button>
           </div>
         </div>

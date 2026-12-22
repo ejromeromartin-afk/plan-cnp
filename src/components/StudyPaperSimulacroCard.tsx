@@ -103,6 +103,9 @@ interface StudyPaperSimulacroCardProps {
   onUpdateBankQuestion?: (
     updated: StudyQuestion
   ) => Promise<{ ok: boolean; syncedToCloud: boolean; errorMessage?: string }>;
+  onBatchUpdateBankQuestions?: (
+    updates: StudyQuestion[]
+  ) => Promise<{ ok: boolean; updatedCount: number; syncedToCloud: boolean; errorMessage?: string }>;
   onOpenCorrectionModal?: (simId?: string | null) => void;
   onToggleCorrectionAlarm?: (enabled: boolean) => Promise<void> | void;
   onUpdateSimulacroCoachPrefs?: (patch: Partial<SimulacroCoachPrefs>) => void;
@@ -134,6 +137,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
   onSimulacroGenerated,
   onUpdateSimulacroQuestions,
   onUpdateBankQuestion,
+  onBatchUpdateBankQuestions,
   onOpenCorrectionModal,
   onToggleCorrectionAlarm,
   onUpdateSimulacroCoachPrefs,
@@ -162,6 +166,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
     initialQuestionNumber: number;
   } | null>(null);
   const [savingQuestionEdits, setSavingQuestionEdits] = useState(false);
+  const [savingQuestionPhaseLabel, setSavingQuestionPhaseLabel] = useState<string | null>(null);
   const [raulSettingsOpen, setRaulSettingsOpen] = useState(false);
   const [raulPhoneDraft, setRaulPhoneDraft] = useState<string>(simulacroCoachPrefs?.raulPhone || '');
   const [raulEmailDraft, setRaulEmailDraft] = useState<string>(simulacroCoachPrefs?.raulEmail || '');
@@ -596,47 +601,81 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
     });
   };
 
-  const handleSaveQuestionEdits = async (payload: SimulacroQuestionsEditorSavePayload) => {
-    if (!questionsEditorState) return;
+  const handleSaveQuestionEdits = async (
+    payload: SimulacroQuestionsEditorSavePayload
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!questionsEditorState) return { ok: false, error: 'No hay ningún simulacro abierto.' };
     setSavingQuestionEdits(true);
+    setSavingQuestionPhaseLabel('Guardando...');
     try {
-      if (questionsEditorState.simId && onUpdateSimulacroQuestions) {
-        await onUpdateSimulacroQuestions(questionsEditorState.simId, payload.updatedPack);
+      const targetSimId =
+        questionsEditorState.simId ||
+        officialSimulacros.find((s) => s.examCode === payload.updatedPack.examCode)?.id ||
+        null;
+
+      // 1. Save edited questions to the simulacro record (localStorage immediately + soft-timeout cloud sync)
+      if (targetSimId && onUpdateSimulacroQuestions) {
+        await onUpdateSimulacroQuestions(targetSimId, payload.updatedPack);
       }
 
+      // 2. Batch-update edited questions in the local question bank in ONE pass (avoids N re-renders of 10k+ items)
       let syncedBankCount = 0;
-      if (payload.syncToBank && onUpdateBankQuestion && payload.editedQuestions.length > 0) {
-        for (const q of payload.editedQuestions) {
-          const res = await onUpdateBankQuestion(toStudyQuestionFromPaperQuestion(q));
-          if (res?.ok) syncedBankCount += 1;
+      if (payload.syncToBank && payload.editedQuestions.length > 0) {
+        const studyUpdates = payload.editedQuestions.map((q) =>
+          toStudyQuestionFromPaperQuestion(q)
+        );
+        if (onBatchUpdateBankQuestions) {
+          const res = await onBatchUpdateBankQuestions(studyUpdates);
+          if (res?.ok) syncedBankCount = res.updatedCount;
+        } else if (onUpdateBankQuestion) {
+          for (const u of studyUpdates) {
+            const res = await onUpdateBankQuestion(u);
+            if (res?.ok) syncedBankCount += 1;
+          }
         }
       }
 
-      const regenerated = await generatePaperSimulacroPdf(payload.updatedPack, {
-        coverTemplateBytes: customCover?.bytes,
-        customCoverStamp: customCover?.stamp,
-      });
-      setLastPdf(regenerated);
+      const editedCount = payload.editedQuestions.length;
+      const bankNote = syncedBankCount > 0 ? ' y actualizadas en tu banco' : '';
 
-      if (payload.regenerateAndDownload) {
-        triggerDownload(regenerated.pdfBytes, regenerated.fileName);
+      // 3. Only rebuild the heavy multi-MB PDF bundle when explicitly requested (or when the simulacro isn't in history)
+      if (payload.regenerateAndDownload || !targetSimId) {
+        setSavingQuestionPhaseLabel('Regenerando PDF...');
+        // Yield one frame so the button spinner updates before synchronous PDF layout work
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 25);
+        });
+        const coverBytesCopy = customCover?.bytes ? new Uint8Array(customCover.bytes) : undefined;
+        const regenerated = await generatePaperSimulacroPdf(payload.updatedPack, {
+          coverTemplateBytes: coverBytesCopy,
+          customCoverStamp: customCover?.stamp,
+        });
+        setLastPdf(regenerated);
+
+        if (payload.regenerateAndDownload) {
+          triggerDownload(regenerated.pdfBytes, regenerated.fileName);
+        }
+      } else if (lastPdf && lastPdf.pack.examCode === payload.updatedPack.examCode) {
+        // Clear cached pre-edit PDF bytes so the user never accidentally downloads an outdated copy
+        setLastPdf(null);
       }
 
-      const editedCount = payload.editedQuestions.length;
-      const bankNote = syncedBankCount > 0 ? ` y actualizadas en tu banco` : '';
       onToast(
         payload.regenerateAndDownload
           ? `Simulacro actualizado (${editedCount} cambio${editedCount === 1 ? '' : 's'}${bankNote}) y PDF regenerado.`
           : `Cambios guardados (${editedCount} pregunta${editedCount === 1 ? '' : 's'}${bankNote}).`
       );
       setQuestionsEditorState(null);
+      return { ok: true };
     } catch (err) {
-      onToast(
+      const msg =
         err instanceof Error
           ? `No se pudieron guardar los cambios: ${err.message}`
-          : 'No se pudieron guardar los cambios del simulacro.'
-      );
+          : 'No se pudieron guardar los cambios del simulacro.';
+      onToast(msg);
+      return { ok: false, error: msg };
     } finally {
+      setSavingQuestionPhaseLabel(null);
       setSavingQuestionEdits(false);
     }
   };
@@ -1623,8 +1662,11 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
           initialQuestionNumber={questionsEditorState.initialQuestionNumber}
           bankQuestions={allQuestions}
           saving={savingQuestionEdits}
+          savingPhaseLabel={savingQuestionPhaseLabel}
           onClose={() => {
-            if (!savingQuestionEdits) setQuestionsEditorState(null);
+            setSavingQuestionPhaseLabel(null);
+            setSavingQuestionEdits(false);
+            setQuestionsEditorState(null);
           }}
           onSave={handleSaveQuestionEdits}
         />

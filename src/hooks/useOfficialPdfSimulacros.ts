@@ -369,30 +369,56 @@ export function useOfficialPdfSimulacros({
         updatedAt: nowIso,
       };
 
+      // Persist immediately in React state + localStorage so edits are never lost
       updateList((prev) =>
         prev.map((item) => (item.id === simId ? updatedRecord : item))
       );
 
       if (user && !isFirestoreQuotaPaused()) {
         const docPath = `users/${user.uid}/officialPdfSimulacros/${simId}`;
-        try {
-          await raceWithFirestoreQuotaPause(
-            updateDoc(doc(db, `users/${user.uid}/officialPdfSimulacros`, simId), {
-              questionIds: nextQuestionIds,
-              questionsJson: nextQuestionsJson,
-              totalQuestions: nextTotal,
-              updatedAt: serverTimestamp(),
-            })
-          );
-          clearFirestoreSyncError();
-        } catch (error) {
-          reportFirestoreError(error, OperationType.UPDATE, docPath);
-        }
+        const simRef = doc(db, `users/${user.uid}/officialPdfSimulacros`, simId);
+        const cloudSyncPromise = (async () => {
+          try {
+            try {
+              await raceWithFirestoreQuotaPause(
+                updateDoc(simRef, {
+                  questionIds: nextQuestionIds,
+                  questionsJson: nextQuestionsJson,
+                  totalQuestions: nextTotal,
+                  updatedAt: serverTimestamp(),
+                })
+              );
+            } catch (updateErr) {
+              // If the simulacro was created while offline or quota-paused and doesn't exist in Firestore yet,
+              // create it cleanly instead of failing with NOT_FOUND.
+              const msg =
+                updateErr instanceof Error ? updateErr.message.toLowerCase() : String(updateErr).toLowerCase();
+              if (msg.includes('not-found') || msg.includes('no document to update')) {
+                await raceWithFirestoreQuotaPause(
+                  setDoc(simRef, buildFirestoreCreatePayload(user.uid, updatedRecord))
+                );
+              } else {
+                throw updateErr;
+              }
+            }
+            clearFirestoreSyncError();
+          } catch (error) {
+            reportFirestoreError(error, OperationType.UPDATE, docPath);
+          }
+        })();
+
+        // Cap UI wait at 2.5s so an offline/stalled Firestore WriteStream never freezes the Save button
+        await Promise.race([
+          cloudSyncPromise,
+          new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 2500);
+          }),
+        ]);
       }
 
       return updatedRecord;
     },
-    [user, updateList]
+    [user, updateList, buildFirestoreCreatePayload]
   );
 
   const deleteOfficialSimulacro = useCallback(

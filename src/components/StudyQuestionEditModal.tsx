@@ -89,6 +89,10 @@ export const StudyQuestionEditModal: React.FC<StudyQuestionEditModalProps> = ({
         return;
       }
       onClose();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Error inesperado al guardar la pregunta.'
+      );
     } finally {
       setSaving(false);
     }

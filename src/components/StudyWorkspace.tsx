@@ -3047,6 +3047,7 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               onSimulacroGenerated={onSimulacroGenerated}
               onUpdateSimulacroQuestions={onUpdateSimulacroQuestions}
               onUpdateBankQuestion={onUpdateQuestion}
+              onBatchUpdateBankQuestions={onBatchUpdateQuestions}
               onOpenCorrectionModal={onOpenCorrectionModal}
               onToggleCorrectionAlarm={onToggleCorrectionAlarm}
               onUpdateSimulacroCoachPrefs={onUpdateSimulacroCoachPrefs}

@@ -4,10 +4,12 @@ import {
   applySimulacroQuestionEdit,
   filterSimulacroQuestions,
   replaceSimulacroQuestionFromBank,
+  runWithSoftTimeout,
   toStudyQuestionFromPaperQuestion,
 } from './simulacroQuestionEditor';
 import { buildPaperSimulacroPack } from './paperSimulacroBuilder';
 import { generatePaperSimulacroPdf } from '../lib/paperSimulacroPdf';
+import { isValidStudyQuestionV2 } from './studyQuestionV2';
 import {
   buildOfficialPdfSimulacroRecordFromPack,
   reconstructPaperSimulacroPack,
@@ -183,3 +185,100 @@ test('toStudyQuestionFromPaperQuestion produces a valid bank question and PDF re
   assert.ok(text.includes('OPCIÓN EDITADA BETA'));
   await task.destroy();
 });
+
+test('applySimulacroQuestionEdit handles dependent-option phrases ("Todas son correctas", "ninguna") without crashing', async () => {
+  const pack = buildPaperSimulacroPack(makeBank(100), EMPTY_STATE, {
+    count: 100,
+    scope: 'oficial',
+    modelo: 'A',
+    simNumber: 12,
+  });
+
+  // Case 1: Edit option C to "Todas son correctas" and mark C correct
+  const res1 = applySimulacroQuestionEdit(pack, 2, {
+    enunciado: '¿Cuáles son principios constitucionales del artículo 9.3 CE?',
+    optionTexts: ['Principio de legalidad', 'Jerarquía normativa', 'Todas son correctas'],
+    correctIndex: 2,
+    tema: 2,
+  });
+  assert.equal(res1.ok, true);
+  assert.ok(res1.pack && res1.editedQuestion);
+  assert.equal(res1.editedQuestion.permitirBarajado, false);
+  assert.equal(res1.editedQuestion.correctLetter, 'C');
+  assert.equal(isValidStudyQuestionV2(toStudyQuestionFromPaperQuestion(res1.editedQuestion)), true);
+
+  // Case 2: Edit option A to contain "ninguna" (e.g. "No requiere ninguna autorización") and mark A correct
+  const res2 = applySimulacroQuestionEdit(res1.pack, 3, {
+    enunciado: '¿Qué autorización requiere una reunión pacífica en lugar cerrado?',
+    optionTexts: [
+      'No requiere ninguna autorización previa',
+      'Autorización del Subdelegado del Gobierno',
+      'Permiso judicial',
+    ],
+    correctIndex: 0,
+    tema: 1,
+  });
+  assert.equal(res2.ok, true);
+  assert.ok(res2.pack && res2.editedQuestion);
+  assert.equal(res2.editedQuestion.permitirBarajado, false);
+  // Dependent option moved to C while preserving esCorrecta === true on that exact option text!
+  assert.equal(
+    res2.editedQuestion.opciones[res2.editedQuestion.correctIndex].texto,
+    'No requiere ninguna autorización previa'
+  );
+  assert.equal(isValidStudyQuestionV2(toStudyQuestionFromPaperQuestion(res2.editedQuestion)), true);
+
+  // PDF generation must succeed cleanly with the normalized pack
+  const pdf = await generatePaperSimulacroPdf(res2.pack);
+  assert.ok(pdf.pdfBytes.byteLength > 1000);
+});
+
+test('applySimulacroQuestionEdit auto-repairs a malformed sibling question in an older saved pack', () => {
+  const pack = buildPaperSimulacroPack(makeBank(100), EMPTY_STATE, {
+    count: 100,
+    scope: 'oficial',
+    modelo: 'A',
+    simNumber: 14,
+  });
+  // Simulate an older pack that had a malformed dependent option in Q#50 with permitirBarajado=true
+  pack.questions[49] = {
+    ...pack.questions[49],
+    permitirBarajado: true,
+    opciones: [
+      { texto: 'Todas son correctas', esCorrecta: true },
+      { texto: 'Solo la primera', esCorrecta: false },
+      { texto: 'Solo la segunda', esCorrecta: false },
+    ],
+    correctIndex: 0,
+    correctLetter: 'A',
+  };
+
+  // Editing Q#1 must NOT crash due to malformed Q#50
+  const res = applySimulacroQuestionEdit(pack, 1, {
+    enunciado: 'Pregunta 1 corregida sin bloqueo',
+    optionTexts: ['Alfa', 'Beta', 'Gamma'],
+    correctIndex: 1,
+    tema: 4,
+  });
+  assert.equal(res.ok, true);
+  assert.ok(res.pack);
+  assert.equal(res.pack.questions[0].correctLetter, 'B');
+  assert.equal(res.pack.questions[49].permitirBarajado, false);
+  assert.equal(res.pack.questions[49].correctLetter, 'C');
+});
+
+test('runWithSoftTimeout resolves promptly on hung promises and returns value on fast promises', async () => {
+  const fast = await runWithSoftTimeout(Promise.resolve(42), 500);
+  assert.equal(fast.timedOut, false);
+  assert.equal(fast.value, 42);
+
+  const neverSettles = new Promise<string>(() => {
+    // intentionally unresolved
+  });
+  const start = Date.now();
+  const slow = await runWithSoftTimeout(neverSettles, 40);
+  const elapsed = Date.now() - start;
+  assert.equal(slow.timedOut, true);
+  assert.ok(elapsed < 300);
+});
+
