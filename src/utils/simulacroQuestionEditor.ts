@@ -68,6 +68,15 @@ export function getBoeBlockForTema(tema: number): StudyBlockId {
 
 export function recomputePackMetadata(pack: PaperSimulacroPack): PaperSimulacroPack {
   const blockCounts: Record<StudyBlockId, number> = { A: 0, B: 0, C: 0 };
+  const safeModelo: 'A' | 'B' = pack.modelo === 'B' ? 'B' : 'A';
+  let safeExamCode = typeof pack.examCode === 'string' && pack.examCode.trim().length >= 3
+    ? pack.examCode.trim()
+    : `Edupol sim-1`;
+  // Auto-heal legacy examCode / modelo desync (e.g. SIM-Axxxx paired with modelo B)
+  if (safeExamCode.startsWith('SIM-') && !safeExamCode.startsWith(`SIM-${safeModelo}`)) {
+    safeExamCode = `SIM-${safeModelo}${safeExamCode.slice(5)}`;
+  }
+
   const normalizedQuestions: PaperSimulacroQuestion[] = pack.questions.map((q, idx) => {
     const safeTema =
       typeof q.tema === 'number' && Number.isInteger(q.tema) && q.tema >= 1 && q.tema <= OFFICIAL_TOTAL_TOPICS
@@ -77,9 +86,9 @@ export function recomputePackMetadata(pack: PaperSimulacroPack): PaperSimulacroP
     blockCounts[boeBlock] += 1;
     const rawCorrectIndex: 0 | 1 | 2 = q.correctIndex === 1 || q.correctIndex === 2 ? q.correctIndex : 0;
     const rawOpciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption] = [
-      { texto: String(q.opciones[0]?.texto || '').trim(), esCorrecta: rawCorrectIndex === 0 },
-      { texto: String(q.opciones[1]?.texto || '').trim(), esCorrecta: rawCorrectIndex === 1 },
-      { texto: String(q.opciones[2]?.texto || '').trim(), esCorrecta: rawCorrectIndex === 2 },
+      { texto: String(q.opciones?.[0]?.texto || 'Opción A').trim() || 'Opción A', esCorrecta: rawCorrectIndex === 0 },
+      { texto: String(q.opciones?.[1]?.texto || 'Opción B').trim() || 'Opción B', esCorrecta: rawCorrectIndex === 1 },
+      { texto: String(q.opciones?.[2]?.texto || 'Opción C').trim() || 'Opción C', esCorrecta: rawCorrectIndex === 2 },
     ];
     // Always enforce dependent-option ordering & shuffle lock so validatePaperSimulacroA9Sync
     // never throws when a user edits an option containing phrases like "Todas son correctas",
@@ -95,6 +104,7 @@ export function recomputePackMetadata(pack: PaperSimulacroPack): PaperSimulacroP
       number: idx + 1,
       tema: safeTema,
       boeBlock,
+      enunciado: String(q.enunciado || 'Pregunta sin enunciado').trim() || 'Pregunta sin enunciado',
       permitirBarajado,
       correctIndex,
       correctLetter,
@@ -111,6 +121,8 @@ export function recomputePackMetadata(pack: PaperSimulacroPack): PaperSimulacroP
 
   const updatedPack: PaperSimulacroPack = {
     ...pack,
+    examCode: safeExamCode,
+    modelo: safeModelo,
     totalQuestions: normalizedQuestions.length,
     uniqueQuestionsCount: new Set(normalizedQuestions.map((q) => q.id)).size,
     blockCounts,
@@ -237,17 +249,21 @@ export function replaceSimulacroQuestionFromBank(
   const current = pack.questions[index];
   const usedIds = new Set(pack.questions.map((q) => q.id));
   const usedStems = new Set(
-    pack.questions.map((q) => q.enunciado.trim().toLowerCase().slice(0, 120))
+    pack.questions.map((q) => String(q.enunciado || '').trim().toLowerCase().slice(0, 120))
   );
 
-  const candidates = bankQuestions.filter(
-    (q) =>
-      isEligibleTeoriaQuestion(q) &&
-      !usedIds.has(q.id) &&
-      !usedStems.has(q.enunciado.trim().toLowerCase().slice(0, 120)) &&
-      q.opciones.length === 3 &&
-      q.opciones.every((o) => o.texto.trim().length > 0)
-  );
+  const candidates = bankQuestions.filter((q) => {
+    if (!q || !isEligibleTeoriaQuestion(q)) return false;
+    if (usedIds.has(q.id)) return false;
+    if (typeof q.enunciado !== 'string' || q.enunciado.trim().length < 3) return false;
+    if (usedStems.has(q.enunciado.trim().toLowerCase().slice(0, 120))) return false;
+    if (!Array.isArray(q.opciones) || q.opciones.length !== 3) return false;
+    if (!q.opciones.every((o) => o && typeof o.texto === 'string' && o.texto.trim().length > 0)) {
+      return false;
+    }
+    const correctCount = q.opciones.filter((o) => o.esCorrecta === true).length;
+    return correctCount === 1;
+  });
 
   if (candidates.length === 0) {
     return {

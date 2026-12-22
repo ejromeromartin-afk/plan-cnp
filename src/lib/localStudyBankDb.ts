@@ -239,6 +239,39 @@ export async function loadCustomQuestionsFromIdb(): Promise<StudyQuestion[]> {
   }
 }
 
+function awaitIdbTransaction(
+  tx: IDBTransaction,
+  db: IDBDatabase,
+  timeoutMs = 3500
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        db.close();
+      } catch {
+        // Ignore close error
+      }
+      fn();
+    };
+    const timer = setTimeout(() => {
+      try {
+        tx.abort();
+      } catch {
+        // Ignore abort error
+      }
+      finish(() => reject(new Error('Tiempo de espera agotado guardando en el banco local.')));
+    }, timeoutMs);
+
+    tx.oncomplete = () => finish(() => resolve());
+    tx.onerror = () => finish(() => reject(tx.error || new Error('Error en transacción IndexedDB.')));
+    tx.onabort = () => finish(() => reject(tx.error || new Error('Transacción IndexedDB cancelada.')));
+  });
+}
+
 export async function saveCustomQuestionsToIdb(questions: StudyQuestion[]): Promise<boolean> {
   const valid = questions.filter((q) => isValidStudyQuestionV2(q));
   memoryQuestionsCache = valid;
@@ -246,18 +279,13 @@ export async function saveCustomQuestionsToIdb(questions: StudyQuestion[]): Prom
 
   try {
     const db = await openBankDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(QUESTIONS_STORE, 'readwrite');
-      const store = tx.objectStore(QUESTIONS_STORE);
-      store.clear();
-      for (const q of valid) {
-        store.put(q);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-    });
-    db.close();
+    const tx = db.transaction(QUESTIONS_STORE, 'readwrite');
+    const store = tx.objectStore(QUESTIONS_STORE);
+    store.clear();
+    for (const q of valid) {
+      store.put(q);
+    }
+    await awaitIdbTransaction(tx, db, 6000);
     return true;
   } catch {
     return false;
@@ -278,17 +306,54 @@ export async function upsertCustomQuestionsInIdb(questions: StudyQuestion[]): Pr
 
   try {
     const db = await openBankDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(QUESTIONS_STORE, 'readwrite');
-      const store = tx.objectStore(QUESTIONS_STORE);
-      for (const q of valid) {
-        store.put(q);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-    });
-    db.close();
+    const tx = db.transaction(QUESTIONS_STORE, 'readwrite');
+    const store = tx.objectStore(QUESTIONS_STORE);
+    for (const q of valid) {
+      store.put(q);
+    }
+    await awaitIdbTransaction(tx, db, 3500);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Incrementally applies a batch of updated/inserted questions and deleted IDs
+ * in a single small readwrite transaction (avoids clearing & rewriting 10k+ rows).
+ */
+export async function applyCustomQuestionsDeltaInIdb(
+  updates: StudyQuestion[],
+  deleteIds: string[]
+): Promise<boolean> {
+  const valid = updates.filter((q) => isValidStudyQuestionV2(q));
+  const cleanDeleteIds = deleteIds.filter((id) => typeof id === 'string' && id.length > 0);
+  if (valid.length === 0 && cleanDeleteIds.length === 0) return true;
+
+  if (memoryQuestionsCache) {
+    const deleteSet = new Set(cleanDeleteIds);
+    const byId = new Map<string, StudyQuestion>();
+    for (const q of memoryQuestionsCache) {
+      if (!deleteSet.has(q.id)) byId.set(q.id, q);
+    }
+    for (const q of valid) {
+      if (!deleteSet.has(q.id)) byId.set(q.id, q);
+    }
+    memoryQuestionsCache = Array.from(byId.values()).sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  }
+  void requestPersistentBrowserStorage();
+
+  try {
+    const db = await openBankDb();
+    const tx = db.transaction(QUESTIONS_STORE, 'readwrite');
+    const store = tx.objectStore(QUESTIONS_STORE);
+    for (const id of cleanDeleteIds) {
+      store.delete(id);
+    }
+    for (const q of valid) {
+      store.put(q);
+    }
+    await awaitIdbTransaction(tx, db, 3500);
     return true;
   } catch {
     return false;
@@ -302,14 +367,9 @@ export async function deleteCustomQuestionFromIdb(questionId: string): Promise<b
   }
   try {
     const db = await openBankDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(QUESTIONS_STORE, 'readwrite');
-      tx.objectStore(QUESTIONS_STORE).delete(questionId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-    });
-    db.close();
+    const tx = db.transaction(QUESTIONS_STORE, 'readwrite');
+    tx.objectStore(QUESTIONS_STORE).delete(questionId);
+    await awaitIdbTransaction(tx, db, 3000);
     return true;
   } catch {
     return false;

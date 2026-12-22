@@ -3051,6 +3051,16 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               onOpenCorrectionModal={onOpenCorrectionModal}
               onToggleCorrectionAlarm={onToggleCorrectionAlarm}
               onUpdateSimulacroCoachPrefs={onUpdateSimulacroCoachPrefs}
+              onEditorOpenChange={(isOpen) => {
+                if (!autoReaudit) return;
+                if (isOpen) {
+                  if (autoReaudit.running && !autoReaudit.paused) {
+                    autoReaudit.pause();
+                  }
+                } else if (autoReaudit.enabled && autoReaudit.paused) {
+                  autoReaudit.resume();
+                }
+              }}
               onPreviewGeneratedPdf={(pdfBytes, fileName, subtitle) => {
                 setViewingPdf({
                   file: {

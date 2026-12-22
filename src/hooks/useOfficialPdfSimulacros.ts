@@ -407,11 +407,12 @@ export function useOfficialPdfSimulacros({
           }
         })();
 
-        // Cap UI wait at 2.5s so an offline/stalled Firestore WriteStream never freezes the Save button
+        // Cap UI wait at 600ms since local state + localStorage are already saved synchronously;
+        // cloud sync continues cleanly in the background if network is slow or offline.
         await Promise.race([
           cloudSyncPromise,
           new Promise<void>((resolve) => {
-            window.setTimeout(resolve, 2500);
+            window.setTimeout(resolve, 600);
           }),
         ]);
       }

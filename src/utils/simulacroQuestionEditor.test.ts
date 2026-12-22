@@ -282,3 +282,118 @@ test('runWithSoftTimeout resolves promptly on hung promises and returns value on
   assert.ok(elapsed < 300);
 });
 
+test('editing Question 65 in Simulacro Oficial #2 Modelo B (100 preg.) with legacy examCode mismatch and 65 sequential edits never fails or freezes', async () => {
+  const { estimatePaperSimulacroDistributionFast } = await import('./paperSimulacroBuilder');
+  const { generateStandaloneA9Pdf } = await import('../lib/paperSimulacroPdf');
+
+  const bank = makeBank(140);
+  const pack = buildPaperSimulacroPack(bank, EMPTY_STATE, {
+    count: 100,
+    scope: 'oficial',
+    modelo: 'B',
+    simNumber: 2,
+    seed: 2026,
+  });
+
+  // Simulate legacy examCode/modelo mismatch (SIM-A paired with Modelo B) and empty sibling option
+  let currentPack: import('./paperSimulacroBuilder').PaperSimulacroPack = {
+    ...pack,
+    examCode: 'SIM-A0002',
+    modelo: 'B',
+  };
+  currentPack.questions = currentPack.questions.slice();
+  currentPack.questions[11] = {
+    ...currentPack.questions[11],
+    opciones: [
+      { texto: '', esCorrecta: true },
+      { texto: 'B', esCorrecta: false },
+      { texto: 'C', esCorrecta: false },
+    ],
+  };
+
+  // Rapidly edit questions 1..65 including Q65 specifically
+  const tStart = performance.now();
+  for (let num = 1; num <= 65; num += 1) {
+    const res = applySimulacroQuestionEdit(currentPack, num, {
+      enunciado:
+        num === 65
+          ? 'Pregunta 65 corregida del Simulacro Oficial #2 Modelo B conforme al BOE 2026.'
+          : `Pregunta ${num} revisada en Simulacro #2 Modelo B.`,
+      optionTexts:
+        num === 65
+          ? [
+              'Ninguna de las anteriores es correcta',
+              'Artículo 15 de la Constitución Española',
+              'Ley Orgánica 2/1986 de Fuerzas y Cuerpos de Seguridad',
+            ]
+          : [`Opción A-${num}`, `Opción B-${num}`, `Opción C-${num}`],
+      correctIndex: num === 65 ? 0 : ((num % 3) as 0 | 1 | 2),
+      tema: ((num - 1) % 45) + 1,
+      retroalimentacion: `Referencia verificada #${num}`,
+    });
+    assert.equal(res.ok, true, `Failed on question #${num}: ${res.error}`);
+    assert.ok(res.pack);
+    currentPack = res.pack;
+  }
+  const editElapsedMs = performance.now() - tStart;
+  assert.ok(editElapsedMs < 1000, `65 edits took too long: ${Math.round(editElapsedMs)}ms`);
+
+  // Verify Q65 dependent option moved safely to C while preserving esCorrecta === true
+  const q65 = currentPack.questions[64];
+  assert.equal(q65.number, 65);
+  assert.equal(q65.correctLetter, 'C');
+  assert.equal(q65.opciones[2].texto, 'Ninguna de las anteriores es correcta');
+  assert.equal(q65.opciones[2].esCorrecta, true);
+  assert.equal(currentPack.examCode, 'SIM-B0002');
+
+  // Verify replaceSimulacroQuestionFromBank skips malformed bank items without crashing
+  const malformedBank: StudyQuestion[] = [
+    {
+      id: 'bad_1',
+      bloque: 'TEORIA',
+      tema: 20,
+      enunciado: 'Pregunta corrupta sin correcta',
+      opciones: [
+        { texto: 'A', esCorrecta: false },
+        { texto: 'B', esCorrecta: false },
+        { texto: 'C', esCorrecta: false },
+      ],
+      permitirBarajado: true,
+      retroalimentacion: '',
+      actualizadaBOE: true,
+      origen: 'bad',
+    },
+    ...bank,
+  ];
+  const swapped = replaceSimulacroQuestionFromBank(currentPack, 65, malformedBank);
+  assert.equal(swapped.ok, true);
+  assert.ok(swapped.pack);
+
+  // Verify lightweight PDF regeneration (includeStandaloneA9Sheets: false) + on-demand standalone A9
+  const fastPdf = await generatePaperSimulacroPdf(currentPack, {
+    includeStandaloneA9Sheets: false,
+  });
+  assert.ok(fastPdf.pdfBytes.byteLength > 1000);
+  assert.equal(fastPdf.blankA9PdfBytes.byteLength, 0);
+  assert.equal(fastPdf.solvedA9PdfBytes.byteLength, 0);
+
+  const solvedA9 = await generateStandaloneA9Pdf(currentPack, 'solved');
+  assert.ok(solvedA9.pdfBytes.byteLength > 1000);
+  assert.match(solvedA9.fileName, /Modelo_B\.pdf$/);
+
+  // Verify fast distribution preview runs in < 50ms even on 10,000 questions
+  const hugeBank = makeBank(10000);
+  const t0 = performance.now();
+  const fastDist = estimatePaperSimulacroDistributionFast(hugeBank, undefined, {
+    count: 100,
+    scope: 'oficial',
+    sourceFilter: 'all',
+  });
+  const distMs = performance.now() - t0;
+  assert.equal(fastDist.distinctTopicsCount, 45);
+  assert.equal(fastDist.maxPerTopic, 3);
+  assert.equal(fastDist.warningMessage, null);
+  assert.ok(distMs < 50, `Fast distribution preview took ${Math.round(distMs)}ms (expected < 50ms)`);
+});
+
+

@@ -27,9 +27,9 @@ import {
 import type { StudyQuestion, StudySourceFilter, StudyStateData } from '../types/study';
 import { isDriveSourceQuestion } from '../utils/driveAppsScriptBank';
 import {
+  estimatePaperSimulacroDistributionFast,
   finalizePaperSimulacroPack,
   isEligibleTeoriaQuestion,
-  previewPaperSimulacroDistribution,
   selectPaperSimulacroCandidates,
   type PaperSimulacroPack,
   type PaperSimulacroScope,
@@ -41,6 +41,7 @@ import {
 } from '../utils/simulacroQualityFilter';
 import {
   generatePaperSimulacroPdf,
+  generateStandaloneA9Pdf,
   type GeneratedPaperSimulacroPdf,
 } from '../lib/paperSimulacroPdf';
 import { getCorrectOptionIndex } from '../utils/studyQuestionV2';
@@ -81,7 +82,10 @@ import {
   SimulacroQuestionsEditorModal,
   type SimulacroQuestionsEditorSavePayload,
 } from './SimulacroQuestionsEditorModal';
-import { toStudyQuestionFromPaperQuestion } from '../utils/simulacroQuestionEditor';
+import {
+  runWithSoftTimeout,
+  toStudyQuestionFromPaperQuestion,
+} from '../utils/simulacroQuestionEditor';
 
 interface StudyPaperSimulacroCardProps {
   allQuestions: StudyQuestion[];
@@ -109,6 +113,7 @@ interface StudyPaperSimulacroCardProps {
   onOpenCorrectionModal?: (simId?: string | null) => void;
   onToggleCorrectionAlarm?: (enabled: boolean) => Promise<void> | void;
   onUpdateSimulacroCoachPrefs?: (patch: Partial<SimulacroCoachPrefs>) => void;
+  onEditorOpenChange?: (isOpen: boolean) => void;
   onToast: (msg: string) => void;
 }
 
@@ -141,6 +146,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
   onOpenCorrectionModal,
   onToggleCorrectionAlarm,
   onUpdateSimulacroCoachPrefs,
+  onEditorOpenChange,
   onToast,
 }) => {
   const [scope, setScope] = useState<PaperSimulacroScope>('oficial');
@@ -220,17 +226,41 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
     () => activeTeoriaPool.filter((q) => Boolean(studyState.wrongMap[q.id])).length,
     [activeTeoriaPool, studyState.wrongMap]
   );
+  const isEditorOpen = Boolean(questionsEditorState);
+  const onEditorOpenChangeRef = useRef(onEditorOpenChange);
+  onEditorOpenChangeRef.current = onEditorOpenChange;
+  const wasEditorOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (isEditorOpen && !wasEditorOpenRef.current) {
+      wasEditorOpenRef.current = true;
+      onEditorOpenChangeRef.current?.(true);
+    } else if (!isEditorOpen && wasEditorOpenRef.current) {
+      wasEditorOpenRef.current = false;
+      onEditorOpenChangeRef.current?.(false);
+    }
+  }, [isEditorOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (wasEditorOpenRef.current) {
+        wasEditorOpenRef.current = false;
+        onEditorOpenChangeRef.current?.(false);
+      }
+    };
+  }, []);
+
+  const wrongMapForPreview = scope === 'fallos' ? studyState.wrongMap : undefined;
   const distributionPreview = useMemo(
     () =>
       allQuestions.length > 0
-        ? previewPaperSimulacroDistribution(allQuestions, studyState, {
+        ? estimatePaperSimulacroDistributionFast(allQuestions, wrongMapForPreview, {
             count: 100,
             scope,
             sourceFilter,
-            modelo: effectiveUpcomingModel,
           })
         : null,
-    [allQuestions, studyState, scope, sourceFilter, effectiveUpcomingModel]
+    [allQuestions, wrongMapForPreview, scope, sourceFilter]
   );
   const generating = phase !== 'idle';
 
@@ -531,15 +561,20 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
     }
     setBusyHistoryActionId(`${record.id}_${mode}`);
     try {
+      if (mode === 'solvedA9') {
+        const standalone = await generateStandaloneA9Pdf(pack, 'solved');
+        triggerDownload(standalone.pdfBytes, standalone.fileName);
+        onToast(`Descargando Plantilla A9 resuelta (${record.title})`);
+        return;
+      }
+
       const generated = await generatePaperSimulacroPdf(pack, {
-        coverTemplateBytes: customCover?.bytes,
+        coverTemplateBytes: customCover?.bytes ? new Uint8Array(customCover.bytes) : undefined,
         customCoverStamp: customCover?.stamp,
+        includeStandaloneA9Sheets: false,
       });
       setLastPdf(generated);
-      if (mode === 'solvedA9') {
-        triggerDownload(generated.solvedA9PdfBytes, generated.solvedA9FileName);
-        onToast(`Descargando Plantilla A9 resuelta (${record.title})`);
-      } else if (mode === 'download') {
+      if (mode === 'download') {
         triggerDownload(generated.pdfBytes, generated.fileName);
         onToast(`Descargando ${record.title} (${generated.pageCount} págs.)`);
       } else {
@@ -557,6 +592,36 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
       );
     } finally {
       setBusyHistoryActionId(null);
+    }
+  };
+
+  const handleDownloadLastPdfStandaloneA9 = async (variant: 'blank' | 'solved') => {
+    if (!lastPdf) return;
+    const cachedBytes = variant === 'solved' ? lastPdf.solvedA9PdfBytes : lastPdf.blankA9PdfBytes;
+    const cachedName = variant === 'solved' ? lastPdf.solvedA9FileName : lastPdf.blankA9FileName;
+    if (cachedBytes && cachedBytes.byteLength > 0) {
+      triggerDownload(cachedBytes, cachedName);
+      onToast(
+        variant === 'solved'
+          ? `Descargando Plantilla A9 resuelta (${lastPdf.pack.examCode})`
+          : `Descargando Hoja A9 vacía (${lastPdf.pack.examCode})`
+      );
+      return;
+    }
+    try {
+      const built = await generateStandaloneA9Pdf(lastPdf.pack, variant);
+      triggerDownload(built.pdfBytes, built.fileName);
+      onToast(
+        variant === 'solved'
+          ? `Descargando Plantilla A9 resuelta (${lastPdf.pack.examCode})`
+          : `Descargando Hoja A9 vacía (${lastPdf.pack.examCode})`
+      );
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? `Error generando Hoja A9: ${err.message}`
+          : 'No se pudo generar la Hoja A9.'
+      );
     }
   };
 
@@ -615,22 +680,32 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
 
       // 1. Save edited questions to the simulacro record (localStorage immediately + soft-timeout cloud sync)
       if (targetSimId && onUpdateSimulacroQuestions) {
-        await onUpdateSimulacroQuestions(targetSimId, payload.updatedPack);
+        await runWithSoftTimeout(
+          Promise.resolve(onUpdateSimulacroQuestions(targetSimId, payload.updatedPack)),
+          2500
+        );
       }
 
-      // 2. Batch-update edited questions in the local question bank in ONE pass (avoids N re-renders of 10k+ items)
+      // 2. Batch-update edited questions in the local question bank in ONE pass with soft-timeout guard
       let syncedBankCount = 0;
       if (payload.syncToBank && payload.editedQuestions.length > 0) {
         const studyUpdates = payload.editedQuestions.map((q) =>
           toStudyQuestionFromPaperQuestion(q)
         );
         if (onBatchUpdateBankQuestions) {
-          const res = await onBatchUpdateBankQuestions(studyUpdates);
-          if (res?.ok) syncedBankCount = res.updatedCount;
+          const batchOutcome = await runWithSoftTimeout(
+            onBatchUpdateBankQuestions(studyUpdates),
+            2500
+          );
+          if (!batchOutcome.timedOut && batchOutcome.value?.ok) {
+            syncedBankCount = batchOutcome.value.updatedCount;
+          } else if (batchOutcome.timedOut) {
+            syncedBankCount = studyUpdates.length;
+          }
         } else if (onUpdateBankQuestion) {
           for (const u of studyUpdates) {
-            const res = await onUpdateBankQuestion(u);
-            if (res?.ok) syncedBankCount += 1;
+            const singleOutcome = await runWithSoftTimeout(onUpdateBankQuestion(u), 1500);
+            if (singleOutcome.timedOut || singleOutcome.value?.ok) syncedBankCount += 1;
           }
         }
       }
@@ -638,10 +713,10 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
       const editedCount = payload.editedQuestions.length;
       const bankNote = syncedBankCount > 0 ? ' y actualizadas en tu banco' : '';
 
-      // 3. Only rebuild the heavy multi-MB PDF bundle when explicitly requested (or when the simulacro isn't in history)
+      // 3. Only rebuild the main booklet PDF when explicitly requested (skip redundant standalone A9 builds to prevent RAM spikes)
       if (payload.regenerateAndDownload || !targetSimId) {
         setSavingQuestionPhaseLabel('Regenerando PDF...');
-        // Yield one frame so the button spinner updates before synchronous PDF layout work
+        // Yield one frame so the button spinner updates before PDF layout work
         await new Promise<void>((resolve) => {
           window.setTimeout(resolve, 25);
         });
@@ -649,6 +724,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
         const regenerated = await generatePaperSimulacroPdf(payload.updatedPack, {
           coverTemplateBytes: coverBytesCopy,
           customCoverStamp: customCover?.stamp,
+          includeStandaloneA9Sheets: false,
         });
         setLastPdf(regenerated);
 
@@ -1244,10 +1320,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  triggerDownload(lastPdf.blankA9PdfBytes, lastPdf.blankA9FileName);
-                  onToast(`Descargando Hoja A9 vacía (${lastPdf.pack.examCode})`);
-                }}
+                onClick={() => void handleDownloadLastPdfStandaloneA9('blank')}
                 className="min-h-[36px] px-2.5 rounded-lg bg-[#090e17] border border-[#223047] hover:border-sky-400 text-sky-300 font-semibold text-[11px] inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5 shrink-0" />
@@ -1255,10 +1328,7 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  triggerDownload(lastPdf.solvedA9PdfBytes, lastPdf.solvedA9FileName);
-                  onToast(`Descargando Plantilla A9 resuelta (${lastPdf.pack.examCode})`);
-                }}
+                onClick={() => void handleDownloadLastPdfStandaloneA9('solved')}
                 className="min-h-[36px] px-2.5 rounded-lg bg-[#090e17] border border-[#223047] hover:border-amber-400 text-amber-300 font-semibold text-[11px] inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5 shrink-0" />

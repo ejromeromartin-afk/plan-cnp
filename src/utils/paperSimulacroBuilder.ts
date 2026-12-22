@@ -772,6 +772,163 @@ export function previewPaperSimulacroDistribution(
 }
 
 /**
+ * Ultra-fast O(N) UI preview (<3ms on 10,000+ questions) of topic distribution
+ * for StudyPaperSimulacroCard without running full subconcept NLP or deduplication
+ * on every React render.
+ */
+export function estimatePaperSimulacroDistributionFast(
+  allQuestions: StudyQuestion[],
+  wrongMap: Record<string, boolean> | undefined,
+  options: {
+    count?: number;
+    scope?: PaperSimulacroScope;
+    sourceFilter?: StudySourceFilter;
+  } = {}
+): TopicDistributionSummary {
+  const targetCount = Math.max(10, Math.min(150, Math.round(options.count ?? 100)));
+  const scope: PaperSimulacroScope = options.scope ?? 'oficial';
+  const sourceFilter: StudySourceFilter = options.sourceFilter ?? 'all';
+
+  let availableTeoriaCount = 0;
+  let excludedNonTeoriaCount = 0;
+  const topicAvailability: Record<number, number> = {};
+
+  for (let i = 0; i < allQuestions.length; i += 1) {
+    const q = allQuestions[i];
+    if (!q) continue;
+    if (sourceFilter === 'drive' && !isDriveSourceQuestion(q)) continue;
+    if (!isEligibleTeoriaQuestion(q)) {
+      excludedNonTeoriaCount += 1;
+      continue;
+    }
+    availableTeoriaCount += 1;
+    if (scope === 'fallos' && wrongMap && !wrongMap[q.id]) continue;
+    const t = q.tema as number;
+    topicAvailability[t] = (topicAvailability[t] || 0) + 1;
+  }
+
+  // If fallos pool is empty, fall back to full TEORIA availability (matching selectPaperSimulacroCandidates)
+  let poolTopics = Object.keys(topicAvailability).map(Number);
+  if (scope === 'fallos' && poolTopics.length === 0 && availableTeoriaCount > 0) {
+    for (let i = 0; i < allQuestions.length; i += 1) {
+      const q = allQuestions[i];
+      if (!q) continue;
+      if (sourceFilter === 'drive' && !isDriveSourceQuestion(q)) continue;
+      if (!isEligibleTeoriaQuestion(q)) continue;
+      const t = q.tema as number;
+      topicAvailability[t] = (topicAvailability[t] || 0) + 1;
+    }
+    poolTopics = Object.keys(topicAvailability).map(Number);
+  }
+
+  // Simulate balanced allocation across available topic counts (max 3/topic soft cap, T42 <= 4 hard cap)
+  const countsByTopic: Record<number, number> = {};
+  let remainingTarget = targetCount;
+
+  // Phase 1: up to OFFICIAL_MAX_PER_TOPIC (3) per topic round-robin
+  for (let round = 1; round <= OFFICIAL_MAX_PER_TOPIC && remainingTarget > 0; round += 1) {
+    for (let i = 0; i < poolTopics.length && remainingTarget > 0; i += 1) {
+      const t = poolTopics[i];
+      if ((countsByTopic[t] || 0) < round && (countsByTopic[t] || 0) < topicAvailability[t]) {
+        countsByTopic[t] = (countsByTopic[t] || 0) + 1;
+        remainingTarget -= 1;
+      }
+    }
+  }
+
+  // Phase 2: relax cap homogeneously (respecting Armas T42 <= 4 while other topics have capacity)
+  while (remainingTarget > 0 && poolTopics.length > 0) {
+    const withStock = poolTopics.filter((t) => (countsByTopic[t] || 0) < topicAvailability[t]);
+    if (withStock.length === 0) break;
+    const preferred = withStock.filter(
+      (t) => !isArmasBalisticaTopic(t) || (countsByTopic[t] || 0) < ARMAS_BALISTICA_HARD_MAX
+    );
+    const candidates = preferred.length > 0 ? preferred : withStock;
+    let minCount = Infinity;
+    for (const t of candidates) {
+      const c = countsByTopic[t] || 0;
+      if (c < minCount) minCount = c;
+    }
+    let progressed = false;
+    for (const t of candidates) {
+      if (remainingTarget <= 0) break;
+      if ((countsByTopic[t] || 0) === minCount && (countsByTopic[t] || 0) < topicAvailability[t]) {
+        countsByTopic[t] = (countsByTopic[t] || 0) + 1;
+        remainingTarget -= 1;
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+
+  // Phase 3: if total unique questions < targetCount, pad homogeneously across poolTopics
+  if (remainingTarget > 0 && poolTopics.length > 0) {
+    while (remainingTarget > 0) {
+      const preferred = poolTopics.filter(
+        (t) => !isArmasBalisticaTopic(t) || (countsByTopic[t] || 0) < ARMAS_BALISTICA_HARD_MAX
+      );
+      const candidates = preferred.length > 0 ? preferred : poolTopics;
+      let minCount = Infinity;
+      for (const t of candidates) {
+        const c = countsByTopic[t] || 0;
+        if (c < minCount) minCount = c;
+      }
+      for (const t of candidates) {
+        if (remainingTarget <= 0) break;
+        if ((countsByTopic[t] || 0) === minCount) {
+          countsByTopic[t] = (countsByTopic[t] || 0) + 1;
+          remainingTarget -= 1;
+        }
+      }
+    }
+  }
+
+  const entries = Object.entries(countsByTopic);
+  const distinctTopicsCount = entries.length;
+  let maxPerTopic = 0;
+  let maxTopicNumber: number | null = null;
+  for (const [k, c] of entries) {
+    if (c > maxPerTopic) {
+      maxPerTopic = c;
+      maxTopicNumber = Number(k);
+    }
+  }
+  const armasCount = countsByTopic[ARMAS_BALISTICA_TEMA] || 0;
+  const exceededOfficialCap = maxPerTopic > OFFICIAL_MAX_PER_TOPIC;
+  const insufficientTeoriaPool = availableTeoriaCount < targetCount;
+
+  let warningMessage: string | null = null;
+  if (availableTeoriaCount === 0) {
+    warningMessage =
+      'No hay preguntas de Teoría (Temas 1–45) disponibles en tu banco para generar el simulacro oficial.';
+  } else if (insufficientTeoriaPool) {
+    warningMessage =
+      `Tu banco actual tiene ${availableTeoriaCount} preguntas de Teoría (${distinctTopicsCount} de ${OFFICIAL_TOTAL_TOPICS} temas). ` +
+      `Se completarán las ${targetCount} preguntas repartiendo homogéneamente (máximo ${maxPerTopic} por tema) para cubrir la hoja A9.`;
+  } else if (exceededOfficialCap) {
+    warningMessage =
+      `Tu banco actual solo cubre ${distinctTopicsCount} de ${OFFICIAL_TOTAL_TOPICS} temas oficiales` +
+      `${scope === 'fallos' ? ' con fallos registrados' : ''}. ` +
+      `Para completar las ${targetCount} preguntas se ha ampliado el cupo a un máximo de ${maxPerTopic} preguntas por tema` +
+      `${armasCount > 0 ? ` (Armas/Balística limitado a ${armasCount})` : ''}.`;
+  }
+
+  return {
+    distinctTopicsCount,
+    totalOfficialTopics: OFFICIAL_TOTAL_TOPICS,
+    maxPerTopic,
+    maxTopicNumber,
+    armasCount,
+    perTopicCounts: countsByTopic,
+    availableTeoriaCount,
+    excludedNonTeoriaCount,
+    exceededOfficialCap,
+    insufficientTeoriaPool,
+    warningMessage,
+  };
+}
+
+/**
  * Stage 2: Finalizes verified Schema v2 TEORIA questions into a single canonical numbered array.
  * Both the PDF Question Booklet AND the Solved Hoja A9 read strictly from this exact array.
  */

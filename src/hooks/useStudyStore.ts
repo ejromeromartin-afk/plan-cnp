@@ -24,6 +24,7 @@ import {
 } from '../lib/firebase';
 import {
   addExcludedQuestionIdToIdb,
+  applyCustomQuestionsDeltaInIdb,
   clearAllCustomQuestionsFromIdb,
   deleteCustomQuestionFromIdb,
   loadCustomQuestionsFromIdb,
@@ -1738,7 +1739,10 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
       customQuestionsRef.current = nextList;
       setCustomQuestions(nextList);
-      await saveCustomQuestionsToIdb(nextList);
+      await applyCustomQuestionsDeltaInIdb(
+        Array.from(updateMap.values()),
+        Array.from(deleteIdSet)
+      );
 
       return {
         ok: true,
