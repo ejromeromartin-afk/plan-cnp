@@ -25,6 +25,13 @@ import {
   sanitizePdfWinAnsiText,
 } from '../utils/officialA9Layout';
 import { parseInlineFormattedRuns } from '../utils/questionInlineFormat';
+import {
+  computeCoverEmbedRect,
+  computeCoverTitleBaselineY,
+  resolveCustomCoverTitle,
+  sanitizeCustomCoverStamp,
+  type CustomCoverStampConfig,
+} from '../utils/customCoverPdf';
 
 export interface GeneratedPaperSimulacroPdf {
   pdfBytes: Uint8Array;
@@ -37,13 +44,16 @@ export interface GeneratedPaperSimulacroPdf {
   questionPagesCount: number;
   pack: PaperSimulacroPack;
   usedVectorFallbackA9?: boolean;
+  usedCustomCover?: boolean;
 }
 
 export interface GeneratePaperSimulacroOptions {
   /** Optional preloaded official blank A9 PDF bytes (useful in tests or offline workers) */
   a9TemplateBytes?: Uint8Array;
-  /** @deprecated Unused — Cover page is always rendered cleanly in vector B&W without instructions */
+  /** Optional user-uploaded PDF cover template; Page 1 is used as cover with ONLY the simulacro name stamped */
   coverTemplateBytes?: Uint8Array;
+  /** Positioning and sizing configuration for the simulacro name stamp on the custom PDF cover */
+  customCoverStamp?: Partial<CustomCoverStampConfig>;
 }
 
 let cachedA9TemplateBytes: Uint8Array | null = null;
@@ -1070,14 +1080,67 @@ export async function generatePaperSimulacroPdf(
   const questionPages = paginateMeasuredQuestions(measured);
   const questionPagesCount = questionPages.length;
 
-  // Section 1: Clean B&W Official Cover Page (44ª Promoción + Edupol sim-X, no instructions template)
+  // Section 1: Cover Page — either user-uploaded PDF cover (+ simulacro name ONLY) or Clean B&W Official Cover
   const coverPage = pdfDoc.addPage([A4_WIDTH_PT, A4_HEIGHT_PT]);
-  drawCleanOfficialCoverPage(coverPage, pack, {
-    helvBold,
-    timesBold,
-    timesItalic,
-    timesBoldItalic,
-  });
+  let usedCustomCover = false;
+  if (options.coverTemplateBytes && options.coverTemplateBytes.byteLength > 0) {
+    try {
+      const [embeddedCover] = await pdfDoc.embedPdf(options.coverTemplateBytes, [0]);
+      const rect = computeCoverEmbedRect(
+        embeddedCover.width,
+        embeddedCover.height,
+        A4_WIDTH_PT,
+        A4_HEIGHT_PT
+      );
+      coverPage.drawRectangle({
+        x: 0,
+        y: 0,
+        width: A4_WIDTH_PT,
+        height: A4_HEIGHT_PT,
+        color: rgb(1, 1, 1),
+      });
+      coverPage.drawPage(embeddedCover, {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+      });
+
+      const stamp = sanitizeCustomCoverStamp(options.customCoverStamp);
+      const rawTitle = resolveCustomCoverTitle(pack.examCode, undefined, stamp.titlePrefix);
+      const titleText = sanitizePdfWinAnsiText(rawTitle);
+      if (titleText.length > 0) {
+        const maxTextWidth = A4_WIDTH_PT - 72;
+        let fontSize = stamp.fontSize;
+        let textWidth = timesBold.widthOfTextAtSize(titleText, fontSize);
+        while (textWidth > maxTextWidth && fontSize > 10) {
+          fontSize -= 0.5;
+          textWidth = timesBold.widthOfTextAtSize(titleText, fontSize);
+        }
+        const x = (A4_WIDTH_PT - textWidth) / 2;
+        const y = computeCoverTitleBaselineY(stamp.yPercent, fontSize, A4_HEIGHT_PT);
+        coverPage.drawText(titleText, {
+          x,
+          y,
+          size: fontSize,
+          font: timesBold,
+          color: rgb(0.06, 0.06, 0.06),
+        });
+      }
+      usedCustomCover = true;
+    } catch {
+      usedCustomCover = false;
+    }
+  }
+
+  if (!usedCustomCover) {
+    drawCleanOfficialCoverPage(coverPage, pack, {
+      helvBold,
+      timesBold,
+      timesItalic,
+      timesBoldItalic,
+    });
+  }
 
   // Section 2: Single-column Official Question Booklet (stamped with Edupol sim-X on every page)
   for (let i = 0; i < questionPages.length; i++) {
@@ -1158,5 +1221,6 @@ export async function generatePaperSimulacroPdf(
     questionPagesCount,
     pack,
     usedVectorFallbackA9,
+    usedCustomCover,
   };
 }

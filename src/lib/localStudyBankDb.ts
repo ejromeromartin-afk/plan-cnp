@@ -1,6 +1,10 @@
 import type { StudyQuestion } from '../types/study';
 import type { DriveBankSyncMeta } from '../utils/driveAppsScriptBank';
 import { isValidStudyQuestionV2 } from '../utils/studyQuestionV2';
+import {
+  sanitizeCustomCoverStamp,
+  type StoredCustomCoverPdf,
+} from '../utils/customCoverPdf';
 
 const LEGACY_DB_NAME = 'plan_cnp_study_bank_v1';
 const LEGACY_DELETED_IDS_KEY = 'plan_cnp_deleted_custom_q_ids_v1';
@@ -11,12 +15,14 @@ const QUESTIONS_STORE = 'custom_questions';
 const META_STORE = 'bank_meta';
 const EXCLUDED_IDS_STORE = 'excludedQuestionIds';
 const DRIVE_META_KEY = 'drive_apps_script_meta';
+const CUSTOM_COVER_PDF_KEY = 'custom_simulacro_cover_pdf_v1';
 const DELETED_IDS_KEY = 'plan_cnp_deleted_custom_q_ids_v2';
 
 // In-memory mirror so switching tabs or restricted iframe modes never lose imported questions
 let memoryQuestionsCache: StudyQuestion[] | null = null;
 let memoryDriveMetaCache: DriveBankSyncMeta | null = null;
 let memoryExcludedIdsCache: Set<string> | null = null;
+let memoryCustomCoverCache: StoredCustomCoverPdf | null | undefined = undefined;
 
 function openBankDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -392,4 +398,93 @@ export async function clearExcludedQuestionIdsFromIdb(): Promise<boolean> {
     return false;
   }
 }
+
+function normalizeStoredCoverBytes(raw: unknown): Uint8Array | null {
+  if (raw instanceof Uint8Array && raw.byteLength > 0) {
+    return new Uint8Array(raw);
+  }
+  if (raw instanceof ArrayBuffer && raw.byteLength > 0) {
+    return new Uint8Array(raw);
+  }
+  if (ArrayBuffer.isView(raw) && raw.byteLength > 0) {
+    return new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+  }
+  return null;
+}
+
+export async function loadCustomCoverPdfFromIdb(): Promise<StoredCustomCoverPdf | null> {
+  try {
+    const db = await openBankDb();
+    if (!db.objectStoreNames.contains(META_STORE)) {
+      db.close();
+      return memoryCustomCoverCache ?? null;
+    }
+    const row = await new Promise<{ key: string; value?: Partial<StoredCustomCoverPdf> } | undefined>(
+      (resolve, reject) => {
+        const tx = db.transaction(META_STORE, 'readonly');
+        const req = tx.objectStore(META_STORE).get(CUSTOM_COVER_PDF_KEY);
+        req.onsuccess = () =>
+          resolve(req.result as { key: string; value?: Partial<StoredCustomCoverPdf> } | undefined);
+        req.onerror = () => reject(req.error);
+      }
+    );
+    db.close();
+    const raw = row?.value;
+    const bytes = normalizeStoredCoverBytes(raw?.bytes);
+    if (!raw || !bytes) {
+      memoryCustomCoverCache = null;
+      return null;
+    }
+    const normalized: StoredCustomCoverPdf = {
+      fileName: typeof raw.fileName === 'string' && raw.fileName.trim() ? raw.fileName.trim() : 'portada.pdf',
+      bytes,
+      sizeBytes: typeof raw.sizeBytes === 'number' && raw.sizeBytes > 0 ? raw.sizeBytes : bytes.byteLength,
+      pageWidth: typeof raw.pageWidth === 'number' && raw.pageWidth > 0 ? raw.pageWidth : 595.28,
+      pageHeight: typeof raw.pageHeight === 'number' && raw.pageHeight > 0 ? raw.pageHeight : 841.89,
+      uploadedAt: typeof raw.uploadedAt === 'string' && raw.uploadedAt ? raw.uploadedAt : new Date().toISOString(),
+      stamp: sanitizeCustomCoverStamp(raw.stamp),
+    };
+    memoryCustomCoverCache = normalized;
+    return normalized;
+  } catch {
+    return memoryCustomCoverCache ?? null;
+  }
+}
+
+export async function saveCustomCoverPdfToIdb(cover: StoredCustomCoverPdf | null): Promise<boolean> {
+  memoryCustomCoverCache = cover
+    ? {
+        ...cover,
+        bytes: new Uint8Array(cover.bytes),
+        stamp: sanitizeCustomCoverStamp(cover.stamp),
+      }
+    : null;
+  if (cover) {
+    void requestPersistentBrowserStorage();
+  }
+  try {
+    const db = await openBankDb();
+    if (!db.objectStoreNames.contains(META_STORE)) {
+      db.close();
+      return false;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(META_STORE, 'readwrite');
+      const store = tx.objectStore(META_STORE);
+      if (memoryCustomCoverCache) {
+        store.put({ key: CUSTOM_COVER_PDF_KEY, value: memoryCustomCoverCache });
+      } else {
+        store.delete(CUSTOM_COVER_PDF_KEY);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 
