@@ -1,3 +1,5 @@
+import type { SimulacroCoachPrefs } from '../utils/officialPdfSimulacros';
+
 export const STUDY_SCHEMA_VERSION = 2;
 export const CURRENT_AUDIT_VERSION = '2026-v2';
 export const CURRENT_TOPIC_AUDIT_VERSION = 'topics-2026-v1';
@@ -110,6 +112,7 @@ export interface StudyStateData {
   topicTouches?: Record<string, StudyTopicTouchStored>;
   driveTemarioIndex?: DriveTemarioIndex | null;
   printableSimCounter?: number;
+  simulacroCoachPrefs?: SimulacroCoachPrefs;
 }
 
 export interface StudyQuizConfig {

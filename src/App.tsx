@@ -31,6 +31,7 @@ import {
 } from './lib/firebase';
 import type { PsicoHistoryRecord } from './data/psicosData';
 import { CoachPortalView } from './components/CoachPortalView';
+import { CoachSimulacroReportView } from './components/CoachSimulacroReportView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FocusWorkoutModal } from './components/FocusWorkoutModal';
 import { MondayScheduleReminderModal } from './components/MondayScheduleReminderModal';
@@ -40,6 +41,7 @@ import { OfflineBanner, PWAInstallButton, PWAUpdateBanner } from './components/P
 import { ProgressWorkspace } from './components/ProgressWorkspace';
 import { RunningWorkspace } from './components/RunningWorkspace';
 import { ScheduleWorkspace } from './components/ScheduleWorkspace';
+import { SimulacroCorrectionModal } from './components/SimulacroCorrectionModal';
 import { StrengthWorkspace } from './components/StrengthWorkspace';
 import { StudyWorkspace } from './components/StudyWorkspace';
 import { TodayTrainingBanner } from './components/TodayTrainingBanner';
@@ -54,6 +56,7 @@ import { useAutoDriveSync } from './hooks/useAutoDriveSync';
 import { useCoachSync } from './hooks/useCoachSync';
 import { useExamDraftsInbox } from './hooks/useExamDraftsInbox';
 import { useNutritionStore } from './hooks/useNutritionStore';
+import { useOfficialPdfSimulacros } from './hooks/useOfficialPdfSimulacros';
 import { useReminders } from './hooks/useReminders';
 import { useScheduleStore } from './hooks/useScheduleStore';
 import { useStudyStore } from './hooks/useStudyStore';
@@ -208,6 +211,13 @@ function getCoachShareCodeFromUrl(): string | null {
   const params = new URLSearchParams(window.location.search);
   const code = params.get('preparador');
   return code && code.trim().length > 0 ? code.trim() : null;
+}
+
+function getSimulacroReportIdFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const reportId = params.get('report');
+  return reportId && reportId.trim().length >= 16 ? reportId.trim() : null;
 }
 
 function PlanCnpApp() {
@@ -866,6 +876,19 @@ function PlanCnpApp() {
     studyHistory: studyStore.history,
     studyBankCount: studySummary.totalQuestions,
     scheduleMetrics,
+  });
+
+  // Official PDF Simulacros history + schedule-aware correction reminder + Raul report publisher
+  const officialSimulacros = useOfficialPdfSimulacros({
+    user: store.user,
+    authReady: store.authReady,
+    athleteName: store.profile.displayName || 'Opositor CNP',
+    weeklySchedule: scheduleStore.schedule,
+    prefs: studyStore.studyState.simulacroCoachPrefs,
+    onUpdatePrefs: studyStore.updateSimulacroCoachPrefs,
+    onRecordHistory: studyStore.recordQuizCompletion,
+    onUpdateHistory: studyStore.updateQuizCompletionRecord,
+    onSyncCoachSnapshot: () => coachSync.publishNow({ force: false }),
   });
 
   // Track automatic cloud sync timestamps
@@ -2082,6 +2105,15 @@ function PlanCnpApp() {
             onSelectDailyTopic={handleSelectDailyTopic}
             onConsumePrintableSimNumber={studyStore.consumeNextPrintableSimNumber}
             onSetPrintableSimCounter={studyStore.setPrintableSimCounter}
+            officialSimulacros={officialSimulacros.simulacros}
+            officialSimulacrosLoading={officialSimulacros.loading}
+            simulacroCoachPrefs={officialSimulacros.prefs}
+            todayCorrectionSlot={officialSimulacros.todayCorrectionSlot}
+            notificationPermission={officialSimulacros.notificationPermission}
+            onSimulacroGenerated={officialSimulacros.saveGeneratedSimulacro}
+            onOpenCorrectionModal={officialSimulacros.openCorrectionModal}
+            onToggleCorrectionAlarm={officialSimulacros.requestCorrectionAlarmToggle}
+            onUpdateSimulacroCoachPrefs={officialSimulacros.updatePrefs}
             onToggleFav={studyStore.toggleFav}
             onMarkDominated={studyStore.markWrongDominated}
             onRecordQuizCompletion={handleRecordQuizWithWhatsApp}
@@ -2315,6 +2347,16 @@ function PlanCnpApp() {
         onCopied={(msg) => showToast(msg || 'Reporte listo para enviar a Raúl')}
       />
 
+      {/* Global Official Simulacro Correction + Photo Upload + Raul Share Modal */}
+      <SimulacroCorrectionModal
+        open={officialSimulacros.correctionModalOpen}
+        simulacros={officialSimulacros.simulacros}
+        initialTargetId={officialSimulacros.correctionModalTargetId}
+        prefs={officialSimulacros.prefs}
+        onClose={officialSimulacros.closeCorrectionModal}
+        onSaveCorrection={officialSimulacros.saveCorrectionAndCreateReport}
+      />
+
       {/* Toast Feedback */}
       {toastMsg && (
         <div
@@ -2330,10 +2372,17 @@ function PlanCnpApp() {
 }
 
 export default function App() {
+  const reportId = getSimulacroReportIdFromUrl();
   const coachShareCode = getCoachShareCodeFromUrl();
   return (
     <ErrorBoundary>
-      {coachShareCode ? <CoachPortalView shareCode={coachShareCode} /> : <PlanCnpApp />}
+      {reportId ? (
+        <CoachSimulacroReportView reportId={reportId} />
+      ) : coachShareCode ? (
+        <CoachPortalView shareCode={coachShareCode} />
+      ) : (
+        <PlanCnpApp />
+      )}
     </ErrorBoundary>
   );
 }

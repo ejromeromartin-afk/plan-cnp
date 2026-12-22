@@ -304,6 +304,19 @@ service cloud.firestore {
           && idx.topics.size() <= 45);
     }
 
+    // Validation Blueprint: SimulacroCoachPrefs (owner-only contact + alarm preferences)
+    function isValidSimulacroCoachPrefs(prefs) {
+      return prefs is map
+        && prefs.keys().hasAll(['raulPhone', 'raulEmail', 'alarmEnabled', 'defaultCorrectionTime'])
+        && prefs.keys().hasOnly(['raulPhone', 'raulEmail', 'alarmEnabled', 'defaultCorrectionTime'])
+        && prefs.raulPhone is string && prefs.raulPhone.size() <= 30
+        && prefs.raulEmail is string && prefs.raulEmail.size() <= 120
+        && prefs.alarmEnabled is bool
+        && prefs.defaultCorrectionTime is string
+        && prefs.defaultCorrectionTime.size() == 5
+        && prefs.defaultCorrectionTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$');
+    }
+
     // Validation Blueprint: StudyState
     function isValidStudyState(data, userId) {
       return data.userId is string
@@ -330,6 +343,8 @@ service cloud.firestore {
           || (data.printableSimCounter is int
             && data.printableSimCounter >= 0
             && data.printableSimCounter <= 100000))
+        && (!('simulacroCoachPrefs' in data)
+          || isValidSimulacroCoachPrefs(data.simulacroCoachPrefs))
         && data.updatedAt is timestamp;
     }
 
@@ -561,6 +576,77 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Validation Blueprint: OfficialPdfSimulacro (users/{userId}/officialPdfSimulacros/{simId})
+    function isValidOfficialPdfSimulacro(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.number is int && data.number >= 1 && data.number <= 100000
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.examCode is string && data.examCode.size() >= 1 && data.examCode.size() <= 40
+        && data.model in ['A', 'B']
+        && data.scopeLabel is string && data.scopeLabel.size() >= 1 && data.scopeLabel.size() <= 140
+        && data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 150
+        && data.status in ['pendiente', 'corregido']
+        && data.questionIds is list && data.questionIds.size() <= 150
+        && (data.questionIds.size() == 0
+          || (data.questionIds[0] is string && data.questionIds[0].size() <= 128))
+        && data.questionsJson is string
+        && data.questionsJson.size() >= 2 && data.questionsJson.size() <= 500000
+        && (!('aciertos' in data)
+          || (data.aciertos is number && data.aciertos >= 0 && data.aciertos <= 150))
+        && (!('fallos' in data)
+          || (data.fallos is number && data.fallos >= 0 && data.fallos <= 150))
+        && (!('blancas' in data)
+          || (data.blancas is number && data.blancas >= 0 && data.blancas <= 150))
+        && (!('nota' in data)
+          || (data.nota is number && data.nota >= 0 && data.nota <= 10))
+        && (!('correctedAt' in data)
+          || (data.correctedAt is string && data.correctedAt.size() <= 40))
+        && (!('notes' in data)
+          || (data.notes is string && data.notes.size() <= 1000))
+        && (!('sentToCoachAt' in data)
+          || (data.sentToCoachAt is string && data.sentToCoachAt.size() <= 40))
+        && (!('reportId' in data)
+          || (data.reportId is string
+            && data.reportId.size() >= 16 && data.reportId.size() <= 64
+            && isValidId(data.reportId)))
+        && (!('historyRecordId' in data)
+          || (data.historyRecordId is string
+            && data.historyRecordId.size() >= 1 && data.historyRecordId.size() <= 128
+            && isValidId(data.historyRecordId)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: CoachSimulacroReport (coachSimulacroReports/{reportId}, zero PII)
+    function isValidCoachSimulacroReport(data, reportId) {
+      return data.reportId is string
+        && data.reportId == reportId
+        && data.reportId.size() >= 16 && data.reportId.size() <= 64
+        && isValidId(data.reportId)
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.athleteName is string && data.athleteName.size() >= 1 && data.athleteName.size() <= 80
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.date is string && data.date.size() >= 1 && data.date.size() <= 40
+        && data.model in ['A', 'B', 'PAPEL']
+        && data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 150
+        && data.aciertos is int && data.aciertos >= 0 && data.aciertos <= 150
+        && data.fallos is int && data.fallos >= 0 && data.fallos <= 150
+        && data.blancas is int && data.blancas >= 0 && data.blancas <= 150
+        && (data.aciertos + data.fallos + data.blancas) <= data.totalQuestions
+        && data.nota is number && data.nota >= 0 && data.nota <= 10
+        && data.notes is string && data.notes.size() <= 1000
+        && data.photos is list && data.photos.size() <= 6
+        && (data.photos.size() == 0
+          || (data.photos[0] is string && data.photos[0].size() <= 240000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidExamDraft(data) {
       return data.fileId is string && data.fileId.size() >= 1 && data.fileId.size() <= 200
         && data.nombreArchivo is string && data.nombreArchivo.size() >= 1 && data.nombreArchivo.size() <= 300
@@ -741,7 +827,7 @@ service cloud.firestore {
         && isValidId(userId)
         && docId == 'current'
         && incoming().keys().hasAll(['userId', 'cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'updatedAt'])
-        && incoming().keys().hasOnly(['userId', 'cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'readTopics', 'topicTouches', 'driveTemarioIndex', 'printableSimCounter', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'readTopics', 'topicTouches', 'driveTemarioIndex', 'printableSimCounter', 'simulacroCoachPrefs', 'updatedAt'])
         && incoming().updatedAt == request.time
         && isValidStudyState(incoming(), userId);
       allow update: if isVerifiedOwner(userId)
@@ -750,7 +836,7 @@ service cloud.firestore {
         && isValidStudyState(incoming(), userId)
         && incoming().userId == existing().userId
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'readTopics', 'topicTouches', 'driveTemarioIndex', 'printableSimCounter', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['cutoff', 'wrongMap', 'favMap', 'qStats', 'deletedQMap', 'readTopics', 'topicTouches', 'driveTemarioIndex', 'printableSimCounter', 'simulacroCoachPrefs', 'updatedAt']);
       allow delete: if false;
     }
 
@@ -808,6 +894,40 @@ service cloud.firestore {
         && isValidStudyHistoryRecord(incoming(), userId);
       allow update: if false;
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(recordId);
+    }
+
+    // 10b. Official Printable PDF Simulacros History (owner-only, compact question JSON + correction)
+    match /users/{userId}/officialPdfSimulacros/{simId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(simId);
+      allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(simId)
+        && incoming().keys().hasAll([
+          'userId', 'number', 'title', 'examCode', 'model', 'scopeLabel',
+          'totalQuestions', 'status', 'questionIds', 'questionsJson', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'userId', 'number', 'title', 'examCode', 'model', 'scopeLabel',
+          'totalQuestions', 'status', 'questionIds', 'questionsJson',
+          'aciertos', 'fallos', 'blancas', 'nota', 'correctedAt', 'notes',
+          'sentToCoachAt', 'reportId', 'historyRecordId', 'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidOfficialPdfSimulacro(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(simId)
+        && isValidOfficialPdfSimulacro(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'aciertos', 'fallos', 'blancas', 'nota', 'correctedAt',
+          'notes', 'sentToCoachAt', 'reportId', 'historyRecordId', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(simId);
     }
 
     // 11. Automatic, Editable & Gemini-Assisted Weekly Daily Schedule (docId = 'current')
@@ -966,6 +1086,43 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/coachSnapshots/$(shareCode))
           && get(/databases/$(database)/documents/coachSnapshots/$(shareCode)).data.ownerId == request.auth.uid;
       }
+    }
+
+    // 13. Shareable Official Simulacro Reports with Compressed Exam Photos (read-only by exact reportId, zero PII)
+    match /coachSimulacroReports/{reportId} {
+      allow get: if isValidId(reportId) && reportId.size() >= 16 && reportId.size() <= 64;
+      allow list: if false;
+      allow create: if isVerifiedOwner(incoming().ownerId)
+        && isValidId(reportId)
+        && reportId.size() >= 16 && reportId.size() <= 64
+        && incoming().keys().hasAll([
+          'reportId', 'ownerId', 'athleteName', 'title', 'date', 'model',
+          'totalQuestions', 'aciertos', 'fallos', 'blancas', 'nota', 'notes',
+          'photos', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'reportId', 'ownerId', 'athleteName', 'title', 'date', 'model',
+          'totalQuestions', 'aciertos', 'fallos', 'blancas', 'nota', 'notes',
+          'photos', 'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidCoachSimulacroReport(incoming(), reportId);
+      allow update: if isVerifiedOwner(existing().ownerId)
+        && isValidId(reportId)
+        && reportId.size() >= 16 && reportId.size() <= 64
+        && isValidCoachSimulacroReport(incoming(), reportId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().reportId == existing().reportId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'athleteName', 'title', 'date', 'model', 'totalQuestions',
+          'aciertos', 'fallos', 'blancas', 'nota', 'notes', 'photos', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedOwner(existing().ownerId)
+        && isValidId(reportId)
+        && reportId.size() >= 16 && reportId.size() <= 64;
     }
   }
 }

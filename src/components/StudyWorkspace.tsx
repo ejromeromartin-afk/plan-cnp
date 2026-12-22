@@ -129,6 +129,12 @@ import {
 } from './StudyDriveSyncPanel';
 import { StudyForgettingCurveCard } from './StudyForgettingCurveCard';
 import { StudyPaperSimulacroCard } from './StudyPaperSimulacroCard';
+import type { PaperSimulacroPack } from '../utils/paperSimulacroBuilder';
+import type {
+  OfficialPdfSimulacroRecord,
+  SimulacroCoachPrefs,
+  TodayCorrectionSlot,
+} from '../utils/officialPdfSimulacros';
 import {
   StudyPdfDualUploader,
   type BankPdfImportProgress,
@@ -171,6 +177,15 @@ interface StudyWorkspaceProps {
   onSelectDailyTopic: (dayKey: DayKey, topicNum: number) => void;
   onConsumePrintableSimNumber: () => number;
   onSetPrintableSimCounter: (nextLastUsed: number) => void;
+  officialSimulacros?: OfficialPdfSimulacroRecord[];
+  officialSimulacrosLoading?: boolean;
+  simulacroCoachPrefs?: SimulacroCoachPrefs;
+  todayCorrectionSlot?: TodayCorrectionSlot;
+  notificationPermission?: NotificationPermission | 'unsupported';
+  onSimulacroGenerated?: (pack: PaperSimulacroPack, simNumber: number) => Promise<unknown> | void;
+  onOpenCorrectionModal?: (simId?: string | null) => void;
+  onToggleCorrectionAlarm?: (enabled: boolean) => Promise<void> | void;
+  onUpdateSimulacroCoachPrefs?: (patch: Partial<SimulacroCoachPrefs>) => void;
   onToggleFav: (id: string) => void;
   onMarkDominated: (id: string) => void;
   onRecordQuizCompletion: (params: {
@@ -291,6 +306,15 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
   onSelectDailyTopic,
   onConsumePrintableSimNumber,
   onSetPrintableSimCounter,
+  officialSimulacros = [],
+  officialSimulacrosLoading = false,
+  simulacroCoachPrefs,
+  todayCorrectionSlot,
+  notificationPermission,
+  onSimulacroGenerated,
+  onOpenCorrectionModal,
+  onToggleCorrectionAlarm,
+  onUpdateSimulacroCoachPrefs,
   onToggleFav,
   onMarkDominated,
   onRecordQuizCompletion,
@@ -3010,6 +3034,15 @@ export const StudyWorkspace: React.FC<StudyWorkspaceProps> = ({
               studyState={studyState}
               onConsumePrintableSimNumber={onConsumePrintableSimNumber}
               onSetPrintableSimCounter={onSetPrintableSimCounter}
+              officialSimulacros={officialSimulacros}
+              officialSimulacrosLoading={officialSimulacrosLoading}
+              simulacroCoachPrefs={simulacroCoachPrefs}
+              todayCorrectionSlot={todayCorrectionSlot}
+              notificationPermission={notificationPermission}
+              onSimulacroGenerated={onSimulacroGenerated}
+              onOpenCorrectionModal={onOpenCorrectionModal}
+              onToggleCorrectionAlarm={onToggleCorrectionAlarm}
+              onUpdateSimulacroCoachPrefs={onUpdateSimulacroCoachPrefs}
               onPreviewGeneratedPdf={(pdfBytes, fileName, subtitle) => {
                 setViewingPdf({
                   file: {

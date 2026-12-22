@@ -1,15 +1,22 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
+  BellOff,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardCheck,
   Download,
+  ExternalLink,
   Eye,
+  FileCheck2,
   FileText,
   Loader2,
   Printer,
   RotateCcw,
+  Settings2,
   ShieldCheck,
   SlidersHorizontal,
   X,
@@ -21,6 +28,7 @@ import {
   isEligibleTeoriaQuestion,
   previewPaperSimulacroDistribution,
   selectPaperSimulacroCandidates,
+  type PaperSimulacroPack,
   type PaperSimulacroScope,
 } from '../utils/paperSimulacroBuilder';
 import {
@@ -41,6 +49,14 @@ import {
   resolvePrintableModelLetter,
 } from '../utils/printableSimCounter';
 import {
+  buildSimulacroReportUrl,
+  formatShortSpanishDate,
+  reconstructPaperSimulacroPack,
+  type OfficialPdfSimulacroRecord,
+  type SimulacroCoachPrefs,
+  type TodayCorrectionSlot,
+} from '../utils/officialPdfSimulacros';
+import {
   OfficialSimulacroCoverSheet,
   PrintableSimulacroDocument,
 } from './PrintableSimulacroDocument';
@@ -52,6 +68,15 @@ interface StudyPaperSimulacroCardProps {
   onConsumePrintableSimNumber: () => number;
   onSetPrintableSimCounter: (nextLastUsed: number) => void;
   onPreviewGeneratedPdf: (pdfBytes: Uint8Array, fileName: string, subtitle: string) => void;
+  officialSimulacros?: OfficialPdfSimulacroRecord[];
+  officialSimulacrosLoading?: boolean;
+  simulacroCoachPrefs?: SimulacroCoachPrefs;
+  todayCorrectionSlot?: TodayCorrectionSlot;
+  notificationPermission?: NotificationPermission | 'unsupported';
+  onSimulacroGenerated?: (pack: PaperSimulacroPack, simNumber: number) => Promise<unknown> | void;
+  onOpenCorrectionModal?: (simId?: string | null) => void;
+  onToggleCorrectionAlarm?: (enabled: boolean) => Promise<void> | void;
+  onUpdateSimulacroCoachPrefs?: (patch: Partial<SimulacroCoachPrefs>) => void;
   onToast: (msg: string) => void;
 }
 
@@ -72,6 +97,15 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
   onConsumePrintableSimNumber,
   onSetPrintableSimCounter,
   onPreviewGeneratedPdf,
+  officialSimulacros = [],
+  officialSimulacrosLoading = false,
+  simulacroCoachPrefs,
+  todayCorrectionSlot,
+  notificationPermission = 'default',
+  onSimulacroGenerated,
+  onOpenCorrectionModal,
+  onToggleCorrectionAlarm,
+  onUpdateSimulacroCoachPrefs,
   onToast,
 }) => {
   const [scope, setScope] = useState<PaperSimulacroScope>('oficial');
@@ -84,6 +118,22 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
   const [counterEditorOpen, setCounterEditorOpen] = useState(false);
   const [counterInput, setCounterInput] = useState('');
   const [coverPreviewOpen, setCoverPreviewOpen] = useState(false);
+  const [busyHistoryActionId, setBusyHistoryActionId] = useState<string | null>(null);
+  const [solutionsModalData, setSolutionsModalData] = useState<{
+    record: OfficialPdfSimulacroRecord;
+    pack: PaperSimulacroPack;
+  } | null>(null);
+  const [raulSettingsOpen, setRaulSettingsOpen] = useState(false);
+  const [raulPhoneDraft, setRaulPhoneDraft] = useState<string>(simulacroCoachPrefs?.raulPhone || '');
+  const [raulEmailDraft, setRaulEmailDraft] = useState<string>(simulacroCoachPrefs?.raulEmail || '');
+  const [raulSavedTick, setRaulSavedTick] = useState(false);
+
+  useEffect(() => {
+    if (!raulSettingsOpen) {
+      setRaulPhoneDraft(simulacroCoachPrefs?.raulPhone || '');
+      setRaulEmailDraft(simulacroCoachPrefs?.raulEmail || '');
+    }
+  }, [simulacroCoachPrefs?.raulPhone, simulacroCoachPrefs?.raulEmail, raulSettingsOpen]);
 
   const nextSimNumber = getNextPrintableSimNumber(studyState.printableSimCounter);
   const nextSimCode = formatEdupolSimCode(nextSimNumber);
@@ -314,6 +364,9 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
       const generated = await generatePaperSimulacroPdf(pack);
       setLastPdf(generated);
       triggerDownload(generated.pdfBytes, generated.fileName);
+      if (onSimulacroGenerated) {
+        void onSimulacroGenerated(pack, assignedSimNumber);
+      }
 
       const auditBits: string[] = [];
       if (aiFixedCount > 0) auditBits.push(`${aiFixedCount} corregidas`);
@@ -338,6 +391,63 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
     } finally {
       setPhase('idle');
     }
+  };
+
+  const handleOpenHistoryPdf = async (
+    record: OfficialPdfSimulacroRecord,
+    mode: 'preview' | 'download' | 'solvedA9'
+  ) => {
+    const pack = reconstructPaperSimulacroPack(record);
+    if (!pack) {
+      onToast('No se pudieron recuperar las preguntas de este simulacro.');
+      return;
+    }
+    setBusyHistoryActionId(`${record.id}_${mode}`);
+    try {
+      const generated = await generatePaperSimulacroPdf(pack);
+      setLastPdf(generated);
+      if (mode === 'solvedA9') {
+        triggerDownload(generated.solvedA9PdfBytes, generated.solvedA9FileName);
+        onToast(`Descargando Plantilla A9 resuelta (${record.title})`);
+      } else if (mode === 'download') {
+        triggerDownload(generated.pdfBytes, generated.fileName);
+        onToast(`Descargando ${record.title} (${generated.pageCount} págs.)`);
+      } else {
+        onPreviewGeneratedPdf(
+          generated.pdfBytes,
+          generated.fileName,
+          `${record.title} · Modelo ${record.model} · ${generated.pageCount} págs.`
+        );
+      }
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? `Error reconstruyendo PDF: ${err.message}`
+          : 'No se pudo abrir el PDF del simulacro.'
+      );
+    } finally {
+      setBusyHistoryActionId(null);
+    }
+  };
+
+  const handleOpenSolutionsModal = (record: OfficialPdfSimulacroRecord) => {
+    const pack = reconstructPaperSimulacroPack(record);
+    if (!pack) {
+      onToast('No se pudo cargar la plantilla de soluciones de este simulacro.');
+      return;
+    }
+    setSolutionsModalData({ record, pack });
+  };
+
+  const handleSaveRaulContact = (e: React.FormEvent) => {
+    e.preventDefault();
+    onUpdateSimulacroCoachPrefs?.({
+      raulPhone: raulPhoneDraft.trim(),
+      raulEmail: raulEmailDraft.trim(),
+    });
+    setRaulSavedTick(true);
+    window.setTimeout(() => setRaulSavedTick(false), 1800);
+    onToast('Datos de contacto de Raúl guardados.');
   };
 
   const report = lastPdf?.pack.verificationReport;
@@ -803,11 +913,346 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
         </div>
       )}
 
+      {/* Schedule-aware Correction Alarm + Raul Contact Strip */}
+      <div
+        data-testid="simulacro-alarm-and-raul-panel"
+        className="rounded-xl bg-[#090e17] border border-[#223047] p-3 space-y-2.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0 flex items-center gap-2">
+            {simulacroCoachPrefs?.alarmEnabled ? (
+              <Bell className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            ) : (
+              <BellOff className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            )}
+            <span className="text-xs font-semibold text-slate-200 leading-tight">
+              Avisarme a la hora de corrección
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(simulacroCoachPrefs?.alarmEnabled)}
+            data-testid="simulacro-alarm-toggle"
+            onClick={() => void onToggleCorrectionAlarm?.(!simulacroCoachPrefs?.alarmEnabled)}
+            className={`relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+              simulacroCoachPrefs?.alarmEnabled ? 'bg-sky-400' : 'bg-[#1d2a3f]'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                simulacroCoachPrefs?.alarmEnabled ? 'translate-x-5' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+          {todayCorrectionSlot && todayCorrectionSlot.source !== 'default' ? (
+            <span className="truncate" title={todayCorrectionSlot.blockTitle || undefined}>
+              Horario de hoy:{' '}
+              <strong className="text-sky-300 font-mono-num">{todayCorrectionSlot.timeHHMM}</strong>
+              {todayCorrectionSlot.blockTitle ? ` · ${todayCorrectionSlot.blockTitle}` : ''}
+            </span>
+          ) : (
+            <label className="inline-flex items-center gap-1.5">
+              <span>Hora aviso por defecto:</span>
+              <input
+                type="time"
+                aria-label="Hora por defecto de corrección"
+                data-testid="simulacro-default-time-input"
+                value={simulacroCoachPrefs?.defaultCorrectionTime || '20:00'}
+                onChange={(e) =>
+                  onUpdateSimulacroCoachPrefs?.({ defaultCorrectionTime: e.target.value })
+                }
+                className="rounded-md bg-[#111927] border border-[#24344d] px-1.5 py-0.5 text-[11px] font-mono-num text-white outline-none focus:border-sky-400"
+              />
+            </label>
+          )}
+
+          <button
+            type="button"
+            data-testid="toggle-raul-contact-btn"
+            onClick={() => setRaulSettingsOpen((v) => !v)}
+            className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Settings2 className="w-3 h-3 text-sky-400" />
+            <span>Contacto Raúl</span>
+          </button>
+        </div>
+
+        {simulacroCoachPrefs?.alarmEnabled && notificationPermission === 'denied' && (
+          <p className="text-[10.5px] text-amber-300/90 leading-snug">
+            Las notificaciones del navegador están bloqueadas; la ventana de corrección seguirá abriéndose automáticamente dentro de la app.
+          </p>
+        )}
+
+        {raulSettingsOpen && (
+          <form
+            onSubmit={handleSaveRaulContact}
+            data-testid="raul-contact-form"
+            className="pt-2.5 border-t border-[#1c283d] space-y-2"
+          >
+            <div className="grid grid-cols-1 gap-2">
+              <label className="block">
+                <span className="block text-[10.5px] font-semibold text-slate-400 mb-1">
+                  WhatsApp de Raúl (con prefijo, ej. +34600111222)
+                </span>
+                <input
+                  type="tel"
+                  value={raulPhoneDraft}
+                  onChange={(e) => setRaulPhoneDraft(e.target.value)}
+                  placeholder="+34 600 000 000"
+                  maxLength={30}
+                  data-testid="raul-phone-input"
+                  className="w-full min-h-[34px] rounded-lg bg-[#111927] border border-[#24344d] px-2.5 text-xs text-white placeholder:text-slate-500 outline-none focus:border-sky-400"
+                />
+              </label>
+              <label className="block">
+                <span className="block text-[10.5px] font-semibold text-slate-400 mb-1">
+                  Correo de Raúl (opcional)
+                </span>
+                <input
+                  type="email"
+                  value={raulEmailDraft}
+                  onChange={(e) => setRaulEmailDraft(e.target.value)}
+                  placeholder="raul@academia.es"
+                  maxLength={120}
+                  data-testid="raul-email-input"
+                  className="w-full min-h-[34px] rounded-lg bg-[#111927] border border-[#24344d] px-2.5 text-xs text-white placeholder:text-slate-500 outline-none focus:border-sky-400"
+                />
+              </label>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="submit"
+                data-testid="save-raul-contact-btn"
+                className="min-h-[32px] px-3 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+              >
+                {raulSavedTick ? <Check className="w-3.5 h-3.5" /> : null}
+                {raulSavedTick ? 'Guardado' : 'Guardar contacto'}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {/* Mis simulacros oficiales PDF (History List) */}
+      <div
+        data-testid="official-pdf-simulacros-history"
+        className="pt-3 border-t border-[#1e2c42] space-y-2.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              Mis simulacros oficiales PDF
+            </h3>
+            <p className="text-[11px] text-slate-400 tabular-nums">
+              {officialSimulacros.length}{' '}
+              {officialSimulacros.length === 1 ? 'simulacro guardado' : 'simulacros guardados'}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="open-correction-modal-quick-btn"
+            onClick={() => onOpenCorrectionModal?.(null)}
+            className="min-h-[32px] px-2.5 rounded-lg bg-[#090e17] border border-[#2a3c58] hover:border-sky-400 text-[11px] font-semibold text-sky-300 hover:text-white inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <ClipboardCheck className="w-3.5 h-3.5 shrink-0" />
+            Corregir
+          </button>
+        </div>
+
+        {officialSimulacrosLoading && officialSimulacros.length === 0 ? (
+          <div className="rounded-xl bg-[#090e17] border border-[#1d2a3f] px-3 py-4 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+            Cargando historial...
+          </div>
+        ) : officialSimulacros.length === 0 ? (
+          <div className="rounded-xl bg-[#090e17] border border-dashed border-[#223047] px-3 py-4 text-center text-[11px] text-slate-400 leading-relaxed">
+            Cuando generes un simulacro oficial PDF aparecerá aquí para reabrirlo, ver su plantilla de soluciones o registrar tu nota para Raúl.
+          </div>
+        ) : (
+          <div className="space-y-2 max-h-[360px] overflow-y-auto pr-0.5">
+            {officialSimulacros.map((sim) => {
+              const isCorrected = sim.status === 'corregido';
+              const pdfBusy = busyHistoryActionId === `${sim.id}_preview`;
+              const dlBusy = busyHistoryActionId === `${sim.id}_download`;
+              return (
+                <article
+                  key={sim.id}
+                  data-testid={`official-sim-item-${sim.number}`}
+                  className="rounded-xl bg-[#090e17] border border-[#223047] px-3 py-2.5 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-xs font-bold text-white truncate">{sim.title}</span>
+                        {sim.reportId && (
+                          <a
+                            href={buildSimulacroReportUrl(sim.reportId)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Abrir enlace del reporte enviado a Raúl"
+                            className="text-slate-400 hover:text-sky-400 shrink-0"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-400 tabular-nums">
+                        Modelo {sim.model} · {formatShortSpanishDate(sim.createdAt)} ·{' '}
+                        {sim.totalQuestions} preg.
+                      </div>
+                    </div>
+
+                    <div className="text-right shrink-0 tabular-nums">
+                      {isCorrected && typeof sim.nota === 'number' ? (
+                        <>
+                          <div className="text-sm font-extrabold text-emerald-400 leading-tight">
+                            {sim.nota.toFixed(2)} <span className="text-[10px] font-semibold text-slate-400">/ 10</span>
+                          </div>
+                          <div className="text-[10px] font-semibold text-emerald-300/80">
+                            Corregido
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-[11px] font-bold text-amber-300">Pendiente</div>
+                      )}
+                    </div>
+                  </div>
+
+                  {isCorrected && typeof sim.aciertos === 'number' && (
+                    <div className="text-[10.5px] text-slate-400 tabular-nums">
+                      {sim.aciertos} aciertos · {sim.fallos ?? 0} fallos · {sim.blancas ?? 0} blancas
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(busyHistoryActionId)}
+                      onClick={() => void handleOpenHistoryPdf(sim, 'preview')}
+                      data-testid={`sim-open-pdf-${sim.number}`}
+                      title="Abrir o descargar exactamente este PDF"
+                      className="min-h-[32px] px-2 rounded-lg bg-[#111927] border border-[#24344d] hover:border-sky-400 text-[11px] font-semibold text-slate-200 hover:text-white inline-flex items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {pdfBusy || dlBusy ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <FileText className="w-3 h-3 text-sky-400 shrink-0" />
+                      )}
+                      <span>PDF</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={Boolean(busyHistoryActionId)}
+                      onClick={() => handleOpenSolutionsModal(sim)}
+                      data-testid={`sim-open-solutions-${sim.number}`}
+                      title="Ver plantilla y soluciones exactas"
+                      className="min-h-[32px] px-2 rounded-lg bg-[#111927] border border-[#24344d] hover:border-amber-400 text-[11px] font-semibold text-slate-200 hover:text-white inline-flex items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <FileCheck2 className="w-3 h-3 text-amber-400 shrink-0" />
+                      <span>Plantilla</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onOpenCorrectionModal?.(sim.id)}
+                      data-testid={`sim-correct-btn-${sim.number}`}
+                      className={`min-h-[32px] px-2 rounded-lg border text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                        isCorrected
+                          ? 'bg-[#111927] border-[#24344d] hover:border-emerald-400 text-emerald-300 hover:text-white'
+                          : 'bg-blue-600/20 border-blue-500/50 hover:bg-blue-600 hover:text-white text-blue-200'
+                      }`}
+                    >
+                      <ClipboardCheck className="w-3 h-3 shrink-0" />
+                      <span>{isCorrected ? 'Editar' : 'Corregir'}</span>
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* Hidden @media print A4 document (always mounted for generated pack so window.print() prints pure B&W A4) */}
       <PrintableSimulacroDocument
         pack={lastPdf?.pack ?? null}
         questionPagesCount={lastPdf?.questionPagesCount}
       />
+
+      {/* Plantilla / Soluciones Modal for any saved Official PDF Simulacro */}
+      {solutionsModalData && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Plantilla de soluciones de ${solutionsModalData.record.title}`}
+          data-testid="simulacro-solutions-modal"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSolutionsModalData(null);
+          }}
+        >
+          <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[#223047] bg-[#0d1421] text-slate-100 shadow-2xl">
+            <div className="flex items-start justify-between gap-3 border-b border-[#1d2a3f] px-5 py-4">
+              <div className="min-w-0">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
+                  Plantilla oficial de soluciones
+                </p>
+                <h3 className="mt-0.5 text-base font-bold text-white truncate">
+                  {solutionsModalData.record.title} · Modelo {solutionsModalData.record.model}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSolutionsModalData(null)}
+                aria-label="Cerrar plantilla"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#24344d] bg-[#131d2e] text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-5 py-4">
+              <div className="grid grid-cols-4 sm:grid-cols-5 gap-2">
+                {solutionsModalData.pack.questions.map((q) => (
+                  <div
+                    key={q.number}
+                    className="flex items-center justify-between rounded-lg border border-[#1e2c42] bg-[#090e17] px-2.5 py-1.5 text-xs tabular-nums"
+                  >
+                    <span className="text-slate-400 font-medium">{q.number}.</span>
+                    <span className="font-extrabold text-amber-300">{q.correctLetter}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1d2a3f] bg-[#0a101b] px-5 py-3">
+              <button
+                type="button"
+                disabled={Boolean(busyHistoryActionId)}
+                onClick={() => void handleOpenHistoryPdf(solutionsModalData.record, 'download')}
+                className="min-h-[36px] px-3 rounded-lg bg-[#111927] border border-[#24344d] hover:border-sky-400 text-xs font-semibold text-sky-300 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Descargar Cuadernillo PDF
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(busyHistoryActionId)}
+                onClick={() => void handleOpenHistoryPdf(solutionsModalData.record, 'solvedA9')}
+                className="min-h-[36px] px-3.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Descargar Hoja A9 resuelta
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Official A4 Cover Preview Modal */}
       {coverPreviewOpen && (

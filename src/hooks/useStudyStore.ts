@@ -81,6 +81,11 @@ import {
   PRINTABLE_SIM_COUNTER_STORAGE_KEY,
   sanitizePrintableSimCounter,
 } from '../utils/printableSimCounter';
+import {
+  DEFAULT_SIMULACRO_COACH_PREFS,
+  sanitizeSimulacroCoachPrefs,
+  type SimulacroCoachPrefs,
+} from '../utils/officialPdfSimulacros';
 import { reclassifyQuestionBankLocally } from '../utils/topicClassifier';
 
 const STUDY_STATE_DEBOUNCE_MS = 2500;
@@ -165,6 +170,7 @@ const DEFAULT_STUDY_STATE: StudyStateData = {
   topicTouches: {},
   driveTemarioIndex: null,
   printableSimCounter: 0,
+  simulacroCoachPrefs: { ...DEFAULT_SIMULACRO_COACH_PREFS },
 };
 
 function sanitizeReadTopicsMap(raw: unknown): Record<string, boolean> {
@@ -246,6 +252,7 @@ function loadLocalStudy(): { snapshot: LocalStudySnapshot; migratedFromLegacy: b
             sanitizePrintableSimCounter(parsed.studyState?.printableSimCounter),
             loadBackupPrintableSimCounter()
           ),
+          simulacroCoachPrefs: sanitizeSimulacroCoachPrefs(parsed.studyState?.simulacroCoachPrefs),
         },
         customQuestions: validQuestions,
         history: Array.isArray(parsed.history) ? parsed.history : [],
@@ -684,6 +691,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       topicTouches: serializeTopicTouchMap(next.topicTouches),
       driveTemarioIndex: sanitizeDriveTemarioIndex(next.driveTemarioIndex),
       printableSimCounter: sanitizePrintableSimCounter(next.printableSimCounter),
+      simulacroCoachPrefs: sanitizeSimulacroCoachPrefs(next.simulacroCoachPrefs),
     }),
     []
   );
@@ -818,6 +826,9 @@ export function useStudyStore(user: User | null, authReady: boolean) {
             d.printableSimCounter,
             dirtyStudyStateRef.current
           ),
+          simulacroCoachPrefs: d.simulacroCoachPrefs
+            ? sanitizeSimulacroCoachPrefs(d.simulacroCoachPrefs)
+            : sanitizeSimulacroCoachPrefs(studyStateRef.current.simulacroCoachPrefs),
         };
         saveBackupPrintableSimCounter(next.printableSimCounter ?? 0);
         lastSyncedStudyStateSigRef.current = JSON.stringify(
@@ -926,6 +937,9 @@ export function useStudyStore(user: User | null, authReady: boolean) {
             d.printableSimCounter,
             dirtyStudyStateRef.current
           ),
+          simulacroCoachPrefs: d.simulacroCoachPrefs
+            ? sanitizeSimulacroCoachPrefs(d.simulacroCoachPrefs)
+            : sanitizeSimulacroCoachPrefs(studyStateRef.current.simulacroCoachPrefs),
         };
         saveBackupPrintableSimCounter(nextState.printableSimCounter ?? 0);
         studyStateRef.current = nextState;
@@ -1017,6 +1031,19 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       mutateStudyState((prev) => ({
         ...prev,
         printableSimCounter: clean,
+      }));
+    },
+    [mutateStudyState]
+  );
+
+  const updateSimulacroCoachPrefs = useCallback(
+    (patch: Partial<SimulacroCoachPrefs>) => {
+      mutateStudyState((prev) => ({
+        ...prev,
+        simulacroCoachPrefs: sanitizeSimulacroCoachPrefs({
+          ...sanitizeSimulacroCoachPrefs(prev.simulacroCoachPrefs),
+          ...patch,
+        }),
       }));
     },
     [mutateStudyState]
@@ -1721,6 +1748,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     setCutoff,
     consumeNextPrintableSimNumber,
     setPrintableSimCounter,
+    updateSimulacroCoachPrefs,
     toggleFav,
     markWrongDominated,
     setTopicRead,

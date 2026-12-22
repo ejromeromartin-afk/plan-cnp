@@ -507,6 +507,10 @@
           "type": "number",
           "description": "Last used correlative printable simulacro number (0..100000); next generated exam is Edupol sim-(printableSimCounter + 1)."
         },
+        "simulacroCoachPrefs": {
+          "type": "object",
+          "description": "Owner-only Raúl contact details (WhatsApp phone, optional email) and correction reminder preferences ({raulPhone, raulEmail, alarmEnabled, defaultCorrectionTime})."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -962,6 +966,178 @@
         "items",
         "updatedAt"
       ]
+    },
+    "OfficialPdfSimulacro": {
+      "title": "OfficialPdfSimulacro",
+      "description": "Generated printable official CNP 100-question PDF simulacro stored with compact question JSON for 0 EUR PDF/A9 regeneration and correction results.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "number": { "type": "number" },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "examCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "model": {
+          "type": "string",
+          "enum": ["A", "B"]
+        },
+        "scopeLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "totalQuestions": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["pendiente", "corregido"]
+        },
+        "questionIds": {
+          "type": "array",
+          "description": "Bounded list (max 150) of question IDs included in this official PDF booklet."
+        },
+        "questionsJson": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 500000,
+          "description": "Compact JSON representation of the exact questions, options, and answer keys to rebuild the identical PDF booklet and Hoja A9."
+        },
+        "aciertos": { "type": "number" },
+        "fallos": { "type": "number" },
+        "blancas": { "type": "number" },
+        "nota": { "type": "number" },
+        "correctedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "sentToCoachAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "reportId": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "historyRecordId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "number",
+        "title",
+        "examCode",
+        "model",
+        "scopeLabel",
+        "totalQuestions",
+        "status",
+        "questionIds",
+        "questionsJson",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CoachSimulacroReport": {
+      "title": "CoachSimulacroReport",
+      "description": "Shareable zero-PII simulacro correction report with up to 6 client-compressed JPEG exam sheet photos accessed strictly by unguessable reportId.",
+      "type": "object",
+      "properties": {
+        "reportId": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "athleteName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "date": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "model": {
+          "type": "string",
+          "enum": ["A", "B", "PAPEL"]
+        },
+        "totalQuestions": { "type": "number" },
+        "aciertos": { "type": "number" },
+        "fallos": { "type": "number" },
+        "blancas": { "type": "number" },
+        "nota": { "type": "number" },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "photos": {
+          "type": "array",
+          "description": "Bounded list (max 6) of client-compressed JPEG data URLs (max 1000px side, quality 0.65)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "reportId",
+        "ownerId",
+        "athleteName",
+        "title",
+        "date",
+        "model",
+        "totalQuestions",
+        "aciertos",
+        "fallos",
+        "blancas",
+        "nota",
+        "notes",
+        "photos",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -999,7 +1175,7 @@
     },
     "/users/{userId}/studyState/{docId}": {
       "schema": { "$ref": "#/entities/StudyState" },
-      "description": "User's synced Edupol 2026 progress, favorites, failed questions, and cutoff score (docId = 'current')."
+      "description": "User's synced Edupol 2026 progress, favorites, failed questions, cutoff score, and owner-only simulacro coach preferences (docId = 'current')."
     },
     "/users/{userId}/studyQuestions/{questionId}": {
       "schema": { "$ref": "#/entities/StudyQuestion" },
@@ -1012,6 +1188,10 @@
     "/users/{userId}/studyHistory/{recordId}": {
       "schema": { "$ref": "#/entities/StudyHistoryRecord" },
       "description": "User's completed Edupol 2026 test/simulacro results history."
+    },
+    "/users/{userId}/officialPdfSimulacros/{simId}": {
+      "schema": { "$ref": "#/entities/OfficialPdfSimulacro" },
+      "description": "User's generated official printable PDF simulacros with compact question JSON and correction results."
     },
     "/users/{userId}/weeklySchedule/{docId}": {
       "schema": { "$ref": "#/entities/WeeklySchedule" },
@@ -1028,6 +1208,10 @@
     "/coachSnapshots/{shareCode}/examReviews/{examId}": {
       "schema": { "$ref": "#/entities/CoachExamReview" },
       "description": "On-demand zero-PII question-by-question exam review document for the personal trainer to inspect errors, blanks, and doubts."
+    },
+    "/coachSimulacroReports/{reportId}": {
+      "schema": { "$ref": "#/entities/CoachSimulacroReport" },
+      "description": "Shareable read-by-exact-ID official simulacro correction report with compressed exam photos for Raúl."
     }
   }
 }
