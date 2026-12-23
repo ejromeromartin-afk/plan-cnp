@@ -11,6 +11,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -73,8 +74,13 @@ import {
   parseUniversalStudyImport,
 } from '../utils/studyEngine';
 import {
+  getCanonicalTopicName,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData';
+import {
   isValidStudyQuestionV2,
   normalizeStudyQuestionV2,
+  resolveQuestionTopicNumber,
 } from '../utils/studyQuestionV2';
 import {
   getNextPrintableSimNumber,
@@ -297,7 +303,11 @@ function trimStatsMap(
   return out;
 }
 
-function serializeHistoryForFirestore(userId: string, rec: StudyHistoryRecord) {
+function serializeHistoryFieldsForFirestore(userId: string, rec: StudyHistoryRecord) {
+  const cleanReportId =
+    typeof rec.reportId === 'string' && /^[a-zA-Z0-9_-]{16,64}$/.test(rec.reportId)
+      ? rec.reportId
+      : undefined;
   return {
     userId,
     date: String(rec.date || new Date().toISOString()).slice(0, 40),
@@ -318,13 +328,123 @@ function serializeHistoryForFirestore(userId: string, rec: StudyHistoryRecord) {
       B: { c: 0, w: 0, b: 0, t: 0 },
       C: { c: 0, w: 0, b: 0, t: 0 },
     },
+    ...(cleanReportId ? { reportId: cleanReportId } : {}),
+  };
+}
+
+function serializeHistoryForFirestore(userId: string, rec: StudyHistoryRecord) {
+  return {
+    ...serializeHistoryFieldsForFirestore(userId, rec),
     createdAt: serverTimestamp(),
   };
+}
+
+function serializeStudyQuestionForFirestore(userId: string, q: StudyQuestion) {
+  const isTeoria = q.bloque === 'TEORIA';
+  const rawTopicNum = isTeoria ? resolveQuestionTopicNumber(q) : 0;
+  const topicNumber =
+    isTeoria && Number.isInteger(rawTopicNum) && rawTopicNum >= 0 && rawTopicNum <= 45
+      ? rawTopicNum
+      : 0;
+  const topicName = isTeoria
+    ? (typeof q.topicName === 'string' && q.topicName.trim().length > 0
+        ? q.topicName.trim().slice(0, 180)
+        : getCanonicalTopicName(topicNumber).slice(0, 180))
+    : q.bloque === 'INGLES'
+      ? 'Inglés'
+      : 'Psicotécnicos';
+  const cleanAuditVersion =
+    typeof q.auditVersion === 'string' && /^[a-zA-Z0-9._-]{1,32}$/.test(q.auditVersion.trim())
+      ? q.auditVersion.trim()
+      : undefined;
+  const cleanTopicVerifiedVersion =
+    typeof q.topicVerifiedVersion === 'string' &&
+    /^[a-zA-Z0-9._-]{1,32}$/.test(q.topicVerifiedVersion.trim())
+      ? q.topicVerifiedVersion.trim()
+      : undefined;
+  const cleanNota =
+    typeof q.notaActualizacion === 'string' && q.notaActualizacion.trim().length > 0
+      ? q.notaActualizacion.trim().slice(0, 500)
+      : undefined;
+
+  return {
+    userId,
+    bloque: q.bloque,
+    tema: isTeoria ? topicNumber : null,
+    topicNumber,
+    topicName,
+    topicLocked: Boolean(q.topicLocked),
+    enunciado: String(q.enunciado || '').trim().slice(0, 1000),
+    opciones: q.opciones.slice(0, 3).map((opt) => ({
+      texto: String(opt.texto || '').trim().slice(0, 400),
+      esCorrecta: Boolean(opt.esCorrecta),
+    })),
+    permitirBarajado: Boolean(q.permitirBarajado),
+    retroalimentacion: String(q.retroalimentacion || '').trim().slice(0, 1500),
+    actualizadaBOE: Boolean(q.actualizadaBOE),
+    ...(cleanNota ? { notaActualizacion: cleanNota } : {}),
+    ...(cleanAuditVersion ? { auditVersion: cleanAuditVersion } : {}),
+    ...(cleanTopicVerifiedVersion ? { topicVerifiedVersion: cleanTopicVerifiedVersion } : {}),
+    origen: String(q.origen || 'Manual').trim().slice(0, 160) || 'Manual',
+    ts: Math.max(0, Math.round(Number(q.ts) || Date.now())),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function mergeCloudStudyQuestionsIntoLocal(
+  localList: readonly StudyQuestion[],
+  cloudList: readonly StudyQuestion[]
+): { merged: StudyQuestion[]; changed: StudyQuestion[] } {
+  if (cloudList.length === 0) {
+    return { merged: Array.from(localList), changed: [] };
+  }
+  const byId = new Map<string, StudyQuestion>();
+  for (const q of localList) {
+    byId.set(q.id, q);
+  }
+  const changed: StudyQuestion[] = [];
+  for (const cloudQ of cloudList) {
+    const existing = byId.get(cloudQ.id);
+    if (!existing) {
+      byId.set(cloudQ.id, cloudQ);
+      changed.push(cloudQ);
+      continue;
+    }
+    // Cloud locked assignment or explicit cloud update overrides unlocked local copy,
+    // while preserving local Drive metadata (`fuente`, `ref`, `syncSource`).
+    const shouldOverride =
+      Boolean(cloudQ.topicLocked) ||
+      (!existing.topicLocked && (cloudQ.ts || 0) >= (existing.ts || 0));
+    if (shouldOverride) {
+      const mergedItem: StudyQuestion = {
+        ...existing,
+        ...cloudQ,
+        fuente: existing.fuente ?? cloudQ.fuente,
+        ref: existing.ref ?? cloudQ.ref,
+        syncSource: existing.syncSource ?? cloudQ.syncSource,
+      };
+      if (
+        mergedItem.bloque !== existing.bloque ||
+        mergedItem.tema !== existing.tema ||
+        mergedItem.topicNumber !== existing.topicNumber ||
+        Boolean(mergedItem.topicLocked) !== Boolean(existing.topicLocked) ||
+        mergedItem.enunciado !== existing.enunciado
+      ) {
+        byId.set(cloudQ.id, mergedItem);
+        changed.push(mergedItem);
+      }
+    }
+  }
+  const merged = Array.from(byId.values()).sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  return { merged, changed };
 }
 
 export interface AddSingleQuestionInput {
   bloque?: StudyQuestionBlock;
   tema?: number | null;
+  topicNumber?: number | null;
+  topicName?: string;
+  topicLocked?: boolean;
   enunciado: string;
   opciones:
     | [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption]
@@ -388,6 +508,7 @@ export function useStudyStore(user: User | null, authReady: boolean) {
   const lastDriveBankCheckAtRef = useRef<number>(0);
   const driveBankMetaRef = useRef<DriveBankSyncMeta | null>(null);
   driveBankMetaRef.current = driveBankMeta;
+  const hydratedCloudQuestionsUidRef = useRef<string | null>(null);
 
   const syncBankFromDriveAppsScript = useCallback(async (): Promise<{
     ok: boolean;
@@ -793,6 +914,70 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     []
   );
 
+  const persistQuestionsToFirestoreBatch = useCallback(
+    async (questions: StudyQuestion[]): Promise<boolean> => {
+      if (!user || questions.length === 0 || isFirestoreQuotaPaused()) return false;
+      const valid = questions.filter((q) => isValidStudyQuestionV2(q));
+      if (valid.length === 0) return false;
+      const qPath = `users/${user.uid}/studyQuestions`;
+      try {
+        for (let i = 0; i < valid.length; i += 400) {
+          const chunk = valid.slice(i, i + 400);
+          const batch = writeBatch(db);
+          for (const q of chunk) {
+            const safeId = sanitizeFirestoreDocId(q.id, 'sq');
+            batch.set(doc(db, qPath, safeId), serializeStudyQuestionForFirestore(user.uid, q));
+          }
+          await raceWithFirestoreQuotaPause(batch.commit());
+        }
+        clearFirestoreSyncError();
+        return true;
+      } catch (error) {
+        reportFirestoreError(error, OperationType.WRITE, qPath);
+        return false;
+      }
+    },
+    [user]
+  );
+
+  const hydrateCloudStudyQuestions = useCallback(async (uid: string): Promise<void> => {
+    if (isFirestoreQuotaPaused()) return;
+    const qPath = `users/${uid}/studyQuestions`;
+    try {
+      const snap = await raceWithFirestoreQuotaPause(
+        getDocs(query(collection(db, qPath), where('userId', '==', uid), limit(500)))
+      );
+      if (snap.empty) return;
+      const deletedIds = loadDeletedCustomQuestionIds();
+      const cloudQuestions: StudyQuestion[] = [];
+      for (const docSnap of snap.docs) {
+        if (deletedIds.has(docSnap.id)) continue;
+        const rawDoc = docSnap.data() as Record<string, unknown>;
+        const normalized = normalizeStudyQuestionV2(
+          {
+            ...(rawDoc as unknown as Parameters<typeof normalizeStudyQuestionV2>[0]),
+            id: docSnap.id,
+          },
+          { idPrefix: 'sq', defaultOrigen: 'Nube' }
+        );
+        if (normalized) cloudQuestions.push(normalized);
+      }
+      if (cloudQuestions.length === 0) return;
+
+      const { merged, changed } = mergeCloudStudyQuestionsIntoLocal(
+        customQuestionsRef.current,
+        cloudQuestions
+      );
+      if (changed.length > 0) {
+        customQuestionsRef.current = merged;
+        setCustomQuestions(merged);
+        await upsertCustomQuestionsInIdb(changed);
+      }
+    } catch (error) {
+      reportFirestoreError(error, OperationType.LIST, qPath);
+    }
+  }, []);
+
   // Real-time Firestore listeners when signed in (read-only: never write inside onSnapshot).
   // Pending offline mutations stay queued locally and upload on explicit Sync.
   useEffect(() => {
@@ -875,11 +1060,16 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       }
     );
 
+    if (hydratedCloudQuestionsUidRef.current !== user.uid) {
+      hydratedCloudQuestionsUidRef.current = user.uid;
+      void hydrateCloudStudyQuestions(user.uid);
+    }
+
     return () => {
       unsubState();
       unsubHistory();
     };
-  }, [authReady, user]);
+  }, [authReady, user, hydrateCloudStudyQuestions]);
 
   /**
    * Syncs studyState and studyHistory with Firestore (question bank is never read from or
@@ -973,12 +1163,14 @@ export function useStudyStore(user: User | null, authReady: boolean) {
         if (!uploadedH) return { ok: false, errorMessage: 'Error subiendo historial de pruebas a Firestore.' };
       }
 
+      await hydrateCloudStudyQuestions(user.uid);
+
       return { ok: true };
     } catch (error) {
       const alert = reportFirestoreError(error, OperationType.GET, statePath);
       return { ok: false, errorMessage: alert.message };
     }
-  }, [user, persistStudyStateNow, uploadHistoryToFirestore]);
+  }, [user, persistStudyStateNow, uploadHistoryToFirestore, hydrateCloudStudyQuestions]);
 
   const mutateStudyState = useCallback(
     (updater: (prev: StudyStateData) => StudyStateData) => {
@@ -1240,10 +1432,17 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
       if (user && !isFirestoreQuotaPaused()) {
         const path = `users/${user.uid}/studyHistory`;
+        const historyRefDoc = doc(db, path, safeRecord.id);
         try {
-          await raceWithFirestoreQuotaPause(
-            setDoc(doc(db, path, safeRecord.id), serializeHistoryForFirestore(user.uid, safeRecord))
-          );
+          try {
+            await raceWithFirestoreQuotaPause(
+              updateDoc(historyRefDoc, serializeHistoryFieldsForFirestore(user.uid, safeRecord))
+            );
+          } catch {
+            await raceWithFirestoreQuotaPause(
+              setDoc(historyRefDoc, serializeHistoryForFirestore(user.uid, safeRecord))
+            );
+          }
           pendingHistoryIdsRef.current.delete(safeRecord.id);
           saveIdSet(PENDING_H_UPLOADS_KEY, pendingHistoryIdsRef.current);
           clearFirestoreSyncError();
@@ -1257,13 +1456,22 @@ export function useStudyStore(user: User | null, authReady: boolean) {
 
   const addSingleQuestion = useCallback(
     async (input: AddSingleQuestionInput): Promise<{ added: boolean; duplicate?: boolean }> => {
-      const q = normalizeStudyQuestionV2(input, {
+      const normalized = normalizeStudyQuestionV2(input, {
         idPrefix: 'q',
         defaultOrigen: 'Manual',
         defaultActualizadaBOE: true,
         ts: Date.now(),
       });
-      if (!q) return { added: false };
+      if (!normalized) return { added: false };
+
+      const q: StudyQuestion = {
+        ...normalized,
+        id: sanitizeFirestoreDocId(normalized.id, 'q'),
+        topicLocked:
+          input.topicLocked ??
+          (normalized.bloque === 'TEORIA' &&
+            resolveQuestionTopicNumber(normalized) !== UNCLASSIFIED_TOPIC_NUMBER),
+      };
 
       const { added } = deduplicateQuestions(customQuestionsRef.current, [q]);
       if (added.length === 0) return { added: false, duplicate: true };
@@ -1271,10 +1479,11 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       customQuestionsRef.current = [q, ...customQuestionsRef.current];
       setCustomQuestions((prev) => [q, ...prev]);
       await upsertCustomQuestionsInIdb([q]);
+      void persistQuestionsToFirestoreBatch([q]);
 
       return { added: true };
     },
-    []
+    [persistQuestionsToFirestoreBatch]
   );
 
   const markDriveFileProcessed = useCallback((fileId: string, addedCount: number) => {
@@ -1547,8 +1756,17 @@ export function useStudyStore(user: User | null, authReady: boolean) {
     async (
       updated: StudyQuestion
     ): Promise<{ ok: boolean; syncedToCloud: boolean; errorMessage?: string }> => {
+      const isTeoria = updated.bloque === 'TEORIA';
+      const resolvedTopicNum = isTeoria ? resolveQuestionTopicNumber(updated) : 0;
       const stamped: StudyQuestion = {
         ...updated,
+        tema: isTeoria ? resolvedTopicNum : null,
+        topicNumber: resolvedTopicNum,
+        topicName: isTeoria
+          ? getCanonicalTopicName(resolvedTopicNum)
+          : updated.bloque === 'INGLES'
+            ? 'Inglés'
+            : 'Psicotécnicos',
         topicVerifiedVersion: updated.topicVerifiedVersion || CURRENT_TOPIC_AUDIT_VERSION,
       };
       if (!isValidStudyQuestionV2(stamped)) {
@@ -1561,10 +1779,11 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       customQuestionsRef.current = finalList;
       setCustomQuestions(finalList);
       await upsertCustomQuestionsInIdb([stamped]);
+      const syncedToCloud = await persistQuestionsToFirestoreBatch([stamped]);
 
-      return { ok: true, syncedToCloud: false };
+      return { ok: true, syncedToCloud };
     },
-    []
+    [persistQuestionsToFirestoreBatch]
   );
 
   const batchUpdateQuestions = useCallback(
@@ -1572,10 +1791,21 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       updates: StudyQuestion[]
     ): Promise<{ ok: boolean; updatedCount: number; syncedToCloud: boolean; errorMessage?: string }> => {
       const valid = updates
-        .map((q) => ({
-          ...q,
-          topicVerifiedVersion: q.topicVerifiedVersion || CURRENT_TOPIC_AUDIT_VERSION,
-        }))
+        .map((q) => {
+          const isTeoria = q.bloque === 'TEORIA';
+          const resolvedTopicNum = isTeoria ? resolveQuestionTopicNumber(q) : 0;
+          return {
+            ...q,
+            tema: isTeoria ? resolvedTopicNum : null,
+            topicNumber: resolvedTopicNum,
+            topicName: isTeoria
+              ? getCanonicalTopicName(resolvedTopicNum)
+              : q.bloque === 'INGLES'
+                ? 'Inglés'
+                : 'Psicotécnicos',
+            topicVerifiedVersion: q.topicVerifiedVersion || CURRENT_TOPIC_AUDIT_VERSION,
+          };
+        })
         .filter((q) => isValidStudyQuestionV2(q));
       if (valid.length === 0) {
         return { ok: true, updatedCount: 0, syncedToCloud: false };
@@ -1604,10 +1834,11 @@ export function useStudyStore(user: User | null, authReady: boolean) {
       customQuestionsRef.current = nextList;
       setCustomQuestions(nextList);
       await upsertCustomQuestionsInIdb(valid);
+      const syncedToCloud = await persistQuestionsToFirestoreBatch(valid);
 
-      return { ok: true, updatedCount: updateMap.size, syncedToCloud: false };
+      return { ok: true, updatedCount: updateMap.size, syncedToCloud };
     },
-    []
+    [persistQuestionsToFirestoreBatch]
   );
 
   const reclassifyBankTopicsLocally = useCallback(

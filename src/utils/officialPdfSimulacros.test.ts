@@ -244,14 +244,21 @@ test('formats Raúl message with zero cutoff references and builds WhatsApp/mail
     blancas: 10,
     nota: 7.2,
     notes: 'Repasar Tema 18 y Tema 26',
+    errorsByTopic: [
+      { tema: 18, label: 'T18 · Derecho Penal Especial', count: 4, questionNumbers: [4, 12, 31, 48] },
+      { tema: 26, label: 'T26 · Derechos Humanos', count: 2, questionNumbers: [19, 65] },
+    ],
     reportUrl: 'https://app.example/?report=rep_0123456789abcdef01234567',
   });
 
   assert.ok(msg.includes('📋 Simulacro Oficial CNP — Simulacro Oficial #2 (22/12/2026)'));
   assert.ok(msg.includes('✅ Aciertos: 78 | ❌ Fallos: 12 | ⬜ Blancas: 10'));
   assert.ok(msg.includes('🎯 Nota: 7.20 / 10'));
+  assert.ok(msg.includes('📌 Temas con más fallos: T18 (4), T26 (2)'));
   assert.ok(msg.includes('📝 Observaciones: Repasar Tema 18 y Tema 26'));
-  assert.ok(msg.includes('📸 Fotos y detalle del examen: https://app.example/?report=rep_0123456789abcdef01234567'));
+  assert.ok(
+    msg.includes('📸 Hoja A9 y detalle de fallos: https://app.example/?report=rep_0123456789abcdef01234567')
+  );
   assert.equal(/corte/i.test(msg), false);
 
   const wa = buildWhatsAppDirectUrl('+34 612 345 678', msg);

@@ -1,8 +1,14 @@
+import {
+  extractExactTopicNumber,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData';
 import { CURRENT_AUDIT_VERSION, type StudyQuestion } from '../types/study';
 import {
   normalizeMatchText,
   normalizeStudyQuestionV2,
+  resolveQuestionTopicNumber,
 } from './studyQuestionV2';
+import { classifyQuestionWithStrictHierarchy } from './topicClassifier';
 
 export const DRIVE_APPS_SCRIPT_BANK_URL =
   'https://script.google.com/macros/s/AKfycbxAkYaPcM_9uP8CYWpc_XgdBwrg7ANRhrWaYUj8ePokzFJYfoyGLQW9RO6ko0-YkFzVZA/exec?token=cnp-edu-2026-clave';
@@ -10,6 +16,8 @@ export const DRIVE_APPS_SCRIPT_BANK_URL =
 export interface RawDriveAppsScriptQuestion {
   id?: string;
   tema?: number | string | null;
+  topicNumber?: number | string | null;
+  topic?: string | null;
   bloque?: string;
   enunciado?: string;
   opciones?: unknown;
@@ -109,11 +117,18 @@ export function mapRawDriveQuestionToV2(
   const auditVersion =
     estado === 'VERDE' || estado === 'AMARILLA' ? CURRENT_AUDIT_VERSION : undefined;
 
-  return normalizeStudyQuestionV2(
+  const explicitTopic =
+    extractExactTopicNumber(raw.topicNumber) ??
+    extractExactTopicNumber(raw.tema) ??
+    extractExactTopicNumber(raw.topic);
+
+  const normalized = normalizeStudyQuestionV2(
     {
       id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : undefined,
       bloque: typeof raw.bloque === 'string' ? raw.bloque : 'TEORIA',
-      tema: raw.tema ?? null,
+      tema: explicitTopic !== null && explicitTopic >= 1 ? explicitTopic : UNCLASSIFIED_TOPIC_NUMBER,
+      topicNumber:
+        explicitTopic !== null && explicitTopic >= 1 ? explicitTopic : UNCLASSIFIED_TOPIC_NUMBER,
       enunciado,
       opciones: raw.opciones as [string, string, string],
       correcta: parseCorrectIndex(raw.correcta),
@@ -134,6 +149,27 @@ export function mapRawDriveQuestionToV2(
       ts: parsedTs,
     }
   );
+
+  if (!normalized) return null;
+
+  if (
+    normalized.bloque === 'TEORIA' &&
+    resolveQuestionTopicNumber(normalized) === UNCLASSIFIED_TOPIC_NUMBER
+  ) {
+    const strict = classifyQuestionWithStrictHierarchy({
+      explicitTopicHint: null,
+      question: normalized,
+    });
+    return {
+      ...normalized,
+      bloque: strict.bloque,
+      tema: strict.bloque === 'TEORIA' ? strict.topicNumber : null,
+      topicNumber: strict.topicNumber,
+      topicName: strict.topicName,
+    };
+  }
+
+  return normalized;
 }
 
 const NON_DRIVE_PLACEHOLDER_SOURCE_REGEX =

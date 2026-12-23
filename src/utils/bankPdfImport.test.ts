@@ -7,11 +7,11 @@ import {
 } from './bankPdfImport';
 import { getCorrectOptionIndex } from './studyQuestionV2';
 
-test('resolveFallbackTema honors explicit topic or detects topic from filename', () => {
+test('resolveFallbackTema honors explicit topic or detects topic from filename and returns 0 when absent', () => {
   assert.equal(resolveFallbackTema(12, 'simulacro_general.pdf'), 12);
   assert.equal(resolveFallbackTema(null, 'TEMA 4 .pdf'), 4);
   assert.equal(resolveFallbackTema(undefined, 'Test_T15_Infraestructuras.pdf'), 15);
-  assert.equal(resolveFallbackTema(null, 'banco_general.pdf'), 1);
+  assert.equal(resolveFallbackTema(null, 'banco_general.pdf'), 0);
 });
 
 test('parseCorrectOptionIndex supports numeric and letter answer keys', () => {
@@ -24,10 +24,10 @@ test('parseCorrectOptionIndex supports numeric and letter answer keys', () => {
   assert.equal(parseCorrectOptionIndex(undefined), 0);
 });
 
-test('sanitizeImportedBankQuestions filters invalid rows and normalizes valid ones to Schema v2', () => {
+test('sanitizeImportedBankQuestions preserves Priority 1 tags, applies Priority 2 deterministic rules, and never defaults to Tema 1', () => {
   const out = sanitizeImportedBankQuestions({
-    fallbackTema: 6,
-    sourceLabel: 'PDF Test T6',
+    fallbackTema: 0,
+    sourceLabel: 'PDF Test',
     rawQuestions: [
       {
         tema: 4,
@@ -47,21 +47,28 @@ test('sanitizeImportedBankQuestions filters invalid rows and normalizes valid on
       },
       {
         tema: 99,
-        enunciado: 'Según el TREBEP, los funcionarios de carrera se rigen por:',
-        opciones: ['Derecho Administrativo', 'Derecho Mercantil', 'Derecho Civil'],
+        enunciado: 'Conforme a la Ley 4/2015 del Estatuto de la Víctima del delito, ¿qué derecho asiste a la víctima?',
+        opciones: ['Derecho de información y protección', 'Ninguno', 'Solo indemnización civil'],
         correcta: 0,
+      },
+      {
+        enunciado: 'Pregunta genérica sin pista normativa suficiente sobre un supuesto indeterminado.',
+        opciones: ['Primera opción', 'Segunda opción', 'Tercera opción'],
+        correcta: 1,
       },
     ],
   });
 
-  assert.equal(out.length, 2);
+  assert.equal(out.length, 3);
   assert.equal(out[0].bloque, 'TEORIA');
   assert.equal(out[0].tema, 4);
+  assert.equal(out[0].topicNumber, 4);
   assert.equal(getCorrectOptionIndex(out[0].opciones), 0);
-  assert.equal(out[0].origen, 'PDF Test T6');
-  assert.equal(out[1].tema, 6);
-  assert.deepEqual(
-    out[1].opciones.map((o) => o.texto),
-    ['Derecho Administrativo', 'Derecho Mercantil', 'Derecho Civil']
-  );
+  assert.equal(out[0].origen, 'PDF Test');
+  // Priority 2 deterministic disambiguation: Ley 4/2015 Estatuto de la Víctima -> Tema 22
+  assert.equal(out[1].tema, 22);
+  assert.equal(out[1].topicNumber, 22);
+  // Uncertain question with no explicit topic -> 0 (Sin clasificar), NEVER 1
+  assert.equal(out[2].tema, 0);
+  assert.equal(out[2].topicNumber, 0);
 });

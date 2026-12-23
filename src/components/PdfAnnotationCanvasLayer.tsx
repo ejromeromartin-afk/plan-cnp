@@ -17,7 +17,6 @@ import {
 import {
   computeSafeCanvasBackingScale,
   computeViewportTileRect,
-  isLikelyPalmContact,
   shouldUpdateViewportTile,
   type PalmRejectionTracker,
   type ViewportTileRect,
@@ -29,7 +28,6 @@ interface PdfAnnotationCanvasLayerProps {
   cssHeight: number;
   strokes: PdfAnnotationStroke[];
   isAnnotating: boolean;
-  allowTouchDrawing?: boolean;
   activeTool: AnnotationTool;
   activeColor: string;
   activeWidth: number;
@@ -37,6 +35,8 @@ interface PdfAnnotationCanvasLayerProps {
   showAnnotations: boolean;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
   palmTracker?: PalmRejectionTracker;
+  onPenActivity?: (phase: 'hover' | 'down' | 'up', pointerId?: number) => void;
+  onStrokeStart?: () => void;
   onAddStroke: (pageNumber: number, stroke: PdfAnnotationStroke) => void;
   onReplaceStrokes?: (pageNumber: number, nextStrokes: PdfAnnotationStroke[]) => void;
   onEraseStrokes?: (pageNumber: number, strokeIds: string[]) => void;
@@ -50,7 +50,6 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     cssHeight,
     strokes,
     isAnnotating,
-    allowTouchDrawing = false,
     activeTool,
     activeColor,
     activeWidth,
@@ -58,6 +57,8 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     showAnnotations,
     scrollContainerRef,
     palmTracker,
+    onPenActivity,
+    onStrokeStart,
     onAddStroke,
     onReplaceStrokes,
     onInteractPage,
@@ -232,7 +233,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
       const canvas = committedCanvasRef.current;
       if (!canvas) return null;
       if (!committedCtxRef.current) {
-        committedCtxRef.current = getLowLatency2DContext(canvas);
+        committedCtxRef.current = canvas.getContext('2d');
       }
       return committedCtxRef.current;
     }, []);
@@ -328,7 +329,6 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         clearLiveCanvas();
         pendingLiveClearRef.current = false;
       } else if (activeStrokeRef.current) {
-        // Re-render in-progress stroke if tile or zoom resized underneath
         const live = ensureLiveContext(tile);
         if (live) {
           const { canvas, ctx, scale } = live;
@@ -354,27 +354,6 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         if (eraserRafRef.current !== null) cancelAnimationFrame(eraserRafRef.current);
       };
     }, []);
-
-    // Prevent Chromium/Android browser compositor from hijacking stylus drags into scrolling/selection.
-    // Pointer Events fire before Touch Events, so touch pointers still bubble cleanly to PdfCanvasViewer
-    // for smooth 1-finger pan and 2-finger pinch-zoom while stylus input stays 100% uninterrupted.
-    useEffect(() => {
-      const surface = surfaceRef.current;
-      if (!surface || !interactive) return;
-
-      const preventNativeTouch = (ev: TouchEvent) => {
-        if (ev.cancelable) {
-          ev.preventDefault();
-        }
-      };
-
-      surface.addEventListener('touchstart', preventNativeTouch, { passive: false });
-      surface.addEventListener('touchmove', preventNativeTouch, { passive: false });
-      return () => {
-        surface.removeEventListener('touchstart', preventNativeTouch);
-        surface.removeEventListener('touchmove', preventNativeTouch);
-      };
-    }, [interactive]);
 
     const paintLiveHighlighterStroke = useCallback(
       (stroke: PdfAnnotationStroke) => {
@@ -462,7 +441,6 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
           );
         }
 
-        // Draw crisp circular eraser tip indicator on live overlay canvas
         const live = ensureLiveContext(activeTile);
         if (!live) return;
         const { canvas: liveCanvas, ctx: liveCtx, scale } = live;
@@ -518,6 +496,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
 
         if (prevType === 'pen') {
           palmTracker?.onPenUp(prevId);
+          onPenActivity?.('up', prevId);
         }
 
         activePointerIdRef.current = null;
@@ -567,7 +546,6 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         const width = rect && rect.width > 0 ? rect.width : cssWidthRef.current;
         const height = rect && rect.height > 0 ? rect.height : cssHeightRef.current;
 
-        // Capture exact lift endpoint on pointerup so tiny letters, accents, commas and short ticks never clip
         if (endpoint && mode === 'up' && rect && width > 0 && height > 0) {
           finalPoints = appendNormalizedPoint(
             finalPoints,
@@ -593,8 +571,6 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
             points: [...compactedPoints],
           };
 
-          // Paint finalized crisp stroke onto live canvas & hold it visible until React's
-          // useLayoutEffect paints it onto committedCanvas -> ZERO blink, ZERO disappearing frame!
           paintLiveHighlighterStroke(committedStroke);
           pendingLiveClearRef.current = true;
 
@@ -609,6 +585,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         clearLiveCanvas,
         onAddStroke,
         onInteractPage,
+        onPenActivity,
         onReplaceStrokes,
         pageNumber,
         paintLiveHighlighterStroke,
@@ -618,8 +595,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
       ]
     );
 
-    // Safety net: if the browser drops pointerup on the surface (stylus leaves iframe/window or OS steals focus),
-    // finalize cleanly on window pointerup/pointercancel/blur so writing can NEVER permanently lock out!
+    // Safety net: finalize cleanly if pointerup/cancel fires off-surface or window blurs
     useEffect(() => {
       if (!interactive) return;
 
@@ -654,31 +630,12 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       if (!interactive) return;
 
-      // Touch handling:
-      // - Default (`allowTouchDrawing === false`): touch never draws; bubbles to PdfCanvasViewer for pan/pinch.
-      // - Touch-drawing ON (`allowTouchDrawing === true`):
-      //   * Reject large palms or touch during pen activity/cooldown.
-      //   * If a 2nd finger lands while a 1st touch is drawing, abort the nascent touch stroke and let 2-finger pinch work!
+      // Strict drawing isolation: ALWAYS ignore touch (finger/palm never draws)
       if (e.pointerType === 'touch') {
-        if (!allowTouchDrawing) {
-          return;
-        }
-        if (
-          palmTracker?.isInPenCooldown() ||
-          activePointerTypeRef.current === 'pen' ||
-          isLikelyPalmContact(e.width, e.height)
-        ) {
-          return;
-        }
-        if (activePointerIdRef.current !== null && activePointerTypeRef.current === 'touch') {
-          // Second finger just touched down -> cancel active touch stroke if tiny/short so 2-finger pan/zoom takes over
-          const activeLen = activeStrokeRef.current?.points.length ?? 0;
-          finalizeActiveStroke(activeLen <= 4 ? 'discard' : 'cancel');
-          return;
-        }
+        return;
       }
 
-      // Auto-recovery from any stale unclosed pointerId: NEVER permanently lock out a fresh stylus or mouse!
+      // Auto-recovery from any stale unclosed pointerId
       if (activePointerIdRef.current !== null && activePointerIdRef.current !== e.pointerId) {
         if (e.pointerType === 'pen' || e.pointerType === 'mouse') {
           finalizeActiveStroke('up');
@@ -690,14 +647,14 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
       if (
         !shouldAcceptPointerForDrawing(e.pointerType, interactive, {
           button: e.button,
-          allowTouchDrawing,
         })
       ) {
         return;
       }
 
-      // If the previous stroke is still waiting for React's useLayoutEffect handoff,
-      // stamp it imperatively onto committedCanvas right now before clearing liveCanvas for the new stroke!
+      // Close any open tool/color popover immediately when writing starts
+      onStrokeStart?.();
+
       if (pendingLiveClearRef.current) {
         pendingLiveClearRef.current = false;
         const latestCommitted = strokesRef.current[strokesRef.current.length - 1];
@@ -707,12 +664,12 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         clearLiveCanvas();
       }
 
-      // Lock onto surface immediately
       e.preventDefault();
       e.stopPropagation();
 
       if (e.pointerType === 'pen') {
         palmTracker?.onPenDown(e.pointerId);
+        onPenActivity?.('down', e.pointerId);
       }
 
       try {
@@ -780,13 +737,13 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-      // Pen proximity/hover preemption: suppress resting palms BEFORE the stylus tip even touches the glass!
       if (e.pointerType === 'pen' && activePointerIdRef.current === null) {
         palmTracker?.onPenHover();
+        onPenActivity?.('hover', e.pointerId);
         return;
       }
 
-      if (e.pointerType === 'touch' && !allowTouchDrawing) {
+      if (e.pointerType === 'touch') {
         return;
       }
 
@@ -798,7 +755,6 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
         !shouldAcceptPointerForDrawing(e.pointerType, interactive, {
           buttons: e.buttons,
           isMove: true,
-          allowTouchDrawing,
         })
       ) {
         return;
@@ -876,9 +832,6 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
 
       currentStroke.points = nextPoints;
 
-      // Dual-canvas zero-lag pipeline:
-      // - Pen: O(1) incremental quadratic segment directly on live overlay canvas (zero clearRect, zero full-page blit!)
-      // - Highlighter: rAF-coalesced single-path redraw on live overlay canvas (zero joint dots, zero 240Hz stutter!)
       if (currentStroke.tool === 'pen') {
         const fromIdx = Math.max(1, lastDrawnPenIdxRef.current + 1, prevCount);
         paintLivePenIncremental(currentStroke, fromIdx, false);
@@ -888,11 +841,12 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     };
 
     const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.pointerType === 'touch' && !allowTouchDrawing) {
+      if (e.pointerType === 'touch') {
         return;
       }
       if (e.pointerType === 'pen' && activePointerIdRef.current !== e.pointerId) {
         palmTracker?.onPenUp(e.pointerId);
+        onPenActivity?.('up', e.pointerId);
         return;
       }
       if (activePointerIdRef.current === null || e.pointerId !== activePointerIdRef.current) {
@@ -908,11 +862,12 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
     };
 
     const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.pointerType === 'touch' && !allowTouchDrawing) {
+      if (e.pointerType === 'touch') {
         return;
       }
       if (e.pointerType === 'pen' && activePointerIdRef.current !== e.pointerId) {
         palmTracker?.onPenUp(e.pointerId);
+        onPenActivity?.('up', e.pointerId);
         return;
       }
       if (activePointerIdRef.current === null || e.pointerId !== activePointerIdRef.current) {
@@ -942,29 +897,28 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
       <div
         ref={surfaceRef}
         data-testid={`pdf-annotation-surface-${pageNumber}`}
+        data-pdf-touch-surface="true"
         aria-label={`Capa de anotaciones de la página ${pageNumber}`}
         onPointerEnter={(e) => {
           if (e.pointerType === 'pen') {
             palmTracker?.onPenHover();
+            onPenActivity?.('hover', e.pointerId);
           }
         }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
-        onContextMenu={(e) => {
-          if (interactive) e.preventDefault();
-        }}
+        onContextMenu={(e) => e.preventDefault()}
+        onDragStart={(e) => e.preventDefault()}
         style={{
           width: `${cssWidth}px`,
           height: `${cssHeight}px`,
-          touchAction: interactive ? 'none' : 'pan-x pan-y pinch-zoom',
+          touchAction: 'pan-x pan-y pinch-zoom',
         }}
-        className={`absolute inset-0 z-30 overflow-hidden select-none [-webkit-touch-callout:none] [-webkit-user-select:none] ${
-          interactive ? 'touch-none' : '[touch-action:pan-x_pan-y_pinch-zoom]'
-        } ${interactionClasses}`}
+        className={`absolute inset-0 z-30 overflow-hidden pdf-viewer-surface ${interactionClasses}`}
       >
-        {/* Layer 1: Committed strokes (only repainted on stroke commit/zoom/tile change) */}
+        {/* Layer 1: Committed strokes (always strictly above PDF & text/annotation layers) */}
         <canvas
           ref={committedCanvasRef}
           data-testid={`pdf-annotation-canvas-${pageNumber}`}
@@ -977,7 +931,7 @@ export const PdfAnnotationCanvasLayer: React.FC<PdfAnnotationCanvasLayerProps> =
           style={tileCanvasStyle}
           className="absolute block pointer-events-none select-none mix-blend-multiply"
         />
-        {/* Layer 2: Ultra-low-latency live stroke overlay (O(1) incremental pen / rAF highlighter) */}
+        {/* Layer 2: Ultra-low-latency desynchronized live stroke overlay */}
         <canvas
           ref={liveCanvasRef}
           data-testid={`pdf-annotation-live-canvas-${pageNumber}`}

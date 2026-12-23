@@ -6,6 +6,8 @@ import {
   Database,
   Download,
   FileUp,
+  FolderInput,
+  ListChecks,
   Loader2,
   Lock,
   Pause,
@@ -20,11 +22,18 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
-import { TEMARIO } from '../data/studyData';
+import {
+  BLOQUE_INFO,
+  getCanonicalTopicName,
+  TEMARIO,
+  UNCLASSIFIED_TOPIC_NAME,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData';
 import type { AutoBankReauditController } from '../hooks/useAutoBankReaudit';
 import type { AddSingleQuestionInput } from '../hooks/useStudyStore';
 import {
   CURRENT_AUDIT_VERSION,
+  type StudyBlockId,
   type StudyQuestion,
   type StudyQuestionBlock,
 } from '../types/study';
@@ -34,10 +43,15 @@ import {
   type DriveBankSyncMeta,
 } from '../utils/driveAppsScriptBank';
 import {
+  applyQuestionTopicMove,
+  formatQuestionDestinationLabel,
+} from '../utils/quizQuestionReassign';
+import {
   getBoeBlockForQuestion,
   getCorrectOptionIndex,
   getCorrectOptionLetter,
   hasDependentOptionPhrase,
+  resolveQuestionTopicNumber,
 } from '../utils/studyQuestionV2';
 import { isPendingVisualFormatQuestion } from '../utils/questionInlineFormat';
 import { FormattedQuestionText } from './FormattedQuestionText';
@@ -46,6 +60,7 @@ import {
   type ReauditCommitResult,
 } from './StudyBankReauditModal';
 import { StudyQuestionEditModal } from './StudyQuestionEditModal';
+import { StudyTopicAuditModal } from './StudyTopicAuditModal';
 import { StudyTypoCleanerModal } from './StudyTypoCleanerModal';
 
 interface StudyBankViewProps {
@@ -159,13 +174,16 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
     }
   };
 
-  // Existing bank batch re-audit modal
+  // Existing bank batch re-audit modal & strict topic audit modal
   const [showReauditModal, setShowReauditModal] = useState(false);
+  const [showTopicAuditModal, setShowTopicAuditModal] = useState(false);
   const pendingReauditCount = useMemo(() => countPendingReaudit(allQuestions), [allQuestions]);
 
-  // 100% local OCR typo cleaner & quick question editor modals
+  // 100% local OCR typo cleaner, quick question editor & 1-tap inline topic changer
   const [showTypoCleaner, setShowTypoCleaner] = useState(false);
   const [editingQuestion, setEditingQuestion] = useState<StudyQuestion | null>(null);
+  const [quickTopicQuestionId, setQuickTopicQuestionId] = useState<string | null>(null);
+  const [quickTopicSavingId, setQuickTopicSavingId] = useState<string | null>(null);
 
   // Manual question form (Schema v2)
   const [showManual, setShowManual] = useState(false);
@@ -189,6 +207,14 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
     [allQuestions]
   );
 
+  const unclassifiedCount = useMemo(
+    () =>
+      allQuestions.filter(
+        (q) => q.bloque === 'TEORIA' && resolveQuestionTopicNumber(q) === UNCLASSIFIED_TOPIC_NUMBER
+      ).length,
+    [allQuestions]
+  );
+
   const filtered = useMemo(() => {
     const qLower = search.trim().toLowerCase();
     const baseList =
@@ -197,9 +223,13 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
         : viewFilter === 'pending_format'
         ? allQuestions.filter((q) => isPendingVisualFormatQuestion(q))
         : allQuestions;
+    const selectedTopicNum = temaFilter !== 'all' ? Number(temaFilter) : null;
     return baseList.filter((q) => {
       if (bloqueFilter !== 'ALL' && q.bloque !== bloqueFilter) return false;
-      if (temaFilter !== 'all' && q.tema !== Number(temaFilter)) return false;
+      if (selectedTopicNum !== null) {
+        if (q.bloque !== 'TEORIA') return false;
+        if (resolveQuestionTopicNumber(q) !== selectedTopicNum) return false;
+      }
       if (qLower) {
         const hay = `${q.enunciado} ${q.retroalimentacion} ${q.origen} ${q.fuente ?? ''} ${q.opciones
           .map((o) => o.texto)
@@ -209,6 +239,37 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
       return true;
     });
   }, [allQuestions, excludedQuestions, viewFilter, search, temaFilter, bloqueFilter]);
+
+  const handleQuickTopicSelect = async (q: StudyQuestion, rawValue: string) => {
+    let target: { bloque: StudyQuestionBlock; tema: number | null };
+    if (rawValue === 'INGLES') {
+      target = { bloque: 'INGLES', tema: null };
+    } else if (rawValue === 'PSICOTECNICOS') {
+      target = { bloque: 'PSICOTECNICOS', tema: null };
+    } else {
+      const parsedNum = Number(rawValue);
+      if (!Number.isInteger(parsedNum) || parsedNum < 0 || parsedNum > 45) return;
+      target = { bloque: 'TEORIA', tema: parsedNum };
+    }
+    const moved = applyQuestionTopicMove(q, target);
+    setQuickTopicSavingId(q.id);
+    try {
+      const res = await onUpdateQuestion(moved);
+      if (res.ok) {
+        setQuickTopicQuestionId(null);
+        const dest = formatQuestionDestinationLabel(moved.bloque, moved.tema);
+        onToast(
+          res.syncedToCloud
+            ? `Tema fijado manualmente en ${dest} y sincronizado`
+            : `Tema fijado manualmente en ${dest}`
+        );
+      } else if (res.errorMessage) {
+        onToast(res.errorMessage);
+      }
+    } finally {
+      setQuickTopicSavingId(null);
+    }
+  };
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages - 1);
@@ -256,6 +317,14 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
     const res = await onAddSingle({
       bloque: mBloque,
       tema: mBloque === 'TEORIA' ? mTema : null,
+      topicNumber: mBloque === 'TEORIA' ? mTema : 0,
+      topicName:
+        mBloque === 'TEORIA'
+          ? getCanonicalTopicName(mTema)
+          : mBloque === 'INGLES'
+            ? 'Inglés'
+            : 'Psicotécnicos',
+      topicLocked: true,
       enunciado: mEnunciado,
       opciones: [
         { texto: mA.trim(), esCorrecta: mCorrecta === 0 },
@@ -504,6 +573,22 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
             >
               <Plus className="w-4 h-4" />{' '}
               {showManual ? 'Ocultar formulario manual' : 'Añadir pregunta manual'}
+            </button>
+
+            <button
+              type="button"
+              disabled={allQuestions.length === 0}
+              onClick={() => setShowTopicAuditModal(true)}
+              data-testid="open-topic-audit-btn"
+              className="min-h-[38px] px-3.5 rounded-xl bg-emerald-500/15 border border-emerald-400/45 hover:bg-emerald-500/25 disabled:opacity-40 text-xs font-bold text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <ListChecks className="w-4 h-4 text-emerald-400" />
+              Auditar temas del banco
+              {unclassifiedCount > 0 && (
+                <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-200">
+                  {unclassifiedCount} sin clas.
+                </span>
+              )}
             </button>
 
             <button
@@ -965,6 +1050,7 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
 
             <select
               value={temaFilter}
+              data-testid="bank-tema-filter-select"
               onChange={(e) => {
                 setTemaFilter(e.target.value);
                 setPage(0);
@@ -973,6 +1059,9 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
               className="min-h-[38px] px-2.5 rounded-xl bg-[#090e17] border border-[#223047] text-xs text-white"
             >
               <option value="all">Todos los temas</option>
+              <option value="0">
+                Sin clasificar (0){unclassifiedCount > 0 ? ` (${unclassifiedCount})` : ''}
+              </option>
               {TEMARIO.map((t) => (
                 <option key={t.num} value={String(t.num)}>
                   Tema {t.num}
@@ -1057,20 +1146,92 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
               const corrIdx = getCorrectOptionIndex(q.opciones);
               const corrLetter = getCorrectOptionLetter(q.opciones);
               const boeBlock = getBoeBlockForQuestion(q);
+              const resolvedNum = resolveQuestionTopicNumber(q);
               const isPendingFormat = isPendingVisualFormatQuestion(q);
+              const isQuickTopicOpen = quickTopicQuestionId === q.id;
+              const isQuickTopicSaving = quickTopicSavingId === q.id;
+              const currentQuickVal =
+                q.bloque === 'TEORIA' ? String(Math.max(0, resolvedNum)) : q.bloque;
               return (
                 <article
                   key={q.id}
                   data-testid="bank-question-row"
                   className="py-3.5 flex items-start justify-between gap-3"
                 >
-                  <div className="space-y-1 min-w-0">
+                  <div className="space-y-1 min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                      <span className="font-bold text-sky-400">
-                        {q.bloque === 'TEORIA' && q.tema !== null
-                          ? `T${q.tema} · Bloque ${boeBlock ?? 'A'}`
+                      <span
+                        className={`font-bold inline-flex items-center gap-1 ${
+                          q.bloque === 'TEORIA' && resolvedNum === 0
+                            ? 'text-amber-300'
+                            : 'text-sky-400'
+                        }`}
+                      >
+                        {q.bloque === 'TEORIA'
+                          ? resolvedNum >= 1
+                            ? `T${resolvedNum} · Bloque ${boeBlock ?? 'A'}`
+                            : 'Sin clasificar (0)'
                           : q.bloque}
+                        {q.topicLocked && (
+                          <span
+                            data-testid="bank-topic-locked-badge"
+                            title="Tema fijado manualmente (las auditorías respetan esta elección)"
+                            className="inline-flex items-center text-emerald-400"
+                          >
+                            <Lock className="w-3 h-3" aria-hidden="true" />
+                          </span>
+                        )}
                       </span>
+                      {viewFilter !== 'excluded' && (
+                        isQuickTopicOpen ? (
+                          <span className="inline-flex items-center gap-1">
+                            <select
+                              data-testid="bank-inline-topic-select"
+                              aria-label="Seleccionar tema exacto"
+                              disabled={isQuickTopicSaving}
+                              value={currentQuickVal}
+                              onChange={(e) => void handleQuickTopicSelect(q, e.target.value)}
+                              className="min-h-[26px] max-w-[240px] rounded-md bg-[#090e17] border border-sky-400 px-1.5 text-[11px] font-semibold text-white outline-none"
+                            >
+                              <option value="0">0 · {UNCLASSIFIED_TOPIC_NAME}</option>
+                              {(['A', 'B', 'C'] as StudyBlockId[]).map((blk) => (
+                                <optgroup
+                                  key={blk}
+                                  label={`Bloque ${blk} · ${BLOQUE_INFO[blk].name}`}
+                                >
+                                  {TEMARIO.filter((t) => t.bloque === blk).map((t) => (
+                                    <option key={t.num} value={String(t.num)}>
+                                      T{t.num} · {t.titulo}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ))}
+                              <optgroup label="Otros bloques">
+                                <option value="INGLES">Inglés</option>
+                                <option value="PSICOTECNICOS">Psicotécnicos</option>
+                              </optgroup>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => setQuickTopicQuestionId(null)}
+                              className="px-1.5 py-0.5 rounded bg-[#172234] text-slate-300 hover:text-white text-[10px] font-semibold cursor-pointer"
+                            >
+                              Cerrar
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="bank-change-topic-btn"
+                            onClick={() => setQuickTopicQuestionId(q.id)}
+                            title="Cambiar tema en 1 toque y fijarlo manualmente"
+                            className="px-2 py-0.5 rounded-md bg-sky-500/10 border border-sky-400/35 hover:bg-sky-500/20 text-sky-300 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <FolderInput className="w-3 h-3" aria-hidden="true" />
+                            Cambiar tema
+                          </button>
+                        )
+                      )}
                       <span className="text-slate-500">·</span>
                       <span className="text-slate-400">{q.fuente || q.origen}</span>
                       {!q.permitirBarajado && (
@@ -1210,6 +1371,15 @@ export const StudyBankView: React.FC<StudyBankViewProps> = ({
           </div>
         )}
       </section>
+
+      {showTopicAuditModal && (
+        <StudyTopicAuditModal
+          allQuestions={allQuestions}
+          onBatchUpdateQuestions={onBatchUpdateQuestions}
+          onClose={() => setShowTopicAuditModal(false)}
+          onToast={onToast}
+        />
+      )}
 
       {showReauditModal && (
         <StudyBankReauditModal

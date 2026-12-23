@@ -162,3 +162,75 @@ export function dataUrlToJpegFile(dataUrl: string, fileName: string): File | nul
     return null;
   }
 }
+
+export const A9_OCR_MAX_SIDE_PX = 1400;
+export const A9_OCR_JPEG_QUALITY = 0.8;
+export const A9_STORAGE_MAX_SIDE_PX = 1000;
+export const A9_STORAGE_JPEG_QUALITY = 0.62;
+
+export interface CompressedAnswerSheetA9 {
+  ocrBase64: string;
+  ocrMimeType: 'image/jpeg';
+  storageDataUrl: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  fileName: string;
+}
+
+/**
+ * Dual client-side compressor for official CNP Hoja A9 photos (0 €):
+ * - OCR version: max 1400px longest side, JPEG quality 0.80 (sharp for Gemini multimodal vision)
+ * - Storage version: max 1000px longest side, JPEG quality 0.62 (~70-110 KB for Firestore)
+ */
+export async function compressAnswerSheetA9Dual(file: File): Promise<CompressedAnswerSheetA9> {
+  const rawDataUrl = await readFileAsDataUrl(file);
+  const img = await loadImageElement(rawDataUrl);
+  const srcW = img.naturalWidth || img.width;
+  const srcH = img.naturalHeight || img.height;
+
+  // 1. OCR canvas (higher resolution for small A/B/C and ANULAR boxes)
+  const ocrSize = computeResizedDimensions(srcW, srcH, A9_OCR_MAX_SIDE_PX);
+  const ocrCanvas = document.createElement('canvas');
+  ocrCanvas.width = ocrSize.width;
+  ocrCanvas.height = ocrSize.height;
+  const ocrCtx = ocrCanvas.getContext('2d');
+  if (!ocrCtx) {
+    throw new Error('No se pudo inicializar el compresor de imágenes del navegador.');
+  }
+  ocrCtx.fillStyle = '#ffffff';
+  ocrCtx.fillRect(0, 0, ocrSize.width, ocrSize.height);
+  ocrCtx.drawImage(img, 0, 0, ocrSize.width, ocrSize.height);
+  const ocrDataUrl = ocrCanvas.toDataURL('image/jpeg', A9_OCR_JPEG_QUALITY);
+  const ocrBase64 = ocrDataUrl.includes(',') ? ocrDataUrl.split(',')[1] : ocrDataUrl;
+
+  // 2. Storage canvas (compact ~70-110 KB JPEG for Firestore document storage)
+  const storageSize = computeResizedDimensions(srcW, srcH, A9_STORAGE_MAX_SIDE_PX);
+  const storageCanvas = document.createElement('canvas');
+  storageCanvas.width = storageSize.width;
+  storageCanvas.height = storageSize.height;
+  const storageCtx = storageCanvas.getContext('2d');
+  if (!storageCtx) {
+    throw new Error('No se pudo inicializar el compresor de imágenes del navegador.');
+  }
+  storageCtx.fillStyle = '#ffffff';
+  storageCtx.fillRect(0, 0, storageSize.width, storageSize.height);
+  storageCtx.drawImage(img, 0, 0, storageSize.width, storageSize.height);
+
+  let storageDataUrl = storageCanvas.toDataURL('image/jpeg', A9_STORAGE_JPEG_QUALITY);
+  if (storageDataUrl.length > 220_000) {
+    storageDataUrl = storageCanvas.toDataURL('image/jpeg', 0.5);
+  }
+
+  const baseName = file.name.replace(/\.[^.]+$/, '') || 'hoja_a9_cnp';
+  return {
+    ocrBase64,
+    ocrMimeType: 'image/jpeg',
+    storageDataUrl,
+    width: storageSize.width,
+    height: storageSize.height,
+    sizeBytes: estimateBase64Bytes(storageDataUrl),
+    fileName: `${baseName}.jpg`,
+  };
+}
+

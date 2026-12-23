@@ -22,8 +22,18 @@ import {
   reportFirestoreError,
 } from '../lib/firebase';
 import type { WeeklyScheduleData } from '../types/schedule';
-import type { StudyHistoryRecord } from '../types/study';
+import type { BlockStatEntry, StudyBlockId, StudyHistoryRecord } from '../types/study';
 import type { PaperSimulacroPack } from '../utils/paperSimulacroBuilder';
+import type { CoachExamReviewDoc } from '../utils/examReviewSnapshot';
+import {
+  buildPaperSimulacroExamReviewDoc,
+  gradeA9AgainstSimulacro,
+  sanitizeA9StoredDetails,
+  type AnswerChoice,
+  type BlankQuestionDetail,
+  type FailedQuestionDetail,
+  type TopicErrorSummary,
+} from '../utils/answerSheetA9';
 import { getTodayISO } from '../utils/trainingMath';
 import {
   buildOfficialPdfSimulacroRecordFromPack,
@@ -34,6 +44,7 @@ import {
   generateSecureReportId,
   loadLocalOfficialSimulacros,
   MAX_SIMULACRO_REPORT_PHOTOS,
+  reconstructPaperSimulacroPack,
   resolveTodayCorrectionTime,
   sanitizeSimulacroCoachPrefs,
   saveLocalOfficialSimulacros,
@@ -109,6 +120,27 @@ function parseRemoteSimulacroDoc(
     ...(typeof data.sentToCoachAt === 'string' ? { sentToCoachAt: data.sentToCoachAt } : {}),
     ...(typeof data.reportId === 'string' ? { reportId: data.reportId } : {}),
     ...(typeof data.historyRecordId === 'string' ? { historyRecordId: data.historyRecordId } : {}),
+    ...(() => {
+      const a9 = sanitizeA9StoredDetails({
+        answerSheetImage:
+          typeof data.answerSheetImage === 'string' ? data.answerSheetImage : undefined,
+        failedQuestions: Array.isArray(data.failedQuestions)
+          ? (data.failedQuestions as FailedQuestionDetail[])
+          : undefined,
+        blankQuestions: Array.isArray(data.blankQuestions)
+          ? (data.blankQuestions as BlankQuestionDetail[])
+          : undefined,
+        errorsByTopic: Array.isArray(data.errorsByTopic)
+          ? (data.errorsByTopic as TopicErrorSummary[])
+          : undefined,
+      });
+      return {
+        ...(a9.answerSheetImage ? { answerSheetImage: a9.answerSheetImage } : {}),
+        ...(a9.failedQuestions.length > 0 ? { failedQuestions: a9.failedQuestions } : {}),
+        ...(a9.blankQuestions.length > 0 ? { blankQuestions: a9.blankQuestions } : {}),
+        ...(a9.errorsByTopic.length > 0 ? { errorsByTopic: a9.errorsByTopic } : {}),
+      };
+    })(),
   };
 }
 
@@ -138,6 +170,13 @@ export interface SaveSimulacroCorrectionInput {
   notes: string;
   photos: string[];
   markSentToCoach: boolean;
+  // Hoja A9 OCR / manual verification grid fields
+  answerSheetImage?: string;
+  failedQuestions?: FailedQuestionDetail[];
+  blankQuestions?: BlankQuestionDetail[];
+  errorsByTopic?: TopicErrorSummary[];
+  blockStats?: Record<StudyBlockId, BlockStatEntry>;
+  gradedAnswers?: AnswerChoice[];
 }
 
 export interface SaveSimulacroCorrectionResult {
@@ -152,6 +191,7 @@ export interface UseOfficialPdfSimulacrosParams {
   user: User | null;
   authReady: boolean;
   athleteName: string;
+  shareCode?: string;
   weeklySchedule: WeeklyScheduleData | null;
   prefs: SimulacroCoachPrefs | undefined;
   onUpdatePrefs: (patch: Partial<SimulacroCoachPrefs>) => void;
@@ -166,18 +206,21 @@ export interface UseOfficialPdfSimulacrosParams {
     correctIds: string[];
   }) => Promise<void> | void;
   onSyncCoachSnapshot?: () => Promise<unknown> | void;
+  onPublishExamReview?: (reviewDoc: CoachExamReviewDoc) => Promise<void> | void;
 }
 
 export function useOfficialPdfSimulacros({
   user,
   authReady,
   athleteName,
+  shareCode,
   weeklySchedule,
   prefs,
   onUpdatePrefs,
   onRecordHistory,
   onUpdateHistory,
   onSyncCoachSnapshot,
+  onPublishExamReview,
 }: UseOfficialPdfSimulacrosParams) {
   const cleanPrefs = useMemo(
     () => sanitizeSimulacroCoachPrefs(prefs ?? DEFAULT_SIMULACRO_COACH_PREFS),
@@ -190,6 +233,7 @@ export function useOfficialPdfSimulacros({
   const [loading, setLoading] = useState(false);
   const [correctionModalOpen, setCorrectionModalOpen] = useState(false);
   const [correctionModalTargetId, setCorrectionModalTargetId] = useState<string | null>(null);
+  const [correctionModalStartA9, setCorrectionModalStartA9] = useState(false);
   const [notificationPermission, setNotificationPermission] = useState<
     NotificationPermission | 'unsupported'
   >(() => {
@@ -309,6 +353,16 @@ export function useOfficialPdfSimulacros({
       if (typeof rec.historyRecordId === 'string' && rec.historyRecordId) {
         payload.historyRecordId = rec.historyRecordId.slice(0, 128);
       }
+      const a9 = sanitizeA9StoredDetails({
+        answerSheetImage: rec.answerSheetImage,
+        failedQuestions: rec.failedQuestions,
+        blankQuestions: rec.blankQuestions,
+        errorsByTopic: rec.errorsByTopic,
+      });
+      if (a9.answerSheetImage) payload.answerSheetImage = a9.answerSheetImage;
+      if (a9.failedQuestions.length > 0) payload.failedQuestions = a9.failedQuestions;
+      if (a9.blankQuestions.length > 0) payload.blankQuestions = a9.blankQuestions;
+      if (a9.errorsByTopic.length > 0) payload.errorsByTopic = a9.errorsByTopic;
       return payload;
     },
     []
@@ -477,6 +531,13 @@ export function useOfficialPdfSimulacros({
           : generateSecureReportId();
       const hadExistingReport = Boolean(targetRecord?.reportId && targetRecord.reportId === reportId);
 
+      const a9Clean = sanitizeA9StoredDetails({
+        answerSheetImage: input.answerSheetImage,
+        failedQuestions: input.failedQuestions,
+        blankQuestions: input.blankQuestions,
+        errorsByTopic: input.errorsByTopic,
+      });
+
       const report: CoachSimulacroReportDoc = {
         reportId,
         ownerId: user?.uid || 'local_preview',
@@ -491,6 +552,10 @@ export function useOfficialPdfSimulacros({
         nota: check.nota,
         notes: cleanNotes,
         photos: cleanPhotos,
+        ...(a9Clean.answerSheetImage ? { answerSheetImage: a9Clean.answerSheetImage } : {}),
+        ...(a9Clean.failedQuestions.length > 0 ? { failedQuestions: a9Clean.failedQuestions } : {}),
+        ...(a9Clean.blankQuestions.length > 0 ? { blankQuestions: a9Clean.blankQuestions } : {}),
+        ...(a9Clean.errorsByTopic.length > 0 ? { errorsByTopic: a9Clean.errorsByTopic } : {}),
       };
 
       // Always mirror locally so ?report=<id> works offline / in preview too
@@ -500,6 +565,12 @@ export function useOfficialPdfSimulacros({
       if (user && !isFirestoreQuotaPaused()) {
         const reportPath = `coachSimulacroReports/${reportId}`;
         const reportRef = doc(db, 'coachSimulacroReports', reportId);
+        const optionalReportFields: Record<string, unknown> = {};
+        if (a9Clean.answerSheetImage) optionalReportFields.answerSheetImage = a9Clean.answerSheetImage;
+        if (a9Clean.failedQuestions.length > 0) optionalReportFields.failedQuestions = a9Clean.failedQuestions;
+        if (a9Clean.blankQuestions.length > 0) optionalReportFields.blankQuestions = a9Clean.blankQuestions;
+        if (a9Clean.errorsByTopic.length > 0) optionalReportFields.errorsByTopic = a9Clean.errorsByTopic;
+
         const createReportPayload = {
           reportId: report.reportId,
           ownerId: user.uid,
@@ -514,6 +585,7 @@ export function useOfficialPdfSimulacros({
           nota: report.nota,
           notes: report.notes,
           photos: report.photos,
+          ...optionalReportFields,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
@@ -529,6 +601,7 @@ export function useOfficialPdfSimulacros({
           nota: report.nota,
           notes: report.notes,
           photos: report.photos,
+          ...optionalReportFields,
           updatedAt: serverTimestamp(),
         };
 
@@ -559,6 +632,8 @@ export function useOfficialPdfSimulacros({
         fallos: check.fallos,
         blancas: check.blancas,
         nota: check.nota,
+        reportId,
+        blockStats: input.blockStats,
       });
 
       if (targetRecord?.historyRecordId) {
@@ -573,6 +648,28 @@ export function useOfficialPdfSimulacros({
           wrongIds: [],
           correctIds: [],
         });
+      }
+
+      // Publish full question-by-question review (with Hoja A9 image & topic breakdown) to Vista Preparador (?coach=)
+      if (targetRecord && Array.isArray(input.gradedAnswers) && onPublishExamReview) {
+        const pack = reconstructPaperSimulacroPack(targetRecord, athleteName);
+        if (pack) {
+          const summary = gradeA9AgainstSimulacro(input.gradedAnswers, pack);
+          const reviewDoc = buildPaperSimulacroExamReviewDoc({
+            examId: historyRecord.id,
+            ownerId: user?.uid || 'local_preview',
+            shareCode: shareCode || '',
+            date: nowIso,
+            label: historyRecord.label,
+            pack,
+            answers: input.gradedAnswers,
+            summary,
+            answerSheetImage: a9Clean.answerSheetImage,
+            reportId,
+            notes: cleanNotes,
+          });
+          await onPublishExamReview(reviewDoc);
+        }
       }
 
       // Update OfficialPdfSimulacroRecord status -> 'corregido'
@@ -591,6 +688,10 @@ export function useOfficialPdfSimulacros({
           reportId,
           historyRecordId: historyRecord.id,
           updatedAt: nowIso,
+          ...(a9Clean.answerSheetImage ? { answerSheetImage: a9Clean.answerSheetImage } : {}),
+          ...(a9Clean.failedQuestions.length > 0 ? { failedQuestions: a9Clean.failedQuestions } : {}),
+          ...(a9Clean.blankQuestions.length > 0 ? { blankQuestions: a9Clean.blankQuestions } : {}),
+          ...(a9Clean.errorsByTopic.length > 0 ? { errorsByTopic: a9Clean.errorsByTopic } : {}),
         };
 
         updateList((prev) =>
@@ -614,6 +715,18 @@ export function useOfficialPdfSimulacros({
           };
           if (updatedSimulacro.sentToCoachAt) {
             updateFields.sentToCoachAt = updatedSimulacro.sentToCoachAt.slice(0, 40);
+          }
+          if (a9Clean.answerSheetImage) {
+            updateFields.answerSheetImage = a9Clean.answerSheetImage;
+          }
+          if (a9Clean.failedQuestions.length > 0) {
+            updateFields.failedQuestions = a9Clean.failedQuestions;
+          }
+          if (a9Clean.blankQuestions.length > 0) {
+            updateFields.blankQuestions = a9Clean.blankQuestions;
+          }
+          if (a9Clean.errorsByTopic.length > 0) {
+            updateFields.errorsByTopic = a9Clean.errorsByTopic;
           }
 
           try {
@@ -647,6 +760,7 @@ export function useOfficialPdfSimulacros({
         blancas: check.blancas,
         nota: check.nota,
         notes: cleanNotes,
+        errorsByTopic: a9Clean.errorsByTopic,
         reportUrl,
       });
 
@@ -661,9 +775,11 @@ export function useOfficialPdfSimulacros({
     [
       user,
       athleteName,
+      shareCode,
       onRecordHistory,
       onUpdateHistory,
       onSyncCoachSnapshot,
+      onPublishExamReview,
       updateList,
       buildFirestoreCreatePayload,
     ]
@@ -685,13 +801,18 @@ export function useOfficialPdfSimulacros({
     [simulacros]
   );
 
-  const openCorrectionModal = useCallback((simId?: string | null) => {
-    setCorrectionModalTargetId(simId ?? null);
-    setCorrectionModalOpen(true);
-  }, []);
+  const openCorrectionModal = useCallback(
+    (simId?: string | null, options?: { startWithA9?: boolean }) => {
+      setCorrectionModalTargetId(simId ?? null);
+      setCorrectionModalStartA9(Boolean(options?.startWithA9));
+      setCorrectionModalOpen(true);
+    },
+    []
+  );
 
   const closeCorrectionModal = useCallback((dismissForToday = false) => {
     setCorrectionModalOpen(false);
+    setCorrectionModalStartA9(false);
     if (dismissForToday) {
       writeLocalDateFlag(SIMULACRO_ALARM_DISMISSED_KEY, getTodayISO());
     }
@@ -802,6 +923,7 @@ export function useOfficialPdfSimulacros({
     notificationPermission,
     correctionModalOpen,
     correctionModalTargetId,
+    correctionModalStartA9,
     openCorrectionModal,
     closeCorrectionModal,
     requestCorrectionAlarmToggle,

@@ -3,15 +3,20 @@ import {
   AlertCircle,
   BarChart3,
   CheckCircle2,
+  ClipboardCheck,
   Clock,
+  FileWarning,
   HelpCircle,
   Info,
   Loader2,
   MinusCircle,
   RefreshCw,
+  ScanLine,
   Search,
   X,
   XCircle,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type { CoachSnapshotTest } from '../hooks/useCoachSync';
 import {
@@ -21,8 +26,10 @@ import {
   getExamReviewItemStatus,
   type CoachExamReviewDoc,
   type CoachExamReviewLoadState,
+  type CoachExamReviewTopicError,
   type ExamReviewFilter,
 } from '../utils/examReviewSnapshot';
+import { formatTopicShortLabel } from '../utils/answerSheetA9';
 import { formatClock } from '../utils/trainingMath';
 
 interface CoachExamReviewModalProps {
@@ -55,26 +62,65 @@ export const CoachExamReviewModal: React.FC<CoachExamReviewModalProps> = ({
 }) => {
   const [filter, setFilter] = useState<ExamReviewFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [a9LightboxOpen, setA9LightboxOpen] = useState(false);
+  const [a9LightboxZoomed, setA9LightboxZoomed] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setFilter('all');
     setSearchQuery('');
+    setA9LightboxOpen(false);
+    setA9LightboxZoomed(false);
   }, [open, summaryTest?.id, summaryTest?.date]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (a9LightboxOpen) {
+          setA9LightboxOpen(false);
+          setA9LightboxZoomed(false);
+        } else {
+          onClose();
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, a9LightboxOpen]);
 
   const counts = useMemo(
     () => (reviewDoc ? computeExamReviewCounts(reviewDoc.items) : null),
     [reviewDoc]
   );
+
+  const derivedErrorsByTopic = useMemo<CoachExamReviewTopicError[]>(() => {
+    if (!reviewDoc) return [];
+    if (Array.isArray(reviewDoc.errorsByTopic) && reviewDoc.errorsByTopic.length > 0) {
+      return [...reviewDoc.errorsByTopic].sort((a, b) => b.count - a.count);
+    }
+    const map = new Map<number | 'none', CoachExamReviewTopicError>();
+    for (const item of reviewDoc.items) {
+      if (getExamReviewItemStatus(item) !== 'wrong') continue;
+      const key: number | 'none' = item.tema ?? 'none';
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+        existing.questionNumbers.push(item.n);
+      } else {
+        map.set(key, {
+          tema: item.tema,
+          label: formatTopicShortLabel(item.tema),
+          count: 1,
+          questionNumbers: [item.n],
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return (a.tema ?? 999) - (b.tema ?? 999);
+    });
+  }, [reviewDoc]);
 
   const summaryMetrics = useMemo(() => {
     if (!summaryTest) return null;
@@ -472,6 +518,82 @@ export const CoachExamReviewModal: React.FC<CoachExamReviewModalProps> = ({
             </div>
           )}
 
+          {/* Hoja A9 Photo + Top Failed Topics + Notes (when available on reviewDoc) */}
+          {!loading && reviewDoc && (reviewDoc.answerSheetImage || derivedErrorsByTopic.length > 0 || reviewDoc.notes) && (
+            <div className="space-y-3">
+              {reviewDoc.answerSheetImage && (
+                <div
+                  data-testid="coach-modal-hoja-a9-block"
+                  className="rounded-xl bg-[#111927] border border-sky-500/35 p-3.5 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-300">
+                      <ScanLine className="w-3.5 h-3.5 shrink-0" />
+                      Foto de la Hoja A9 entregada
+                    </span>
+                    <span className="text-[11px] text-slate-400">Toca para ampliar</span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="coach-modal-hoja-a9-thumb"
+                    onClick={() => {
+                      setA9LightboxOpen(true);
+                      setA9LightboxZoomed(false);
+                    }}
+                    className="group relative inline-block overflow-hidden rounded-lg border border-[#2a3c58] bg-[#090e17] hover:border-sky-400 transition-colors cursor-pointer"
+                  >
+                    <img
+                      src={reviewDoc.answerSheetImage}
+                      alt="Foto de la Hoja A9 entregada"
+                      className="max-h-48 w-auto object-contain"
+                    />
+                    <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md bg-black/80 px-2 py-1 text-[11px] font-semibold text-white">
+                      <ZoomIn className="w-3 h-3 text-sky-400" />
+                      Ampliar
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {derivedErrorsByTopic.length > 0 && (
+                <div
+                  data-testid="coach-modal-errors-by-topic"
+                  className="rounded-xl bg-[#111927] border border-[#223047] p-3.5 space-y-2"
+                >
+                  <div className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-300">
+                    <FileWarning className="w-3.5 h-3.5 shrink-0" />
+                    Temas con más fallos
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {derivedErrorsByTopic.map((topic) => (
+                      <span
+                        key={String(topic.tema ?? 'none')}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px]"
+                      >
+                        <span className="font-semibold text-rose-100">{topic.label}</span>
+                        <span className="font-mono-num font-bold text-rose-300">
+                          {topic.count} {topic.count === 1 ? 'fallo' : 'fallos'}
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {reviewDoc.notes && (
+                <div className="rounded-xl bg-[#111927] border border-[#223047] p-3.5 space-y-1">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-300">
+                    <ClipboardCheck className="w-3.5 h-3.5 shrink-0" />
+                    Observaciones del opositor
+                  </div>
+                  <p className="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap">
+                    {reviewDoc.notes}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
           {!loading && reviewDoc && visibleItems.length === 0 && (
             <div className="rounded-xl border border-dashed border-[#223047] py-10 px-4 text-center text-sm text-slate-400">
               No hay preguntas que coincidan con este filtro.
@@ -595,6 +717,65 @@ export const CoachExamReviewModal: React.FC<CoachExamReviewModalProps> = ({
             })}
         </div>
       </div>
+
+      {/* Fullscreen Lightbox for Hoja A9 */}
+      {a9LightboxOpen && reviewDoc?.answerSheetImage && (
+        <div
+          className="fixed inset-0 z-[60] flex flex-col bg-black/95 p-3 sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Hoja A9 ampliada"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setA9LightboxOpen(false);
+              setA9LightboxZoomed(false);
+            }
+          }}
+        >
+          <div className="mb-3 flex items-center justify-between gap-3">
+            <span className="text-xs font-semibold text-slate-200">
+              Foto de la Hoja A9 entregada · {title}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setA9LightboxZoomed((z) => !z)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-slate-500 cursor-pointer"
+              >
+                {a9LightboxZoomed ? (
+                  <ZoomOut className="h-3.5 w-3.5" />
+                ) : (
+                  <ZoomIn className="h-3.5 w-3.5" />
+                )}
+                {a9LightboxZoomed ? 'Ajustar' : 'Ampliar 2x'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setA9LightboxOpen(false);
+                  setA9LightboxZoomed(false);
+                }}
+                aria-label="Cerrar Hoja A9"
+                className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+          <div className="flex flex-1 items-center justify-center overflow-auto">
+            <img
+              src={reviewDoc.answerSheetImage}
+              alt="Hoja A9 ampliada"
+              onClick={() => setA9LightboxZoomed((z) => !z)}
+              className={`rounded-lg transition-transform duration-200 cursor-zoom-in ${
+                a9LightboxZoomed
+                  ? 'max-h-none w-auto scale-125 sm:scale-150 cursor-zoom-out'
+                  : 'max-h-[82vh] max-w-full object-contain'
+              }`}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

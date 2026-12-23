@@ -347,40 +347,128 @@ export function computePageAnchoredScrollPosition(params: {
 }
 
 /**
+ * Contact footprint thresholds for automatic palm rejection on tablets (Honor Pad 9 / Chrome Android):
+ * - TouchEvent: single contact with radiusX > 20px or radiusY > 20px is treated as a palm/edge rest.
+ * - PointerEvent: contact width > 34px or height > 34px is treated as a palm/wrist rest.
+ */
+export const PALM_TOUCH_RADIUS_THRESHOLD_PX = 20;
+export const PALM_POINTER_DIMENSION_THRESHOLD_PX = 34;
+
+/**
  * Detects large-area palm/wrist contact footprints reported by tablet digitizers
- * (Android Chrome / Honor Pad / iPadOS) so resting hands never drag the PDF page.
+ * on PointerEvent (width/height > 34px by default).
+ */
+export function isPalmPointerContact(
+  contactWidth?: number,
+  contactHeight?: number,
+  thresholdPx = PALM_POINTER_DIMENSION_THRESHOLD_PX
+): boolean {
+  const w = typeof contactWidth === 'number' && Number.isFinite(contactWidth) ? contactWidth : 0;
+  const h = typeof contactHeight === 'number' && Number.isFinite(contactHeight) ? contactHeight : 0;
+  return w > thresholdPx || h > thresholdPx;
+}
+
+/**
+ * Detects large-area palm/edge contact footprints reported on TouchEvent
+ * (radiusX > 20px or radiusY > 20px).
+ */
+export function isPalmTouchContact(
+  touch?: { radiusX?: number; radiusY?: number } | null,
+  radiusThresholdPx = PALM_TOUCH_RADIUS_THRESHOLD_PX
+): boolean {
+  if (!touch) return false;
+  const rx = typeof touch.radiusX === 'number' && Number.isFinite(touch.radiusX) ? touch.radiusX : 0;
+  const ry = typeof touch.radiusY === 'number' && Number.isFinite(touch.radiusY) ? touch.radiusY : 0;
+  return rx > radiusThresholdPx || ry > radiusThresholdPx;
+}
+
+/**
+ * Legacy-compatible palm contact check (defaults to PointerEvent 34px threshold).
  */
 export function isLikelyPalmContact(
   contactWidth?: number,
   contactHeight?: number,
-  thresholdPx = 28
+  thresholdPx = PALM_POINTER_DIMENSION_THRESHOLD_PX
 ): boolean {
-  const w = typeof contactWidth === 'number' && Number.isFinite(contactWidth) ? contactWidth : 0;
-  const h = typeof contactHeight === 'number' && Number.isFinite(contactHeight) ? contactHeight : 0;
-  return w >= thresholdPx || h >= thresholdPx;
+  return isPalmPointerContact(contactWidth, contactHeight, thresholdPx);
+}
+
+/**
+ * Decides whether a native `touchstart` / `touchmove` event must call `preventDefault()`
+ * for hardware-grade palm rejection:
+ * 1. Always blocks while the stylus is hovering, touching, or within its 700ms inter-letter cooldown.
+ * 2. Always blocks a single touch contact with a palm/edge footprint (`radiusX > 20 || radiusY > 20`).
+ * 3. Allows normal single-finger scroll and two-finger pinch-zoom once pen lock and cooldown expire.
+ */
+export function shouldBlockTouchForPalmRejection(params: {
+  penLocked: boolean;
+  nowMs: number;
+  cooldownUntilMs: number;
+  touches: ReadonlyArray<{ radiusX?: number; radiusY?: number }>;
+  radiusThresholdPx?: number;
+}): boolean {
+  const {
+    penLocked,
+    nowMs,
+    cooldownUntilMs,
+    touches,
+    radiusThresholdPx = PALM_TOUCH_RADIUS_THRESHOLD_PX,
+  } = params;
+
+  if (penLocked) return true;
+  if (Number.isFinite(cooldownUntilMs) && nowMs < cooldownUntilMs) return true;
+
+  if (touches.length === 1 && isPalmTouchContact(touches[0], radiusThresholdPx)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Computes the fit-to-width base CSS width of a PDF page so it fills nearly 100%
+ * of the available viewer container width (accounting only for tiny horizontal padding).
+ */
+export function computeFitToWidthPageWidth(
+  containerWidth: number,
+  horizontalPaddingTotal = 8,
+  maxPageWidth?: number
+): number {
+  const safeContainer =
+    typeof containerWidth === 'number' && Number.isFinite(containerWidth) && containerWidth > 0
+      ? containerWidth
+      : 760;
+  const available = Math.max(240, Math.floor(safeContainer - Math.max(0, horizontalPaddingTotal)));
+  if (typeof maxPageWidth === 'number' && Number.isFinite(maxPageWidth) && maxPageWidth >= 240) {
+    return Math.min(available, Math.floor(maxPageWidth));
+  }
+  return available;
 }
 
 export interface PalmRejectionTracker {
   onPenDown: (penId: number, nowMs?: number) => void;
   onPenUp: (penId: number, nowMs?: number) => void;
+  onPenLeave: (nowMs?: number) => void;
   onPenHover: (nowMs?: number) => void;
   onTouchDown: (touchId: number, nowMs?: number) => boolean;
   onTouchUp: (touchId: number) => void;
   isPenActive: () => boolean;
   isInPenCooldown: (nowMs?: number) => boolean;
+  getCooldownUntilMs: () => number;
   isTouchAllowedForNavigation: (touchId: number, nowMs?: number) => boolean;
   reset: () => void;
 }
 
-export const DEFAULT_POST_PEN_COOLDOWN_MS = 450;
+export const DEFAULT_POST_PEN_COOLDOWN_MS = 700;
 
 /**
  * Hardware-grade palm rejection state machine:
- * - While a stylus (`pen`) is down, ALL existing and new `touch` pointers are marked as palms
+ * - While a stylus (`pen`) is down or hovering, ALL existing and new `touch` pointers are marked as palms
  *   and blocked from scrolling/zooming until they physically lift.
- * - Stylus proximity/hover (`onPenHover`) and recent stylus lift (`onPenUp`) maintain a short
- *   post-pen cooldown (default 450ms) so resting palms shifting between letters NEVER scroll the page.
- * - Once the cooldown elapses, any fresh finger touch immediately navigates or pinch-zooms smoothly.
+ * - Stylus proximity/hover (`onPenHover`) and stylus lift/leave (`onPenUp` / `onPenLeave`) maintain a
+ *   700ms post-pen cooldown so resting palms shifting between letters/words NEVER scroll or zoom the PDF.
+ * - Once the 700ms cooldown elapses with no stylus activity, any fresh finger touch immediately navigates
+ *   or pinch-zooms smoothly.
  */
 export function createPalmRejectionTracker(options?: {
   postPenCooldownMs?: number;
@@ -392,19 +480,25 @@ export function createPalmRejectionTracker(options?: {
 
   let activePenId: number | null = null;
   let lastPenActivityMs = -Infinity;
+  let cooldownUntilMs = -Infinity;
   const activeTouchIds = new Set<number>();
   const ignoredPalmIds = new Set<number>();
 
   const getNow = (nowMs?: number) =>
     typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
 
+  const extendCooldown = (now: number) => {
+    lastPenActivityMs = now;
+    cooldownUntilMs = now + cooldownMs;
+  };
+
   const isCooldownActive = (now: number) =>
-    cooldownMs > 0 && lastPenActivityMs > -Infinity && now - lastPenActivityMs < cooldownMs;
+    cooldownMs > 0 && lastPenActivityMs > -Infinity && now < cooldownUntilMs;
 
   return {
     onPenDown(penId: number, nowMs?: number) {
       activePenId = penId;
-      lastPenActivityMs = getNow(nowMs);
+      extendCooldown(getNow(nowMs));
       for (const tid of activeTouchIds) {
         ignoredPalmIds.add(tid);
       }
@@ -412,14 +506,19 @@ export function createPalmRejectionTracker(options?: {
     },
 
     onPenUp(penId: number, nowMs?: number) {
-      lastPenActivityMs = getNow(nowMs);
+      extendCooldown(getNow(nowMs));
       if (activePenId === penId) {
         activePenId = null;
       }
     },
 
+    onPenLeave(nowMs?: number) {
+      extendCooldown(getNow(nowMs));
+      activePenId = null;
+    },
+
     onPenHover(nowMs?: number) {
-      lastPenActivityMs = getNow(nowMs);
+      extendCooldown(getNow(nowMs));
       for (const tid of activeTouchIds) {
         ignoredPalmIds.add(tid);
       }
@@ -450,6 +549,10 @@ export function createPalmRejectionTracker(options?: {
       return activePenId !== null || isCooldownActive(getNow(nowMs));
     },
 
+    getCooldownUntilMs(): number {
+      return cooldownUntilMs;
+    },
+
     isTouchAllowedForNavigation(touchId: number, nowMs?: number): boolean {
       const now = getNow(nowMs);
       return activePenId === null && !isCooldownActive(now) && !ignoredPalmIds.has(touchId);
@@ -458,6 +561,7 @@ export function createPalmRejectionTracker(options?: {
     reset() {
       activePenId = null;
       lastPenActivityMs = -Infinity;
+      cooldownUntilMs = -Infinity;
       activeTouchIds.clear();
       ignoredPalmIds.clear();
     },

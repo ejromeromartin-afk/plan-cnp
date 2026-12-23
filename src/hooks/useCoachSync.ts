@@ -73,6 +73,7 @@ export interface CoachSnapshotTest {
   total: number;
   examType: StudyExamType;
   hasFullReview?: boolean;
+  reportId?: string;
   blockStats?: Partial<Record<'A' | 'B' | 'C', CoachSnapshotTestBlockStat>>;
 }
 
@@ -208,7 +209,8 @@ function selectBalancedCoachTests(
       timeSpent: t.timeSpent ?? 0,
       total: t.total,
       examType: classifyStudyExamType(t),
-      hasFullReview: hasLocalExamReview(safeId) || Boolean(uploadedIds?.has(safeId)),
+      hasFullReview: hasLocalExamReview(safeId) || Boolean(uploadedIds?.has(safeId)) || Boolean(t.reportId),
+      ...(t.reportId ? { reportId: String(t.reportId).slice(0, 64) } : {}),
       ...(safeBlocks ? { blockStats: safeBlocks } : {}),
     };
   });
@@ -452,13 +454,13 @@ export function useCoachSync(params: UseCoachSyncParams) {
   );
 
   const uploadExamReviewDoc = useCallback(
-    async (reviewDoc: CoachExamReviewDoc): Promise<boolean> => {
+    async (reviewDoc: CoachExamReviewDoc, options?: { forceOverwrite?: boolean }): Promise<boolean> => {
       const uid = latestPayloadRef.current.userId;
       const activeShareCode = latestPayloadRef.current.payload.shareCode;
       if (!uid || isFirestoreQuotaPaused()) return false;
 
       const uploadedIds = loadUploadedReviewIds(uid, activeShareCode);
-      if (uploadedIds.has(reviewDoc.examId)) return true;
+      if (!options?.forceOverwrite && uploadedIds.has(reviewDoc.examId)) return true;
 
       // Guarantee parent coachSnapshots/{shareCode} exists in Firestore before subcollection write
       const cloudKey = `${uid}_${activeShareCode}`;
@@ -518,6 +520,30 @@ export function useCoachSync(params: UseCoachSyncParams) {
         const uploaded = await uploadExamReviewDoc(reviewDoc);
         if (uploaded) {
           // Ensure parent coachSnapshots/{shareCode} immediately reflects hasFullReview: true
+          window.setTimeout(() => {
+            void executePublish({ force: false, interactive: false });
+          }, 150);
+        }
+      }
+    },
+    [executePublish, uploadExamReviewDoc]
+  );
+
+  const publishCustomExamReview = useCallback(
+    async (reviewDoc: CoachExamReviewDoc): Promise<void> => {
+      const activeShareCode = latestPayloadRef.current.payload.shareCode;
+      const uid = latestPayloadRef.current.userId || 'local_preview';
+      const normalized: CoachExamReviewDoc = {
+        ...reviewDoc,
+        ownerId: uid,
+        shareCode: activeShareCode,
+      };
+      saveLocalExamReview(normalized);
+      setReviewVersion((v) => v + 1);
+
+      if (latestPayloadRef.current.userId) {
+        const uploaded = await uploadExamReviewDoc(normalized, { forceOverwrite: true });
+        if (uploaded) {
           window.setTimeout(() => {
             void executePublish({ force: false, interactive: false });
           }, 150);
@@ -631,6 +657,7 @@ export function useCoachSync(params: UseCoachSyncParams) {
     publishNow,
     syncIfChanged,
     saveAndSyncExamReview,
+    publishCustomExamReview,
     regenerateShareCode,
   };
 }

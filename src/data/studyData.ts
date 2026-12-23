@@ -2,13 +2,16 @@ import type { StudyBlockId, StudyQuestion, TemarioItem } from "../types/study";
 
 export const DEFAULT_CUTOFF = 7.05;
 
+export const UNCLASSIFIED_TOPIC_NUMBER = 0;
+export const UNCLASSIFIED_TOPIC_NAME = "Sin clasificar / Revisar";
+
 export const BLOQUE_INFO: Record<
   StudyBlockId,
   { name: string; short: string; range: string; weight: number }
 > = {
   A: { name: "Bloque A · Ciencias Jurídicas", short: "Jurídicas", range: "Temas 1 – 26", weight: 0.6 },
-  B: { name: "Bloque B · Ciencias Sociales", short: "Sociales", range: "Temas 27 – 37", weight: 0.2 },
-  C: { name: "Bloque C · Técnico-Científicas", short: "Técnicas", range: "Temas 38 – 45", weight: 0.2 },
+  B: { name: "Bloque B · Ciencias Sociales", short: "Sociales", range: "Temas 27 – 35", weight: 0.2 },
+  C: { name: "Bloque C · Técnico-Científicas", short: "Técnico-Científicas", range: "Temas 36 – 45", weight: 0.2 },
 };
 
 export const TEMARIO: TemarioItem[] = [
@@ -224,13 +227,13 @@ export const TEMARIO: TemarioItem[] = [
   },
   {
     "num": 36,
-    "bloque": "B",
+    "bloque": "C",
     "titulo": "Gramática de la Lengua Española",
     "norm": "NGLE (RAE)"
   },
   {
     "num": 37,
-    "bloque": "B",
+    "bloque": "C",
     "titulo": "Ortografía de la Lengua Española",
     "norm": "OLE 2010 y DLE (RAE)"
   },
@@ -283,6 +286,121 @@ export const TEMARIO: TemarioItem[] = [
     "norm": "Factor Humano, Vía y Vehículo"
   }
 ];
+
+export interface CanonicalTopicEntry {
+  topicNumber: number;
+  topicName: string;
+  bloque: StudyBlockId;
+  blockLabel: "Jurídicas" | "Sociales" | "Técnico-Científicas";
+  norm: string;
+}
+
+export const CANONICAL_TOPICS: readonly CanonicalTopicEntry[] = TEMARIO.map((item) => ({
+  topicNumber: item.num,
+  topicName: item.titulo,
+  bloque: item.bloque,
+  blockLabel:
+    item.bloque === "A"
+      ? "Jurídicas"
+      : item.bloque === "B"
+        ? "Sociales"
+        : "Técnico-Científicas",
+  norm: item.norm,
+}));
+
+const TOPIC_BY_NUMBER = new Map<number, CanonicalTopicEntry>(
+  CANONICAL_TOPICS.map((entry) => [entry.topicNumber, entry])
+);
+
+export function isValidTopicNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 45;
+}
+
+export function getCanonicalTopicEntry(topicNumber: number | null | undefined): CanonicalTopicEntry | null {
+  if (!isValidTopicNumber(topicNumber)) return null;
+  return TOPIC_BY_NUMBER.get(topicNumber) ?? null;
+}
+
+export function getCanonicalTopicName(topicNumber: number | null | undefined): string {
+  const entry = getCanonicalTopicEntry(topicNumber);
+  return entry ? entry.topicName : UNCLASSIFIED_TOPIC_NAME;
+}
+
+export function getCanonicalTopicBlock(topicNumber: number | null | undefined): StudyBlockId | null {
+  if (!isValidTopicNumber(topicNumber)) return null;
+  if (topicNumber <= 26) return "A";
+  if (topicNumber <= 35) return "B";
+  return "C";
+}
+
+/**
+ * Extracts an exact topic number (1..45, or 0 for explicit unclassified) from numbers or legacy strings
+ * like "Tema 4: La Unión Europea", "T14", "Tema 10", or "22".
+ * Uses strict word-boundary regex so "Tema 1" NEVER collides with 10..19 and invalid values NEVER default to 1.
+ */
+export function extractExactTopicNumber(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || !Number.isInteger(raw)) return null;
+    if (raw === 0) return 0;
+    return raw >= 1 && raw <= 45 ? raw : null;
+  }
+
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Explicit numeric string: "0", "4", "04", "22"
+  const pureNum = trimmed.match(/^0*(\d{1,2})$/);
+  if (pureNum) {
+    const n = Number(pureNum[1]);
+    if (n === 0) return 0;
+    return n >= 1 && n <= 45 ? n : null;
+  }
+
+  // Explicit "Tema N" anywhere with strict word boundaries
+  const temaMatch = trimmed.match(/\btema\s*(?:n[º°.]?\s*)?0*(\d{1,2})\b/i);
+  if (temaMatch) {
+    const n = Number(temaMatch[1]);
+    return n >= 1 && n <= 45 ? n : null;
+  }
+
+  // Leading "T14", "T.14", "14 - ...", "14: ..." with strict word boundary
+  const leadingMatch = trimmed.match(/^t?\.?\s*0*(\d{1,2})\b/i);
+  if (leadingMatch) {
+    const n = Number(leadingMatch[1]);
+    return n >= 1 && n <= 45 ? n : null;
+  }
+
+  return null;
+}
+
+/**
+ * Priority 1 extractor: detects an explicit topic label embedded in a document, header,
+ * answer key, or question metadata (e.g. "Tema 22: Estatuto de la víctima", "[Tema 14]", "T25 · PRL").
+ */
+export function extractExplicitTopicTagFromText(text: string): number | null {
+  const clean = String(text || "").trim();
+  if (!clean) return null;
+
+  const patterns = [
+    /\btema\s*(?:n[º°.]?\s*)?0*(\d{1,2})\b(?:\s*[:.\-–—·]|$|\s+[A-ZÁÉÍÓÚÑ])/i,
+    /\btema\s*(?:n[º°.]?\s*)?0*(\d{1,2})\b/i,
+    /(?:^|[\s[(|])t\.?\s*0*(\d{1,2})\s*(?:[:.\-–—·\]|)])/i,
+  ];
+
+  for (const re of patterns) {
+    const m = clean.match(re);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n >= 1 && n <= 45) {
+        return n;
+      }
+    }
+  }
+  return null;
+}
 
 /**
  * Banco embebido vaciado a 0 preguntas (Schema v2).

@@ -25,19 +25,27 @@ import {
   formatShortSpanishDate,
   loadLocalSimulacroReport,
   MAX_SIMULACRO_REPORT_PHOTOS,
+  reconstructPaperSimulacroPack,
   validateAndComputeSimulacroCorrection,
   type OfficialPdfSimulacroRecord,
   type SimulacroCoachPrefs,
 } from '../utils/officialPdfSimulacros';
+import {
+  gradeA9AgainstSimulacro,
+  type A9GradingSummary,
+  type AnswerChoice,
+} from '../utils/answerSheetA9';
 import type {
   SaveSimulacroCorrectionInput,
   SaveSimulacroCorrectionResult,
 } from '../hooks/useOfficialPdfSimulacros';
+import { AnswerSheetA9Editor } from './AnswerSheetA9Editor';
 
 interface SimulacroCorrectionModalProps {
   open: boolean;
   simulacros: OfficialPdfSimulacroRecord[];
   initialTargetId: string | null;
+  initialStartWithA9?: boolean;
   prefs: SimulacroCoachPrefs;
   onClose: (dismissForToday?: boolean) => void;
   onSaveCorrection: (input: SaveSimulacroCorrectionInput) => Promise<SaveSimulacroCorrectionResult>;
@@ -53,6 +61,7 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
   open,
   simulacros,
   initialTargetId,
+  initialStartWithA9 = false,
   prefs,
   onClose,
   onSaveCorrection,
@@ -77,6 +86,10 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
   const [blancasStr, setBlancasStr] = useState<string>('100');
   const [notes, setNotes] = useState<string>('');
   const [photos, setPhotos] = useState<CompressedExamPhoto[]>([]);
+  const [a9Answers, setA9Answers] = useState<AnswerChoice[] | null>(null);
+  const [a9Summary, setA9Summary] = useState<A9GradingSummary | null>(null);
+  const [a9Image, setA9Image] = useState<string | null>(null);
+  const [a9DoubtfulNumbers, setA9DoubtfulNumbers] = useState<number[]>([]);
   const [compressing, setCompressing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -87,6 +100,11 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
   const selectedRecord = useMemo(
     () => (selectedId !== 'paper' ? simulacros.find((s) => s.id === selectedId) || null : null),
     [selectedId, simulacros]
+  );
+
+  const selectedPack = useMemo(
+    () => (selectedRecord ? reconstructPaperSimulacroPack(selectedRecord) : null),
+    [selectedRecord]
   );
 
   const totalQuestions = selectedRecord ? selectedRecord.totalQuestions : Math.max(1, Math.min(150, paperTotal || 100));
@@ -106,9 +124,17 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
     setSavedResult(null);
     setErrorMsg(null);
     setShareFeedback(null);
+    setA9Answers(null);
+    setA9Summary(null);
+    setA9DoubtfulNumbers([]);
 
     if (selectedRecord) {
       const total = selectedRecord.totalQuestions || 100;
+      const cachedReport = selectedRecord.reportId
+        ? loadLocalSimulacroReport(selectedRecord.reportId)
+        : null;
+      setA9Image(selectedRecord.answerSheetImage || cachedReport?.answerSheetImage || null);
+
       if (selectedRecord.status === 'corregido' && typeof selectedRecord.aciertos === 'number') {
         const a = selectedRecord.aciertos;
         const f = selectedRecord.fallos ?? 0;
@@ -117,22 +143,17 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
         setFallosStr(String(f));
         setBlancasStr(String(b));
         setNotes(selectedRecord.notes || '');
-        if (selectedRecord.reportId) {
-          const cachedReport = loadLocalSimulacroReport(selectedRecord.reportId);
-          if (cachedReport && cachedReport.photos.length > 0) {
-            setPhotos(
-              cachedReport.photos.map((dataUrl, i) => ({
-                id: `cached_${i}`,
-                name: `examen_${i + 1}.jpg`,
-                dataUrl,
-                width: 0,
-                height: 0,
-                sizeBytes: estimateDataUrlBytes(dataUrl),
-              }))
-            );
-          } else {
-            setPhotos([]);
-          }
+        if (cachedReport && cachedReport.photos.length > 0) {
+          setPhotos(
+            cachedReport.photos.map((dataUrl, i) => ({
+              id: `cached_${i}`,
+              name: `examen_${i + 1}.jpg`,
+              dataUrl,
+              width: 0,
+              height: 0,
+              sizeBytes: estimateDataUrlBytes(dataUrl),
+            }))
+          );
         } else {
           setPhotos([]);
         }
@@ -144,6 +165,7 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
         setPhotos([]);
       }
     } else {
+      setA9Image(null);
       setAciertosStr('');
       setFallosStr('');
       setBlancasStr(String(Math.max(1, Math.min(150, paperTotal || 100))));
@@ -253,21 +275,43 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
     setErrorMsg(null);
   };
 
+  const handleA9AnswersChange = (
+    nextAnswers: AnswerChoice[] | null,
+    nextSummary: A9GradingSummary | null
+  ) => {
+    setA9Answers(nextAnswers);
+    const resolvedSummary =
+      nextSummary ?? (nextAnswers && selectedPack ? gradeA9AgainstSimulacro(nextAnswers, selectedPack) : null);
+    setA9Summary(resolvedSummary);
+    if (resolvedSummary) {
+      setAciertosStr(String(resolvedSummary.aciertos));
+      setFallosStr(String(resolvedSummary.fallos));
+      setBlancasStr(String(resolvedSummary.blancas));
+      setErrorMsg(null);
+    }
+  };
+
   const tryNativeShare = async (result: SaveSimulacroCorrectionResult): Promise<boolean> => {
     if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
       return false;
     }
     try {
-      const files = result.report.photos
-        .map((dataUrl, i) => dataUrlToJpegFile(dataUrl, `simulacro_foto_${i + 1}.jpg`))
-        .filter((f): f is File => f !== null);
+      const files: File[] = [];
+      if (result.report.answerSheetImage) {
+        const a9File = dataUrlToJpegFile(result.report.answerSheetImage, 'hoja_a9_cnp.jpg');
+        if (a9File) files.push(a9File);
+      }
+      result.report.photos.forEach((dataUrl, i) => {
+        const f = dataUrlToJpegFile(dataUrl, `simulacro_foto_${i + 1}.jpg`);
+        if (f) files.push(f);
+      });
       if (files.length > 0 && typeof navigator.canShare === 'function' && navigator.canShare({ files })) {
         await navigator.share({
           title: result.report.title,
           text: result.message,
           files,
         });
-        setShareFeedback('Compartido con fotos adjuntas desde el menú del dispositivo.');
+        setShareFeedback('Compartido con la Hoja A9 y fotos adjuntas desde el menú del dispositivo.');
         return true;
       }
       return false;
@@ -284,8 +328,8 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
       setErrorMsg(liveValidation.error || 'Revisa los números introducidos.');
       return;
     }
-    if (aciertosStr.trim() === '' && fallosStr.trim() === '') {
-      setErrorMsg('Introduce al menos los aciertos o fallos del simulacro.');
+    if (aciertosStr.trim() === '' && fallosStr.trim() === '' && !a9Summary) {
+      setErrorMsg('Introduce al menos los aciertos o fallos del simulacro, o sube tu Hoja A9.');
       return;
     }
 
@@ -303,6 +347,16 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
         notes,
         photos: photos.map((p) => p.dataUrl),
         markSentToCoach: sendToRaul,
+        ...(a9Image ? { answerSheetImage: a9Image } : {}),
+        ...(a9Summary
+          ? {
+              failedQuestions: a9Summary.failedQuestions,
+              blankQuestions: a9Summary.blankQuestions,
+              errorsByTopic: a9Summary.errorsByTopic,
+              blockStats: a9Summary.blockStats,
+            }
+          : {}),
+        ...(a9Answers ? { gradedAnswers: a9Answers } : {}),
       });
 
       setSavedResult(result);
@@ -471,14 +525,14 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
                 </a>
               </div>
 
-              {canNativeShareFiles && savedResult.report.photos.length > 0 && (
+              {canNativeShareFiles && (savedResult.report.photos.length > 0 || Boolean(savedResult.report.answerSheetImage)) && (
                 <button
                   type="button"
                   onClick={() => void tryNativeShare(savedResult)}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-blue-500/40 bg-blue-500/10 px-4 py-2.5 text-xs font-semibold text-blue-200 transition-colors hover:bg-blue-500/20"
                 >
                   <Share2 className="h-4 w-4 shrink-0" />
-                  Adjuntar archivos de foto vía menú compartir móvil
+                  Adjuntar Hoja A9 y fotos vía menú compartir móvil
                 </button>
               )}
 
@@ -542,6 +596,18 @@ export const SimulacroCorrectionModal: React.FC<SimulacroCorrectionModalProps> =
                   </div>
                 )}
               </div>
+
+              {/* Hoja A9 OCR + Quick Editable 1-100 Grid */}
+              <AnswerSheetA9Editor
+                pack={selectedPack}
+                answers={a9Answers}
+                answerSheetImage={a9Image}
+                doubtfulNumbers={a9DoubtfulNumbers}
+                defaultExpanded={initialStartWithA9}
+                onAnswersChange={handleA9AnswersChange}
+                onAnswerSheetImageChange={setA9Image}
+                onDoubtfulNumbersChange={setA9DoubtfulNumbers}
+              />
 
               {/* Numeric inputs + live score */}
               <div className="grid grid-cols-1 gap-4 rounded-xl border border-[#1f2d44] bg-[#0a101b] p-4 sm:grid-cols-[1fr_160px] sm:items-center">

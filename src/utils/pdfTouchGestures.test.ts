@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeClampedPinchZoom,
+  computeFitToWidthPageWidth,
   computePageAnchoredScrollPosition,
   computePinchGeometry,
   computeSafeCanvasBackingScale,
@@ -10,8 +11,13 @@ import {
   createPalmRejectionTracker,
   DEFAULT_POST_PEN_COOLDOWN_MS,
   isLikelyPalmContact,
+  isPalmPointerContact,
+  isPalmTouchContact,
+  PALM_POINTER_DIMENSION_THRESHOLD_PX,
+  PALM_TOUCH_RADIUS_THRESHOLD_PX,
   PDF_MAX_ZOOM,
   PDF_MIN_ZOOM,
+  shouldBlockTouchForPalmRejection,
   shouldUpdateViewportTile,
   stepPdfZoom,
 } from './pdfTouchGestures';
@@ -41,6 +47,19 @@ test('stepPdfZoom progresses cleanly up to 800% and back down to 60%', () => {
   assert.equal(stepPdfZoom(0.6, 'out'), 0.6);
 });
 
+test('computeFitToWidthPageWidth fills nearly 100% of available width with minimal padding', () => {
+  // Honor Pad 9 landscape CSS viewport (~1280px) with 4px left + 4px right padding
+  assert.equal(computeFitToWidthPageWidth(1280, 8), 1272);
+  // Desktop 1440px fullscreen fits full width without artificial 960px cap
+  assert.equal(computeFitToWidthPageWidth(1440, 8), 1432);
+  // Small mobile viewport (390px) fits 382px
+  assert.equal(computeFitToWidthPageWidth(390, 8), 382);
+  // Never collapses below 240px
+  assert.equal(computeFitToWidthPageWidth(100, 8), 240);
+  // Optional max cap honored when explicitly supplied
+  assert.equal(computeFitToWidthPageWidth(1440, 8, 1200), 1200);
+});
+
 test('computeSafeCanvasBackingScale preserves sharp Retina scale at 100% and protects GPU memory at 800%', () => {
   // Normal 100% page (800x1131 CSS px) keeps full 2x Retina backing scale
   const normalScale = computeSafeCanvasBackingScale(800, 1131, 2);
@@ -55,7 +74,6 @@ test('computeSafeCanvasBackingScale preserves sharp Retina scale at 100% and pro
 });
 
 test('computeViewportTileRect keeps full-page at 100% and switches to full-Retina clipped tile at 800%', () => {
-  // At 100% zoom (800x1131), full page fits at 2x DPR -> isFullPage = true
   const normalTile = computeViewportTileRect({
     pageWidth: 800,
     pageHeight: 1131,
@@ -69,7 +87,6 @@ test('computeViewportTileRect keeps full-page at 100% and switches to full-Retin
   assert.equal(normalTile.isFullPage, true);
   assert.equal(normalTile.width, 800);
 
-  // At 800% zoom (7600x10746), tile clips cleanly around viewport so 2x Retina backing scale stays 100% sharp!
   const deepTile = computeViewportTileRect({
     pageWidth: 7600,
     pageHeight: 10746,
@@ -87,7 +104,6 @@ test('computeViewportTileRect keeps full-page at 100% and switches to full-Retin
   assert.ok(deepTile.width * tileBackingScale <= 4096);
   assert.ok(deepTile.height * tileBackingScale <= 4096);
 
-  // Hysteresis: small pan inside overscan margin does NOT trigger tile re-render
   assert.equal(
     shouldUpdateViewportTile({
       currentTile: deepTile,
@@ -101,7 +117,6 @@ test('computeViewportTileRect keeps full-page at 100% and switches to full-Retin
     false
   );
 
-  // Panning close to tile edge DOES trigger tile re-render
   assert.equal(
     shouldUpdateViewportTile({
       currentTile: deepTile,
@@ -125,14 +140,10 @@ test('computeZoomedScrollPosition keeps the pinch focal point anchored', () => {
     oldZoom: 1.0,
     newZoom: 2.0,
   });
-  // Content point (400, 600) moves to (800, 1200) -> scroll becomes (500, 800)
   assert.deepEqual(next, { scrollLeft: 500, scrollTop: 800 });
 });
 
 test('computePageAnchoredScrollPosition pins multi-page focal words with zero centering snap or vertical drift', () => {
-  // Scenario: 1400px wide viewport; at 100% zoom, Page 2 (960x1357) is centered at left=220, top=1420.
-  // User zooms to 300% (page becomes 2880x4071, left=12, top=4150 including fixed gaps/labels).
-  // The exact word at (normX=0.5, normY=0.35) under focal (700, 400) MUST land back at (700, 400)!
   const pos = computePageAnchoredScrollPosition({
     pageOffsetLeftInScroll: 12,
     pageOffsetTopInScroll: 4150,
@@ -145,10 +156,8 @@ test('computePageAnchoredScrollPosition pins multi-page focal words with zero ce
     maxScrollLeft: 1600,
     maxScrollTop: 12000,
   });
-  // 12 + 1440 - 700 = 752; 4150 + 1424.85 - 400 = 5175
   assert.deepEqual(pos, { scrollLeft: 752, scrollTop: 5175 });
 
-  // Clamps cleanly when zooming back out to 100% where maxScrollLeft = 0
   const backOut = computePageAnchoredScrollPosition({
     pageOffsetLeftInScroll: 220,
     pageOffsetTopInScroll: 1420,
@@ -165,17 +174,89 @@ test('computePageAnchoredScrollPosition pins multi-page focal words with zero ce
   assert.equal(backOut.scrollTop, 1495);
 });
 
-test('isLikelyPalmContact filters large wrist/palm contacts while accepting normal fingertips', () => {
-  assert.equal(isLikelyPalmContact(1, 1), false);
-  assert.equal(isLikelyPalmContact(16, 18), false);
-  assert.equal(isLikelyPalmContact(32, 18), true);
-  assert.equal(isLikelyPalmContact(14, 48), true);
+test('palm contact filters enforce radius > 20px on TouchEvent and width/height > 34px on PointerEvent', () => {
+  assert.equal(PALM_TOUCH_RADIUS_THRESHOLD_PX, 20);
+  assert.equal(PALM_POINTER_DIMENSION_THRESHOLD_PX, 34);
+
+  // PointerEvent dimension filter (> 34px)
+  assert.equal(isPalmPointerContact(1, 1), false);
+  assert.equal(isPalmPointerContact(34, 34), false);
+  assert.equal(isPalmPointerContact(35, 18), true);
+  assert.equal(isPalmPointerContact(14, 48), true);
   assert.equal(isLikelyPalmContact(undefined, undefined), false);
+
+  // TouchEvent radius filter (> 20px)
+  assert.equal(isPalmTouchContact({ radiusX: 12, radiusY: 14 }), false);
+  assert.equal(isPalmTouchContact({ radiusX: 20, radiusY: 20 }), false);
+  assert.equal(isPalmTouchContact({ radiusX: 21, radiusY: 12 }), true);
+  assert.equal(isPalmTouchContact({ radiusX: 10, radiusY: 26 }), true);
+  assert.equal(isPalmTouchContact(null), false);
 });
 
-test('createPalmRejectionTracker rejects palms before/during pen strokes, during post-pen cooldown, and on pen hover', () => {
-  const tracker = createPalmRejectionTracker({ postPenCooldownMs: DEFAULT_POST_PEN_COOLDOWN_MS });
-  let t = 1000;
+test('shouldBlockTouchForPalmRejection blocks during pen lock, 700ms cooldown, or single large palm while allowing normal finger pan & 2-finger pinch', () => {
+  // 1. Blocked whenever penLock is active
+  assert.equal(
+    shouldBlockTouchForPalmRejection({
+      penLocked: true,
+      nowMs: 2000,
+      cooldownUntilMs: 1000,
+      touches: [{ radiusX: 8, radiusY: 8 }],
+    }),
+    true
+  );
+
+  // 2. Blocked during 700ms cooldown even if penLocked just released
+  assert.equal(
+    shouldBlockTouchForPalmRejection({
+      penLocked: false,
+      nowMs: 1500,
+      cooldownUntilMs: 1700,
+      touches: [{ radiusX: 8, radiusY: 8 }],
+    }),
+    true
+  );
+
+  // 3. After cooldown expires: single palm contact (radiusX > 20 or radiusY > 20) is STILL blocked
+  assert.equal(
+    shouldBlockTouchForPalmRejection({
+      penLocked: false,
+      nowMs: 2500,
+      cooldownUntilMs: 1700,
+      touches: [{ radiusX: 24, radiusY: 15 }],
+    }),
+    true
+  );
+
+  // 4. After cooldown expires: normal single fingertip scrolls freely
+  assert.equal(
+    shouldBlockTouchForPalmRejection({
+      penLocked: false,
+      nowMs: 2500,
+      cooldownUntilMs: 1700,
+      touches: [{ radiusX: 11, radiusY: 12 }],
+    }),
+    false
+  );
+
+  // 5. After cooldown expires: two fingers pinch-zoom freely
+  assert.equal(
+    shouldBlockTouchForPalmRejection({
+      penLocked: false,
+      nowMs: 2500,
+      cooldownUntilMs: 1700,
+      touches: [
+        { radiusX: 12, radiusY: 12 },
+        { radiusX: 14, radiusY: 14 },
+      ],
+    }),
+    false
+  );
+});
+
+test('createPalmRejectionTracker enforces 700ms cooldown on hover, stroke lift, and pen leave', () => {
+  assert.equal(DEFAULT_POST_PEN_COOLDOWN_MS, 700);
+  const tracker = createPalmRejectionTracker();
+  const t = 1000;
 
   // Normal finger touch when no pen is active -> allowed
   assert.equal(tracker.onTouchDown(1, t), true);
@@ -192,28 +273,32 @@ test('createPalmRejectionTracker rejects palms before/during pen strokes, during
   assert.equal(tracker.onTouchDown(3, t + 30), false);
   assert.equal(tracker.isTouchAllowedForNavigation(3, t + 35), false);
 
-  // Pen lifts -> resting palms (2, 3) stay ignored AND cooldown blocks accidental palm shift (4) right after lift
+  // Pen lifts -> stays locked for 700ms cooldown (blocked at +650ms, released at +720ms)
   tracker.onPenUp(10, t + 100);
   assert.equal(tracker.isPenActive(), false);
-  assert.equal(tracker.isInPenCooldown(t + 200), true);
-  assert.equal(tracker.onTouchDown(4, t + 200), false);
-  assert.equal(tracker.isTouchAllowedForNavigation(4, t + 200), false);
+  assert.equal(tracker.getCooldownUntilMs(), t + 800);
+  assert.equal(tracker.isInPenCooldown(t + 750), true);
+  assert.equal(tracker.onTouchDown(4, t + 750), false);
 
-  // After cooldown elapses -> resting palm (2) STILL ignored until lifted, but fresh finger (5) is allowed!
-  const afterCooldown = t + 100 + DEFAULT_POST_PEN_COOLDOWN_MS + 20;
+  // After 700ms cooldown elapses -> resting palm (2) STILL ignored until lifted, fresh finger (5) allowed
+  const afterCooldown = t + 820;
   assert.equal(tracker.isInPenCooldown(afterCooldown), false);
   assert.equal(tracker.isTouchAllowedForNavigation(2, afterCooldown), false);
   assert.equal(tracker.onTouchDown(5, afterCooldown), true);
   assert.equal(tracker.isTouchAllowedForNavigation(5, afterCooldown), true);
 
-  // Stylus hover immediately suppresses active finger/palm navigation before tip touches screen
+  // Stylus hover immediately suppresses active finger navigation & resets 700ms window
   tracker.onPenHover(afterCooldown + 10);
   assert.equal(tracker.isTouchAllowedForNavigation(5, afterCooldown + 20), false);
-  assert.equal(tracker.onTouchDown(6, afterCooldown + 50), false);
+  assert.equal(tracker.onTouchDown(6, afterCooldown + 600), false);
+
+  // Pen leave also extends 700ms window
+  tracker.onPenLeave(afterCooldown + 200);
+  assert.equal(tracker.isInPenCooldown(afterCooldown + 850), true);
+  assert.equal(tracker.isInPenCooldown(afterCooldown + 950), false);
 
   // Once palm lifts and cooldown passes, finger touch works cleanly again
-  const later = afterCooldown + 10 + DEFAULT_POST_PEN_COOLDOWN_MS + 50;
   tracker.onTouchUp(2);
-  assert.equal(tracker.onTouchDown(2, later), true);
-  assert.equal(tracker.isTouchAllowedForNavigation(2, later), true);
+  assert.equal(tracker.onTouchDown(2, afterCooldown + 960), true);
+  assert.equal(tracker.isTouchAllowedForNavigation(2, afterCooldown + 960), true);
 });

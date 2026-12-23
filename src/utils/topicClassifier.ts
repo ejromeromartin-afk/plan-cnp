@@ -1,9 +1,19 @@
 import {
+  extractExactTopicNumber,
+  extractExplicitTopicTagFromText,
+  getCanonicalTopicName,
+  UNCLASSIFIED_TOPIC_NAME,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData.ts';
+import {
   CURRENT_TOPIC_AUDIT_VERSION,
   type StudyQuestion,
   type StudyQuestionBlock,
-} from '../types/study';
-import { normalizeMatchText } from './studyQuestionV2';
+} from '../types/study.ts';
+import {
+  normalizeMatchText,
+  resolveQuestionTopicNumber,
+} from './studyQuestionV2.ts';
 
 interface TopicRule {
   pattern: RegExp;
@@ -18,11 +28,17 @@ interface TopicRule {
  * Design principles:
  * - Strictly analyzes question content (`enunciado`, `opciones`, `retroalimentacion`, `ref`),
  *   NEVER trusting noisy PDF filenames like "SIM 10 - ACPOL EB.pdf" which mix all 45 topics.
- * - Distinguishes closely related pairs (T10 vs T11 Extranjería, T2 vs T3 CE, T5 vs T6 AGE/TREBEP,
- *   T7 vs T8 vs T9 Interior/DGP/LO 2/1986, T16–T20 Penal, T21 LECrim vs T1 Civil, T24 vs T25 PRL).
- * - Only triggers automatic local reassignment when the evidence for `bestTema` is unmistakable
- *   and clearly beats the currently stored `tema`. Ambiguous items are flagged as `suspect` so
- *   the Gemini pre-test / background topic verifier confirms them cleanly.
+ * - Enforces Priority 2 deterministic disambiguation rules for classic high-overlap pairs:
+ *   * LO 4/2015 (T14) vs Ley 4/2015 (T22)
+ *   * LO 7/2021 / LO 3/2018 / RGPD (T26) vs Ley 7/2021 Cambio Climático / Agenda 2030 / ODS (T35)
+ *   * RD 207/2024 Min. Interior/SES/CITCO/DGCE/DGRIE (T7) vs Orden INT/859/2023, LO 9/2015, LO 4/2010 (T8) vs LO 2/1986 (T9)
+ *   * LO 4/2000 entrada/residencia, RD 240/2007, RD 1155/2024 (T10) vs sanciones/expulsión/CIE arts. 50-66 (T11) vs Asilo Ley 12/2009, RD 865/2001, RD 1325/2003, RD 220/2022 (T12)
+ *   * Ley 5/2014 (T13) vs Ley 8/2011, RD 704/2011, RDL 12/2018 (T15)
+ *   * Código Penal: T16 (arts. 1-137), T17 (arts. 138-194), T18 (arts. 234-304), T19 (orden público & Admón. Pública), T20 (arts. 197-201, 264, 588 LECrim)
+ *   * LECrim, Ministerio Fiscal, LO 6/1984, Tribunal del Jurado, LO 1/2025 (T21)
+ *   * LO 1/2004, LO 3/2007, Ley 4/2023, Ley 39/2006 (T23)
+ *   * Ley 31/1995 conceptos básicos (T24) vs Marco normativo PRL, RD 39/1997, RD 67/2010, RD 2/2006 (T25; NEVER T8)
+ *   * Seguridad Vial: T43 (arts. 67-70, V-1, carril de emergencia), T44 (activa/pasiva, ABS/ESP/ADAS, tiempo de reacción), T45 (PRL vial, alcoholemia, mantenimiento preventivo, in itinere)
  */
 const TOPIC_RULES: Record<number, TopicRule[]> = {
   1: [
@@ -49,7 +65,7 @@ const TOPIC_RULES: Record<number, TopicRule[]> = {
     { pattern: /\bcortes\s+generales\b|\bcongreso\s+de\s+los\s+diputados\b|\bsenado\b|\bdiputacion\s+permanente\b|\biniciativa\s+legislativa\s+popular\b|\bdecreto[\s-]ley\b|\bdecreto\s+legislativo\b/, weight: 10, label: 'Cortes Generales / leyes' },
     { pattern: /\bmocion\s+de\s+censura\b|\bcuestion\s+de\s+confianza\b|\bdisolucion\s+de\s+las\s+camaras\b|\binvestidura\b/, weight: 11, label: 'Relaciones Gobierno-Cortes' },
     { pattern: /\btribunal\s+constitucional\b|\blo\s*2\/1979\b|\brecurso\s+de\s+inconstitucionalidad\b|\bcuestion\s+de\s+inconstitucionalidad\b/, weight: 11, label: 'Tribunal Constitucional' },
-    { pattern: /\bconsejo\s+general\s+del\s+poder\s+judicial\b|\bcgpj\b|\bfiscal\s+general\s+del\s+estado\b|\bministerio\s+fiscal\b|\breforma\s+constitucional\b|\bprocedimiento\s+agravado\b/, weight: 10, label: 'Poder Judicial / Reforma CE' },
+    { pattern: /\bconsejo\s+general\s+del\s+poder\s+judicial\b|\bcgpj\b|\breforma\s+constitucional\b|\bprocedimiento\s+agravado\b/, weight: 10, label: 'Poder Judicial / Reforma CE' },
     { pattern: /\bcomunidades\s+autonomas\b.*\b(?:estatuto\s+de\s+autonomia|art\.?\s*14[89]|art\.?\s*155)\b/, weight: 10, label: 'Organización territorial CE' },
   ],
   4: [
@@ -72,86 +88,87 @@ const TOPIC_RULES: Record<number, TopicRule[]> = {
     { pattern: /\bempleo\s+publico\b|\bprocedimientos\s+de\s+seleccion\b.*\b(?:personal|funcionario|oposicion|concurso)\b|\boferta\s+de\s+empleo\s+publico\b/, weight: 9, label: 'Acceso empleo público' },
   ],
   7: [
-    { pattern: /\brd\s*207\/2024\b|\breal\s+decreto\s+207\/2024\b|\brd\s*734\/2020\b/, weight: 13, label: 'RD 207/2024 Ministerio Interior' },
-    { pattern: /\bministerio\s+del\s+interior\b|\bsecretaria\s+de\s+estado\s+de\s+seguridad\b|\bsubsecretaria\s+del\s+interior\b/, weight: 10, label: 'Ministerio del Interior / SES' },
-    { pattern: /\bcitco\b|\bcentro\s+de\s+inteligencia\s+contra\s+el\s+terrorismo\b|\bdireccion\s+general\s+de\s+(?:relaciones\s+internacionales\s+y\s+extranjeria|trafico|proteccion\s+civil|apoyo\s+a\s+victimas|coordinacion\s+y\s+estudios)\b|\bsecretaria\s+general\s+de\s+instituciones\s+penitenciarias\b/, weight: 11, label: 'Órganos del Ministerio del Interior' },
+    { pattern: /\brd\s*207\/2024\b|\breal\s+decreto\s+207\/2024\b|\brd\s*734\/2020\b/, weight: 14, label: 'RD 207/2024 Ministerio Interior' },
+    { pattern: /\bministerio\s+del\s+interior\b|\bsecretaria\s+de\s+estado\s+de\s+seguridad\b|\bsubsecretaria\s+del\s+interior\b/, weight: 11, label: 'Ministerio del Interior / SES' },
+    { pattern: /\bcitco\b|\bdgce\b|\bdgrie\b|\bcentro\s+de\s+inteligencia\s+contra\s+el\s+terrorismo\b|\bdireccion\s+general\s+de\s+(?:relaciones\s+internacionales\s+y\s+extranjeria|trafico|proteccion\s+civil|apoyo\s+a\s+victimas|coordinacion\s+y\s+estudios)\b|\bsecretaria\s+general\s+de\s+instituciones\s+penitenciarias\b/, weight: 12, label: 'Órganos del Ministerio del Interior (SES/CITCO/DGCE/DGRIE)' },
   ],
   8: [
-    { pattern: /\blo\s*9\/2015\b|\bley\s+organica\s+9\/2015\b|\blo\s*4\/2010\b|\bley\s+organica\s+4\/2010\b|\borden\s+int\/859\/2023\b/, weight: 13, label: 'LO 9/2015 / LO 4/2010 / Orden INT/859/2023' },
+    { pattern: /\blo\s*9\/2015\b|\bley\s+organica\s+9\/2015\b|\blo\s*4\/2010\b|\bley\s+organica\s+4\/2010\b|\borden\s+int\/859\/2023\b/, weight: 14, label: 'Orden INT/859/2023 / LO 9/2015 / LO 4/2010' },
     { pattern: /\bdireccion\s+general\s+de\s+la\s+policia\b|\bregimen\s+disciplinario\s+del\s+cuerpo\s+nacional\s+de\s+policia\b|\bregimen\s+de\s+personal\s+de\s+la\s+policia\s+nacional\b|\bpolicia\s+nacional\b.*\bexpediente\s+disciplinario\b|\bexpediente\s+disciplinario\b.*\bpolicia\s+nacional\b/, weight: 12, label: 'DGP / Personal / Disciplinario PN' },
-    { pattern: /\bcomisaria\s+general\s+de\b|\bdivision\s+de\s+(?:formacion|personal|cooperacion|documentacion|operaciones)\b|\bjefatura\s+superior\s+de\s+policia\b|\bconsejo\s+de\s+policia\b|\bsegunda\s+actividad\b|\bescala\s+(?:superior|ejecutiva|de\s+subinspeccion|basica)\b|\bdirector\s+adjunto\s+operativo\b|\bgeo\b.*\bpolicia\b/, weight: 10, label: 'Estructura DGP' },
+    { pattern: /\bcomisaria\s+general\s+de\b|\bdivision\s+de\s+(?:formacion|personal|cooperacion|documentacion|operaciones)\b|\bjefatura\s+superior\s+de\s+policia\b|\bconsejo\s+de\s+policia\b|\bsegunda\s+actividad\b|\bescala\s+(?:superior|ejecutiva|de\s+subinspeccion|basica)\b|\bdirector\s+adjunto\s+operativo\b|\bgeo\b.*\bpolicia\b/, weight: 10, label: 'Estructura DGP / Escalas PN' },
   ],
   9: [
-    { pattern: /\blo\s*2\/1986\b|\bley\s+organica\s+2\/1986\b|\bfuerzas\s+y\s+cuerpos\s+de\s+seguridad\b/, weight: 12, label: 'LO 2/1986 FCS' },
-    { pattern: /\bprincipios\s+basicos\s+de\s+actuacion\b|\bcongruencia,?\s+oportunidad\s+y\s+proporcionalidad\b|\bjunta\s+local\s+de\s+seguridad\b|\bconsejo\s+de\s+politica\s+de\s+seguridad\b|\bpolicia\s+autonomica\b|\bpolicias?\s+locales?\b.*\b(?:funciones|competencias)\b/, weight: 10, label: 'FCS / Principios / Policías' },
+    { pattern: /\blo\s*2\/1986\b|\bley\s+organica\s+2\/1986\b|\blofcs\b|\bfuerzas\s+y\s+cuerpos\s+de\s+seguridad\b/, weight: 14, label: 'LO 2/1986 LOFCS' },
+    { pattern: /\bprincipios\s+basicos\s+de\s+actuacion\b|\bcongruencia,?\s+oportunidad\s+y\s+proporcionalidad\b|\bjunta\s+local\s+de\s+seguridad\b|\bconsejo\s+de\s+politica\s+de\s+seguridad\b|\bguardia\s+civil\b.*\b(?:competencias|funciones|lo\s*2\/1986|fcs)\b|\bpolicia\s+autonomica\b|\bpolicias?\s+locales?\b.*\b(?:funciones|competencias)\b/, weight: 11, label: 'LOFCS / Principios / GC / Policías Autonómicas y Locales' },
   ],
   10: [
     { pattern: /\brd\s*240\/2007\b|\breal\s+decreto\s+240\/2007\b|\bcertificado\s+de\s+registro\s+de\s+ciudadano\s+de\s+la\s+union\b|\btarjeta\s+de\s+residencia\s+(?:de\s+familiar|permanente)\b|\bciudadanos?\s+de\s+la\s+(?:union|ue)\b.*\b(?:residencia|circulacion|familiar|pareja|tarjeta|certificado)\b|\bparejas?\s+de\s+hecho\s+de\s+ciudadanos\s+de\s+la\s+ue\b/, weight: 13, label: 'RD 240/2007 Ciudadanos UE' },
     { pattern: /\brd\s*1155\/2024\b|\brd\s*557\/2011\b|\blo\s*4\/2000\b|\bloex\b|\bley\s+organica\s+4\/2000\b|\bextranjeria\b/, weight: 8, label: 'LO 4/2000 / RD 1155/2024 Extranjería' },
-    { pattern: /\bestancia\s+(?:de\s+corta\s+duracion|en\s+espana)\b|\bresidencia\s+(?:temporal|de\s+larga\s+duracion|no\s+lucrativa|permanente\s+en\s+espana)\b|\breagrupacion\s+familiar\b|\barraigo\s+(?:social|laboral|familiar|socioformativo|de\s+segunda\s+oportunidad)\b|\bvisado\s+de\s+(?:transito|estancia|residencia)\b|\bautorizacion\s+de\s+(?:residencia|trabajo)\b|\btarjeta\s+de\s+identidad\s+de\s+extranjero\b|\bextranjero\s+indocumentado\b|\bmenores?\s+extranjeros?\s+no\s+acompanados\b|\bmena\b|\brepatriacion\s+de\s+(?:un\s+)?menor\b/, weight: 11, label: 'Extranjería I (entrada/estancia/residencia/trabajo)' },
+    { pattern: /\bestancia\s+(?:de\s+corta\s+duracion|en\s+espana)\b|\bresidencia\s+(?:temporal|de\s+larga\s+duracion|no\s+lucrativa|permanente\s+en\s+espana)\b|\breagrupacion\s+familiar\b|\barraigo\s+(?:social|laboral|familiar|socioformativo|sociolaboral|de\s+segunda\s+oportunidad)\b|\bvisado\s+de\s+(?:transito|estancia|residencia)\b|\bautorizacion\s+de\s+(?:residencia|trabajo)\b|\btarjeta\s+de\s+identidad\s+de\s+extranjero\b|\bextranjero\s+indocumentado\b|\bmenores?\s+extranjeros?\s+no\s+acompanados\b|\bmena\b|\brepatriacion\s+de\s+(?:un\s+)?menor\b/, weight: 11, label: 'Extranjería I (entrada/estancia/residencia/trabajo)' },
     { pattern: /\bart(?:iculo|\.)\s*(?:[1-9]|[1-4]\d)\b.*\b(?:lo\s*4\/2000|loex|extranjeria|extranjeros)\b|\b(?:lo\s*4\/2000|loex|extranjeria)\b.*\bart(?:iculo|\.)\s*(?:[1-9]|[1-4]\d)\b/, weight: 12, label: 'LO 4/2000 arts. 1-49' },
   ],
   11: [
-    { pattern: /\b(?:expulsion|procedimiento\s+(?:preferente|ordinario|simplificado))\b.*\b(?:extranjer|lo\s*4\/2000|loex|territorio\s+nacional|cumplimiento\s+voluntario|prohibicion\s+de\s+entrada)\b/, weight: 13, label: 'Expulsión / procedimiento sancionador extranjería' },
-    { pattern: /\bcentro\s+de\s+internamiento\s+de\s+extranjeros\b|\bcie\b.*\b(?:internamiento|extranjer|60\s+dias|juez\s+de\s+instruccion)\b/, weight: 13, label: 'CIE Extranjería' },
-    { pattern: /\binfraccion(?:es)?\s+(?:leves?|graves?|muy\s+graves?)\b.*\b(?:extranjer|lo\s*4\/2000|loex)\b|\b(?:extranjer|lo\s*4\/2000|loex)\b.*\b(?:infraccion|sancion|multa|expulsion|prescripcion|devolucion|retorno)\b/, weight: 13, label: 'Régimen sancionador extranjería' },
-    { pattern: /\bart(?:iculo|\.)\s*(?:5[0-9]|6[0-6])\b.*\b(?:lo\s*4\/2000|loex|extranjeria|extranjeros)\b|\b(?:lo\s*4\/2000|loex|extranjeria)\b.*\bart(?:iculo|\.)\s*(?:5[0-9]|6[0-6])\b/, weight: 13, label: 'LO 4/2000 arts. 50-66' },
+    { pattern: /\b(?:expulsion|procedimiento\s+(?:preferente|ordinario|simplificado))\b.*\b(?:extranjer|lo\s*4\/2000|loex|territorio\s+nacional|cumplimiento\s+voluntario|prohibicion\s+de\s+entrada)\b/, weight: 14, label: 'Expulsión / procedimiento sancionador extranjería' },
+    { pattern: /\bcentro\s+de\s+internamiento\s+de\s+extranjeros\b|\bcie\b.*\b(?:internamiento|extranjer|60\s+dias|juez\s+de\s+instruccion)\b/, weight: 14, label: 'CIE Extranjería' },
+    { pattern: /\binfraccion(?:es)?\s+(?:leves?|graves?|muy\s+graves?)\b.*\b(?:extranjer|lo\s*4\/2000|loex)\b|\b(?:extranjer|lo\s*4\/2000|loex)\b.*\b(?:infraccion|sancion|multa|expulsion|prescripcion|devolucion|retorno)\b/, weight: 14, label: 'Régimen sancionador extranjería' },
+    { pattern: /\bart(?:iculo|\.)\s*(?:5[0-9]|6[0-6])\b.*\b(?:lo\s*4\/2000|loex|extranjeria|extranjeros)\b|\b(?:lo\s*4\/2000|loex|extranjeria)\b.*\bart(?:iculo|\.)\s*(?:5[0-9]|6[0-6])\b/, weight: 14, label: 'LO 4/2000 arts. 50-66' },
     { pattern: /\bplazo\s+de\s+cumplimiento\s+voluntario\b|\bprohibicion\s+de\s+entrada\b.*\b(?:anos|expulsion)\b|\borden\s+de\s+expulsion\b/, weight: 12, label: 'Plazo cumplimiento voluntario / expulsión' },
   ],
   12: [
-    { pattern: /\bley\s*12\/2009\b|\bproteccion\s+internacional\b|\bderecho\s+de\s+asilo\b|\bproteccion\s+subsidiaria\b|\brefugiado\b|\boar\b|\boficina\s+de\s+asilo\s+y\s+refugio\b|\bciar\b|\bacnur\b|\bapatrida\b|\bprincipio\s+de\s+no\s+devolucion\b|\bnon[\s-]refoulement\b/, weight: 13, label: 'Asilo y Protección Internacional' },
+    { pattern: /\bley\s*12\/2009\b|\brd\s*865\/2001\b|\breal\s+decreto\s+865\/2001\b|\brd\s*1325\/2003\b|\breal\s+decreto\s+1325\/2003\b|\brd\s*220\/2022\b|\breal\s+decreto\s+220\/2022\b/, weight: 15, label: 'Ley 12/2009 / RD 865/2001 / RD 1325/2003 / RD 220/2022' },
+    { pattern: /\bproteccion\s+internacional\b|\bderecho\s+de\s+asilo\b|\bproteccion\s+subsidiaria\b|\bproteccion\s+temporal\b|\brefugiado\b|\boar\b|\boficina\s+de\s+asilo\s+y\s+refugio\b|\bciar\b|\bacnur\b|\bapatrida(?:s)?\b|\bestatuto\s+de\s+apatrida\b|\bprincipio\s+de\s+no\s+devolucion\b|\bnon[\s-]refoulement\b/, weight: 14, label: 'Asilo, protección subsidiaria, apátridas y protección temporal' },
   ],
   13: [
-    { pattern: /\bley\s*5\/2014\b|\brd\s*2364\/1994\b|\bseguridad\s+privada\b|\bvigilante(?:s)?\s+de\s+seguridad\b|\bescolta\s+privado\b|\bdetective\s+privado\b|\bguarda\s+rural\b|\bjefe\s+de\s+seguridad\b|\bdirector\s+de\s+seguridad\b|\bcentral\s+receptora\s+de\s+alarmas\b/, weight: 13, label: 'Seguridad Privada' },
+    { pattern: /\bley\s*5\/2014\b|\brd\s*2364\/1994\b|\bseguridad\s+privada\b|\bvigilante(?:s)?\s+de\s+seguridad\b|\bescolta\s+privado\b|\bdetective\s+privado\b|\bguarda\s+rural\b|\bjefe\s+de\s+seguridad\b|\bdirector\s+de\s+seguridad\b|\bcentral\s+receptora\s+de\s+alarmas\b/, weight: 14, label: 'Seguridad Privada Ley 5/2014' },
   ],
   14: [
-    { pattern: /\blo\s*4\/2015\b|\bley\s+organica\s+4\/2015\b|\bproteccion\s+de\s+la\s+seguridad\s+ciudadana\b|\bseguridad\s+ciudadana\b/, weight: 12, label: 'LO 4/2015 Seguridad Ciudadana' },
+    { pattern: /\blo\s*4\/2015\b|\bley\s+organica\s+4\/2015\b|\bproteccion\s+de\s+la\s+seguridad\s+ciudadana\b|\bseguridad\s+ciudadana\b/, weight: 14, label: 'LO 4/2015 Seguridad Ciudadana' },
     { pattern: /\bidentificacion\s+de\s+personas\b.*\b(?:6\s+horas|dependencias\s+policiales)\b|\bregistro\s+corporal\s+externo\b|\bdni\b.*\b(?:obligatorio|validez|extravio)\b|\bpasaporte\b.*\b(?:validez|expedicion)\b/, weight: 10, label: 'Identificación / DNI / Seguridad Ciudadana' },
   ],
   15: [
-    { pattern: /\bley\s*8\/2011\b|\brd\s*704\/2011\b|\binfraestructuras?\s+criticas?\b|\bcnpic\b|\boperador\s+critico\b|\bplan\s+nacional\s+de\s+proteccion\s+de\s+infraestructuras\b|\bplan\s+de\s+seguridad\s+del\s+operador\b|\bplan\s+de\s+proteccion\s+especifico\b/, weight: 13, label: 'Infraestructuras Críticas' },
+    { pattern: /\bley\s*8\/2011\b|\brd\s*704\/2011\b|\brdl?\s*12\/2018\b|\breal\s+decreto[\s-]ley\s+12\/2018\b|\binfraestructuras?\s+criticas?\b|\bcnpic\b|\boperador\s+critico\b|\bplan\s+nacional\s+de\s+proteccion\s+de\s+infraestructuras\b|\bplan\s+de\s+seguridad\s+del\s+operador\b|\bplan\s+de\s+proteccion\s+especifico\b/, weight: 14, label: 'Infraestructuras Críticas Ley 8/2011 / RD 704/2011 / RDL 12/2018' },
   ],
   16: [
-    { pattern: /\bcircunstancia(?:s)?\s+(?:agravante|atenuante|eximente|mixta)\b|\breincidencia\b|\balevosia\b|\bensoñamiento\b|\bensanamiento\b|\barrebato\b|\bobcecacion\b|\bmiedo\s+insuperable\b|\bestado\s+de\s+necesidad\b|\blegitima\s+defensa\b/, weight: 12, label: 'Circunstancias modificativas CP' },
+    { pattern: /\bcircunstancia(?:s)?\s+(?:agravante|atenuante|eximente|mixta)\b|\breincidencia\b|\balevosia\b|\bensanamiento\b|\barrebato\b|\bobcecacion\b|\bmiedo\s+insuperable\b|\bestado\s+de\s+necesidad\b|\blegitima\s+defensa\b/, weight: 12, label: 'Circunstancias modificativas CP' },
     { pattern: /\bdolo\s+(?:directo|eventual)\b|\bimprudencia\s+(?:grave|menos\s+grave)\b|\btentativa\s+(?:acabada|inacabada)\b|\bconspiracion\b|\bproposicion\b|\bprovocacion\b|\binductor\b|\bcooperador\s+necesario\b|\bcomplice\b|\berror\s+de\s+(?:tipo|prohibicion)\b|\bretroactividad\s+en\s+las\s+leyes\s+penales\b|\bley(?:es)?\s+penal(?:es)?\s+mas\s+favorable\b|\bcodigo\s+penal\s+vigente\b/, weight: 12, label: 'Teoría del delito / Ley penal CP Libro I' },
     { pattern: /\bpena\s+(?:grave|menos\s+grave|leve|privativa\s+de\s+libertad|de\s+prision\s+permanente)\b|\bconcurso\s+(?:real|ideal|medial)\s+de\s+delitos\b|\bdelito\s+continuado\b|\bprescripcion\s+de\s+(?:los\s+delitos|las\s+penas)\b|\bresponsabilidad\s+penal\s+de\s+las\s+personas\s+juridicas\b|\bart(?:iculo|\.)\s*(?:[1-9]|[1-9]\d|1[0-3]\d)\b.*\b(?:cp|codigo\s+penal)\b/, weight: 12, label: 'CP Libro I (arts. 1-137)' },
   ],
   17: [
-    { pattern: /\bhomicidio\b|\basesinato\b|\binduccion\s+al\s+suicidio\b|\bcooperacion\s+al\s+suicidio\b|\baborto\b|\blesiones\s+al\s+feto\b|\bdelito\s+de\s+lesiones\b|\brina\s+tumultuaria\b|\bdetencion\s+ilegal\b|\bsecuestro\b|\bamenazas\b|\bcoacciones\b|\bmatrimonio\s+forzado\b|\bacecho\b|\bstalking\b|\btrata\s+de\s+seres\s+humanos\b|\btortura\b.*\bcodigo\s+penal\b/, weight: 12, label: 'CP II (Homicidio, lesiones, libertad)' },
-    { pattern: /\b(?:reo\s+de\s+violacion|delito\s+de\s+(?:violacion|agresion\s+sexual|acoso\s+sexual|abuso\s+sexual|exhibicionismo|prostitucion)|descubrimiento\s+y\s+revelacion\s+de\s+secretos|allanamiento\s+de\s+morada|calumnia\b.*\binjuria\b|omision\s+del\s+deber\s+de\s+socorro)\b/, weight: 12, label: 'CP II (Libertad sexual, intimidad, honor)' },
-    { pattern: /\bart(?:iculo|\.)\s*(?:13[89]|1[4-9]\d|2[0-2]\d)\b.*\b(?:cp|codigo\s+penal)\b/, weight: 11, label: 'CP arts. 138-229' },
+    { pattern: /\bhomicidio\b|\basesinato\b|\binduccion\s+al\s+suicidio\b|\bcooperacion\s+al\s+suicidio\b|\baborto\b|\blesiones\s+al\s+feto\b|\bdelito\s+de\s+lesiones\b|\brina\s+tumultuaria\b|\bdetencion\s+ilegal\b|\bsecuestro\b|\bamenazas\b|\bcoacciones\b|\bmatrimonio\s+forzado\b|\bacecho\b|\bstalking\b|\btrata\s+de\s+seres\s+humanos\b|\btortura\b.*\bcodigo\s+penal\b/, weight: 13, label: 'CP II (Homicidio, asesinato, lesiones, detención ilegal, tortura)' },
+    { pattern: /\b(?:reo\s+de\s+violacion|delito\s+de\s+(?:violacion|agresion\s+sexual|acoso\s+sexual|abuso\s+sexual|exhibicionismo|prostitucion)|libertad\s+sexual|omision\s+del\s+deber\s+de\s+socorro)\b/, weight: 12, label: 'CP II (Libertad sexual / personas)' },
+    { pattern: /\bart(?:iculo|\.)\s*(?:13[89]|1[4-8]\d|19[0-4])\b.*\b(?:cp|codigo\s+penal)\b|\b(?:cp|codigo\s+penal)\b.*\bart(?:iculo|\.)\s*(?:13[89]|1[4-8]\d|19[0-4])\b/, weight: 12, label: 'CP arts. 138-194' },
   ],
   18: [
-    { pattern: /\bhurto\b|\brobo\s+con\s+(?:fuerza|violencia|intimidacion)\b|\bescalamiento\b|\bllaves\s+falsas\b|\bextorsion\b|\brobo\s+y\s+hurto\s+de\s+uso\s+de\s+vehiculos\b|\busurpacion\b|\bestafa\b(?!\s+informatica)|\bapropiacion\s+indebida\b|\badministracion\s+desleal\b|\breceptacion\b|\bblanqueo\s+de\s+capitales\b|\bdelito\s+de\s+danos\b(?!\s+informaticos)/, weight: 12, label: 'CP III (Patrimonio)' },
-    { pattern: /\bart(?:iculo|\.)\s*(?:23[4-9]|2[45]\d|26[0-7])\b.*\b(?:cp|codigo\s+penal)\b/, weight: 11, label: 'CP arts. 234-267' },
+    { pattern: /\bhurto\b|\brobo\s+con\s+(?:fuerza|violencia|intimidacion)\b|\bescalamiento\b|\bllaves\s+falsas\b|\bextorsion\b|\brobo\s+y\s+hurto\s+de\s+uso\s+de\s+vehiculos\b|\busurpacion\b|\bestafa\b(?!\s+informatica)|\bapropiacion\s+indebida\b|\badministracion\s+desleal\b|\breceptacion\b|\bblanqueo\s+de\s+capitales\b|\bdelito\s+de\s+danos\b(?!\s+informaticos)/, weight: 13, label: 'CP III (Patrimonio y orden socioeconómico)' },
+    { pattern: /\bart(?:iculo|\.)\s*(?:23[4-9]|2[4-9]\d|30[0-4])\b.*\b(?:cp|codigo\s+penal)\b|\b(?:cp|codigo\s+penal)\b.*\bart(?:iculo|\.)\s*(?:23[4-9]|2[4-9]\d|30[0-4])\b/, weight: 12, label: 'CP arts. 234-304' },
   ],
   19: [
-    { pattern: /\bdelito(?:s)?\s+contra\s+el\s+orden\s+publico\b|\batentado\s+contra\s+la\s+autoridad\b|\bresistencia\s+y\s+desobediencia\b|\bdesordenes\s+publicos\b|\btenencia\s+ilicita\s+de\s+armas\b|\borganizacion\s+criminal\b|\bgrupo\s+criminal\b|\bdelitos\s+de\s+terrorismo\b/, weight: 12, label: 'CP IV (Orden público y atentado)' },
-    { pattern: /\bart(?:iculo|\.)\s*(?:54[4-9]|55\d|56[0-2])\b.*\b(?:cp|codigo\s+penal)\b/, weight: 12, label: 'CP arts. 544-562' },
+    { pattern: /\bdelito(?:s)?\s+contra\s+el\s+orden\s+publico\b|\bdelito(?:s)?\s+contra\s+la\s+administracion\s+publica\b|\batentado\s+contra\s+la\s+autoridad\b|\bresistencia\s+y\s+desobediencia\b|\bdesobediencia\s+grave\b|\bdesordenes\s+publicos\b|\bmalversacion\b|\bomision\s+del\s+deber\s+de\s+perseguir\s+delitos\b|\bprevaricacion\b|\bcohecho\b|\bfalsedad(?:es)?\s+(?:documental(?:es)?|en\s+documento)\b|\btenencia\s+ilicita\s+de\s+armas\b|\borganizacion\s+criminal\b|\bgrupo\s+criminal\b|\bdelitos\s+de\s+terrorismo\b/, weight: 13, label: 'CP IV (Orden público, Admón. Pública y falsedades)' },
+    { pattern: /\bart(?:iculo|\.)\s*(?:39[0-9]|40[0-9]|41[0-9]|43[0-9]|54[4-9]|55\d|56[0-2])\b.*\b(?:cp|codigo\s+penal)\b/, weight: 12, label: 'CP Orden público / Admón. Pública' },
   ],
   20: [
-    { pattern: /\bdelitos?\s+informaticos?\b|\bcibercriminalidad\b.*\bcodigo\s+penal\b|\bart(?:iculo|\.)\s*(?:197\s*bis|197\s*ter|248\.2|264(?:\s*(?:bis|ter|quater))?)\b|\b(?:danos\s+informaticos|estafa\s+informatica|acceso\s+ilicito\s+a\s+sistemas\s+informaticos|interceptacion\s+de\s+datos\s+informaticos)\b/, weight: 13, label: 'Delitos Informáticos CP' },
+    { pattern: /\bdelitos?\s+informaticos?\b|\bintimidad\s+digital\b|\bcibercriminalidad\b.*\bcodigo\s+penal\b|\bart(?:iculo|\.)\s*(?:19[7-9]|20[01]|248\.2|264)(?:\s*(?:bis|ter|quater|quinquies))?\b|\bart(?:iculo|\.)\s*588\s*(?:bis|ter|quater|quinquies|sexies|septies)?\b.*\blecrim\b|\b(?:danos\s+informaticos|estafa\s+informatica|acceso\s+ilicito\s+a\s+sistemas\s+informaticos|interceptacion\s+de\s+datos\s+informaticos|descubrimiento\s+y\s+revelacion\s+de\s+secretos)\b/, weight: 14, label: 'Delitos Informáticos e Intimidad Digital (CP arts. 197-201, 264 / 588 LECrim)' },
   ],
   21: [
-    { pattern: /\blecrim\b|\bley\s+de\s+enjuiciamiento\s+criminal\b|\blo\s*6\/1984\b|\bhabeas\s+corpus\b|\binstruccion\s+(?:de\s+la\s+)?ses\s*1\/2024\b/, weight: 13, label: 'LECrim / Habeas Corpus / Inst. SES 1/2024' },
+    { pattern: /\blecrim\b|\bley\s+de\s+enjuiciamiento\s+criminal\b|\blo\s*6\/1984\b|\bhabeas\s+corpus\b|\btribunal\s+del\s+jurado\b|\blo\s*5\/1995\b|\blo\s*1\/2025\b|\bplanta\s+judicial\b|\bministerio\s+fiscal\b|\binstruccion\s+(?:de\s+la\s+)?ses\s*1\/2024\b/, weight: 14, label: 'LECrim / Ministerio Fiscal / LO 6/1984 / Jurado / LO 1/2025' },
     { pattern: /\b(?:detener\s+por\s+delitos\s+leves|derechos?\s+del\s+detenido|persona\s+detenida|plazo\s+de\s+detencion|72\s+horas|detencion\s+incomunicada|asistencia\s+letrada)\b/, weight: 12, label: 'Detención y derechos del detenido' },
     { pattern: /\b(?:obligacion\s+(?:de|a)\s+denunciar|no\s+obligacion\s+a\s+denunciar|denuncia\s+y\s+querella|querella|atestado\s+policial|policia\s+judicial|entrada\s+y\s+registro|agente\s+encubierto|entrega\s+vigilada|comunica\s+a\s+un\s+organo\s+judicial\s+la\s+existencia\s+de\s+unos\s+hechos)\b/, weight: 11, label: 'Denuncia / querella / diligencias LECrim' },
   ],
   22: [
-    { pattern: /\bley\s*4\/2015\b(?!.*seguridad\s+ciudadana)|\bestatuto\s+de\s+la\s+victima\b|\bvictima\s+directa\b|\bvictima\s+indirecta\b|\boficinas?\s+de\s+asistencia\s+a\s+las\s+victimas\b|\bjusticia\s+restaurativa\b/, weight: 13, label: 'Estatuto de la Víctima Ley 4/2015' },
+    { pattern: /(?<!organica\s)(?<!lo\s)\bley\s*4\/2015\b(?!.*seguridad\s+ciudadana)|\bestatuto\s+de\s+la\s+victima\b|\bvictima\s+directa\b|\bvictima\s+indirecta\b|\boficinas?\s+de\s+asistencia\s+a\s+las\s+victimas\b|\bjusticia\s+restaurativa\b/, weight: 15, label: 'Estatuto de la Víctima Ley 4/2015' },
   ],
   23: [
-    { pattern: /\blo\s*1\/2004\b|\bley\s+organica\s+1\/2004\b|\bviolencia\s+de\s+genero\b|\bviogen\b|\borden\s+de\s+proteccion\b|\bjuzgados?\s+de\s+violencia\s+sobre\s+la\s+mujer\b|\blo\s*3\/2007\b|\bley\s*4\/2023\b|\bvaloracion\s+policial\s+del\s+riesgo\b|\bvpr\b|\bvper\b|\binst\.?\s*ses\s*1\/2025\b/, weight: 13, label: 'Violencia de Género / Igualdad / VioGén' },
+    { pattern: /\blo\s*1\/2004\b|\bley\s+organica\s+1\/2004\b|\bviolencia\s+de\s+genero\b|\bviogen\b|\borden\s+de\s+proteccion\b|\bjuzgados?\s+de\s+violencia\s+sobre\s+la\s+mujer\b|\blo\s*3\/2007\b|\bley\s*4\/2023\b|\blgtbi\b|\bley\s*39\/2006\b|\bley\s+de\s+dependencia\b|\bautonomia\s+personal\s+y\s+atencion\s+a\s+las\s+personas\s+en\s+situacion\s+de\s+dependencia\b|\bvaloracion\s+policial\s+del\s+riesgo\b|\bvpr\b|\bvper\b|\binst\.?\s*ses\s*1\/2025\b/, weight: 14, label: 'LO 1/2004 / LO 3/2007 / Ley 4/2023 / Ley 39/2006' },
   ],
   24: [
-    { pattern: /\bley\s*31\/1995\b|\blprl\b|\brd\s*39\/1997\b|\breal\s+decreto\s+39\/1997\b|\breglamento\s+de\s+los\s+servicios\s+de\s+prevencion\b|\bprevencion\s+de\s+riesgos\s+laborales\b(?!.*(?:policia\s+nacional|rd\s*2\/2006|vial|trafico|conduccion))/, weight: 12, label: 'PRL Ley 31/1995 / RD 39/1997' },
-    { pattern: /\bdelegados?\s+de\s+prevencion\b|\bcomite\s+de\s+seguridad\s+y\s+salud\b|\bevaluacion\s+de\s+riesgos\b|\bequipo\s+de\s+proteccion\s+individual\b|\binsst\b|\briesgo\s+grave\s+e\s+inminente\b|\baccidente\s+de\s+trabajo\b|\benfermedad\s+profesional\b/, weight: 11, label: 'Conceptos PRL Ley 31/1995' },
+    { pattern: /\bley\s*31\/1995\b|\blprl\b|\bprincipios\s+de\s+la\s+accion\s+preventiva\b|\bprevencion\s+de\s+riesgos\s+laborales\b(?!.*(?:policia\s+nacional|rd\s*2\/2006|rd\s*39\/1997|rd\s*67\/2010|vial|trafico|conduccion))/, weight: 12, label: 'PRL Conceptos básicos Ley 31/1995' },
+    { pattern: /\bdelegados?\s+de\s+prevencion\b|\bcomite\s+de\s+seguridad\s+y\s+salud\b|\bevaluacion\s+de\s+riesgos\b|\bequipo\s+de\s+proteccion\s+individual\b|\binsst\b|\briesgo\s+grave\s+e\s+inminente\b|\baccidente\s+de\s+trabajo\b|\benfermedad\s+profesional\b/, weight: 10, label: 'Conceptos básicos PRL' },
   ],
   25: [
-    { pattern: /\brd\s*2\/2006\b|\breal\s+decreto\s+2\/2006\b|\brd\s*67\/2010\b|\breal\s+decreto\s+67\/2010\b|\bcomision\s+de\s+seguridad\s+y\s+salud\s+laboral\s+policial\b|\bprl\s+en\s+la\s+policia\s+nacional\b|\bprevencion\s+de\s+riesgos\s+laborales\s+en\s+la\s+actividad\s+de\s+los\s+funcionarios\s+del\s+cuerpo\s+nacional\s+de\s+policia\b/, weight: 14, label: 'PRL Policía Nacional RD 2/2006 y RD 67/2010' },
+    { pattern: /\brd\s*2\/2006\b|\breal\s+decreto\s+2\/2006\b|\brd\s*67\/2010\b|\breal\s+decreto\s+67\/2010\b|\brd\s*39\/1997\b|\breal\s+decreto\s+39\/1997\b|\breglamento\s+de\s+los\s+servicios\s+de\s+prevencion\b|\bmarco\s+normativo\s+(?:de\s+la\s+|en\s+)?prl\b|\bcomision\s+de\s+seguridad\s+y\s+salud\s+laboral\s+policial\b|\bprl\s+en\s+la\s+policia\s+nacional\b|\bprevencion\s+de\s+riesgos\s+laborales\s+en\s+la\s+actividad\s+de\s+los\s+funcionarios\s+del\s+cuerpo\s+nacional\s+de\s+policia\b/, weight: 16, label: 'Marco normativo PRL: RD 39/1997, RD 67/2010 y RD 2/2006' },
   ],
   26: [
-    { pattern: /\brgpd\b|\breglamento\s*\(ue\)\s*2016\/679\b|\blo\s*3\/2018\b|\blopdgdd\b|\blo\s*7\/2021\b|\bproteccion\s+de\s+datos\b|\baepd\b|\bagencia\s+espanola\s+de\s+proteccion\s+de\s+datos\b|\bdelegado\s+de\s+proteccion\s+de\s+datos\b|\bresponsable\s+del\s+tratamiento\b|\bencargado\s+del\s+tratamiento\b|\bbrecha\s+de\s+seguridad\b.*\bdatos\b/, weight: 13, label: 'Protección de Datos RGPD / LO 3/2018 / LO 7/2021' },
+    { pattern: /\brgpd\b|\breglamento\s*\(ue\)\s*2016\/679\b|\blo\s*3\/2018\b|\bley\s+organica\s+3\/2018\b|\blopdgdd\b|\blo\s*7\/2021\b|\bley\s+organica\s+7\/2021\b|\bproteccion\s+de\s+datos\b|\baepd\b|\bagencia\s+espanola\s+de\s+proteccion\s+de\s+datos\b|\bdelegado\s+de\s+proteccion\s+de\s+datos\b|\bresponsable\s+del\s+tratamiento\b|\bencargado\s+del\s+tratamiento\b|\bbrecha\s+de\s+seguridad\b.*\bdatos\b/, weight: 15, label: 'Protección de Datos RGPD / LO 3/2018 / LO 7/2021' },
   ],
   27: [
     { pattern: /\bderechos\s+humanos\b|\bdudh\b|\bdeclaracion\s+universal\s+de\s+(?:los\s+)?derechos\s+humanos\b|\bcedh\b|\bconvenio\s+europeo\s+de\s+derechos\s+humanos\b|\btedh\b|\btribunal\s+europeo\s+de\s+derechos\s+humanos\b|\bopcat\b|\bprotocolo\s+facultativo\b.*\btortura\b|\bmecanismo\s+nacional\s+de\s+prevencion\s+de\s+la\s+tortura\b|\bcpt\b.*\btortura\b|\bpacto\s+internacional\s+de\s+derechos\b/, weight: 13, label: 'Derechos Humanos / DUDH / CEDH / OPCAT' },
@@ -178,7 +195,7 @@ const TOPIC_RULES: Record<number, TopicRule[]> = {
     { pattern: /\bdrogodependencia\b|\bdrogas?\b|\bestupefacientes?\b|\bpsicotropicos?\b|\bsindrome\s+de\s+abstinencia\b|\btolerancia\s+(?:cruzada|inversa|farmacologica)\b|\bpolitoxicoman\b|\bpnsd\b|\bplan\s+nacional\s+sobre\s+drogas\b|\bopiac(?:eo|eos)\b|\bheroina\b|\bcocaina\b|\bcannabis\b|\bthc\b|\banfetamina\b|\bmdma\b|\bextasis\b|\blsd\b|\bketamina\b|\bfentanilo\b|\bbarbituricos?\b|\bbenzodiacepinas?\b/, weight: 13, label: 'Drogodependencias' },
   ],
   35: [
-    { pattern: /\bdesarrollo\s+sostenible\b|\bagenda\s+2030\b|\bods\b|\bobjetivos\s+de\s+desarrollo\s+sostenible\b|\binforme\s+brundtland\b|\bprotocolo\s+de\s+kioto\b|\bacuerdo\s+de\s+paris\b|\bcumbre\s+de\s+rio\b|\bhuella\s+(?:ecologica|de\s+carbono)\b|\befecto\s+invernadero\b|\beconomia\s+circular\b|\bbiodiversidad\b|\bcambio\s+climatico\b/, weight: 13, label: 'Desarrollo Sostenible y Agenda 2030' },
+    { pattern: /(?<!organica\s)(?<!lo\s)\bley\s*7\/2021\b(?!.*proteccion\s+de\s+datos)|\bcambio\s+climatico\b|\btransicion\s+energetica\b|\bdesarrollo\s+sostenible\b|\bagenda\s+2030\b|\bods\b|\bobjetivos\s+de\s+desarrollo\s+sostenible\b|\binforme\s+brundtland\b|\bprotocolo\s+de\s+kioto\b|\bacuerdo\s+de\s+paris\b|\bcumbre\s+de\s+rio\b|\bhuella\s+(?:ecologica|de\s+carbono)\b|\befecto\s+invernadero\b|\beconomia\s+circular\b|\bbiodiversidad\b/, weight: 15, label: 'Ley 7/2021 Cambio Climático / Agenda 2030 / ODS / Desarrollo Sostenible' },
   ],
   36: [
     { pattern: /\bngle\b|\bgramatica\b|\bmorfologia\b|\bsintaxis\b|\boracion\s+(?:subordinada|coordinada|yuxtapuesta|impersonal|pasiva|reflexiva)\b|\bcomplemento\s+(?:directo|indirecto|circunstancial|de\s+regimen|predicativo|agente)\b|\bsintagma\s+(?:nominal|verbal|adjetival|preposicional|adverbial)\b|\bpronombre\b|\badverbio\b|\bconjuncion\b|\bpreposicion\b|\bleismo\b|\blaismo\b|\bloismo\b|\bdequeismo\b|\bqueismo\b|\bsubjuntivo\b|\bperifrasis\s+verbal\b/, weight: 12, label: 'Gramática NGLE' },
@@ -202,13 +219,13 @@ const TOPIC_RULES: Record<number, TopicRule[]> = {
     { pattern: /\breglamento\s+de\s+armas\b|\brd\s*137\/1993\b|\brd\s*726\/2020\b|\barmas?\s+de\s+fuego\b|\blicencia\s+de\s+armas\b|\bguia\s+de\s+pertenencia\b|\b(?:1ª|2ª|3ª|4ª|5ª|6ª|7ª|primera|segunda|tercera|cuarta|quinta|sexta|septima)\s+categoria\b.*\barma|\bcartucheria\b|\banima\s+(?:lisa|rayada)\b|\bcalibre\b|\bpercutor\b|\bcerrojo\b|\bpolvora\b|\bescopeta\b|\brevolver\b|\bpistola\b|\bcarabina\b|\barmas?\s+prohibidas?\b|\bbalistica\b/, weight: 13, label: 'Armas de Fuego RD 137/1993 y RD 726/2020' },
   ],
   43: [
-    { pattern: /\bvehiculo(?:s)?\s+prioritario(?:s)?\b|\bsenal\s+v[\s-]?1\b|\brd\s*1428\/2003\b|\brdl\s*6\/2015\b|\breglamento\s+general\s+de\s+circulacion\b|\breglamento\s+general\s+de\s+vehiculos\b|\bservicio\s+urgente\b|\baparato\s+emisor\s+de\s+senales\s+luminosas\b|\bprioridad\s+de\s+paso\b.*\b(?:prioritario|urgente|policia)\b|\bart(?:iculo|\.)\s*(?:67|68|69|70)\b.*\b(?:rgc|1428\/2003|circulacion)\b/, weight: 13, label: 'Vehículo Prioritario y Señal V-1' },
+    { pattern: /\bvehiculo(?:s)?\s+prioritario(?:s)?\b|\bsenal\s+v[\s-]?1\b|\bcarril\s+de\s+emergencia\b|\brd\s*1428\/2003\b|\brdl\s*6\/2015\b|\breglamento\s+general\s+de\s+circulacion\b|\breglamento\s+general\s+de\s+vehiculos\b|\bservicio\s+urgente\b|\baparato\s+emisor\s+de\s+senales\s+luminosas\b|\bprioridad\s+de\s+paso\b.*\b(?:prioritario|urgente|policia)\b|\bart(?:iculo|\.)\s*(?:67|68|69|70)\b.*\b(?:rgc|1428\/2003|circulacion|urgencia|prioritario)\b/, weight: 14, label: 'Vehículo Prioritario, RGC arts. 67-70, Señal V-1 y carril de emergencia' },
   ],
   44: [
-    { pattern: /\bseguridad\s+(?:activa|pasiva)\b.*\b(?:vehiculo|conduccion|coche|abs|esp|airbag)\b|\b(?:adas|abs|esp|ebs|bas|asr|airbag|cinturon\s+de\s+seguridad|reposacabezas|aquaplaning|subviraje|sobreviraje|distancia\s+de\s+(?:frenado|reaccion|detencion)|conduccion\s+(?:defensiva|evasiva|policial|en\s+condiciones\s+adversas)|transferencia\s+de\s+masas)\b/, weight: 13, label: 'Seguridad en la Conducción y ADAS' },
+    { pattern: /\bseguridad\s+(?:activa|pasiva)\b|\b(?:adas|abs|esp|ebs|bas|asr|airbag|cinturon\s+de\s+seguridad|reposacabezas|aquaplaning|subviraje|sobreviraje|tiempo\s+de\s+reaccion|distancia\s+de\s+(?:frenado|reaccion|detencion)|conduccion\s+(?:defensiva|evasiva|policial|en\s+condiciones\s+adversas)|transferencia\s+de\s+masas)\b/, weight: 14, label: 'Seguridad activa/pasiva, ABS/ESP/ADAS y tiempo de reacción' },
   ],
   45: [
-    { pattern: /\bprl\s+en\s+seguridad\s+vial\b|\bseguridad\s+vial\s+laboral\b|\baccidente\s+in\s+itinere\b|\baccidente\s+en\s+mision\b|\bfactor\s+(?:humano|via|vehiculo)\b.*\b(?:vial|accidente|trafico|conduccion)\b|\bfatiga\s+al\s+volante\b|\bsomnolencia\b.*\bconduccion\b|\balcoholemia\b.*\b(?:tasa|conductor|novel|profesional)\b|\bplan\s+de\s+movilidad\s+vial\b|\btrinomio\s+de\s+la\s+seguridad\s+vial\b/, weight: 12, label: 'PRL en Seguridad Vial' },
+    { pattern: /\bprl\s+en\s+seguridad\s+vial\b|\briesgos?\s+laborales?\s+en\s+seguridad\s+vial\b|\bseguridad\s+vial\s+laboral\b|\baccidente(?:s)?\s+in\s+itinere\b|\baccidente(?:s)?\s+en\s+mision\b|\bmantenimiento\s+preventivo\b.*\b(?:vehiculo|neumatico|freno|vial|coche|aceite)\b|\bmantenimiento\s+preventivo\s+del\s+vehiculo\b|\bfactor\s+(?:humano|via|vehiculo)\b.*\b(?:vial|accidente|trafico|conduccion)\b|\bfatiga\s+al\s+volante\b|\bsomnolencia\b.*\bconduccion\b|\balcoholemia\b|\btasa\s+de\s+alcohol\b|\bplan\s+de\s+movilidad\s+vial\b|\btrinomio\s+de\s+la\s+seguridad\s+vial\b/, weight: 14, label: 'PRL en Seguridad Vial, alcoholemia, mantenimiento preventivo e in itinere' },
   ],
 };
 
@@ -230,8 +247,10 @@ export interface LocalTopicClassification {
   matchedLabels: string[];
 }
 
-export function isTopicVerified(q: Pick<StudyQuestion, 'topicVerifiedVersion'>): boolean {
-  return q.topicVerifiedVersion === CURRENT_TOPIC_AUDIT_VERSION;
+export function isTopicVerified(
+  q: Pick<StudyQuestion, 'topicVerifiedVersion' | 'topicLocked'>
+): boolean {
+  return q.topicLocked === true || q.topicVerifiedVersion === CURRENT_TOPIC_AUDIT_VERSION;
 }
 
 export function countPendingTopicVerification(bank: readonly StudyQuestion[]): number {
@@ -247,7 +266,7 @@ export function countPendingTopicVerification(bank: readonly StudyQuestion[]): n
  * using ONLY question content (`enunciado`, `opciones`, `retroalimentacion`, `ref`).
  */
 export function classifyQuestionTopicLocally(
-  q: Pick<StudyQuestion, 'bloque' | 'tema' | 'enunciado' | 'opciones' | 'retroalimentacion' | 'ref'>
+  q: Pick<StudyQuestion, 'bloque' | 'tema' | 'topicNumber' | 'enunciado' | 'opciones' | 'retroalimentacion' | 'ref'>
 ): LocalTopicClassification {
   const stem = normalizeMatchText(q.enunciado || '');
   const opts = normalizeMatchText((q.opciones || []).map((o) => o?.texto || '').join(' '));
@@ -297,7 +316,6 @@ export function classifyQuestionTopicLocally(
     let total = 0;
     const labels: string[] = [];
     for (const rule of rules) {
-      // Matches in the stem carry full weight; matches only in options/retro carry slightly lower weight
       if (rule.pattern.test(stem)) {
         total += rule.weight * 1.25;
         labels.push(rule.label);
@@ -311,10 +329,32 @@ export function classifyQuestionTopicLocally(
     }
   }
 
-  // Disambiguation refinements for high-overlap pairs:
-  // 1) Extranjería T11 (sanciones/expulsión/CIE) vs T10 (estancia/residencia/RD 240/2007):
-  //    T10 matches generic "LO 4/2000" / "extranjería", so when T11 has a strong sanction/expulsion signal
-  //    (>= 10), penalize T10 generic LO 4/2000 overlap unless RD 240/2007 is explicitly present.
+  // ============================================================================
+  // PRIORITY 2 DETERMINISTIC DISAMBIGUATION GUARDS
+  // ============================================================================
+
+  // Guard 1: LO 4/2015 (Seguridad Ciudadana -> T14) vs Ley 4/2015 (Estatuto de la Víctima -> T22)
+  const hasLO4_2015 = /\b(?:lo\s*4\/2015|ley\s+organica\s+4\/2015)\b/.test(fullText);
+  const hasLey4_2015Victima =
+    /(?<!organica\s)(?<!lo\s)\bley\s*4\/2015\b/.test(fullText) ||
+    /\bestatuto\s+de\s+la\s+victima\b/.test(fullText);
+  if (hasLO4_2015 && !/\bestatuto\s+de\s+la\s+victima\b/.test(fullText)) {
+    scores.delete(22);
+  } else if (hasLey4_2015Victima && !hasLO4_2015) {
+    scores.delete(14);
+  }
+
+  // Guard 2: LO 7/2021 (Protección de Datos Penal -> T26) vs Ley 7/2021 (Cambio Climático -> T35)
+  const hasLO7_2021 = /\b(?:lo\s*7\/2021|ley\s+organica\s+7\/2021)\b/.test(fullText);
+  const hasLey7_2021Clima =
+    /(?<!organica\s)(?<!lo\s)\bley\s*7\/2021\b/.test(fullText) && !hasLO7_2021;
+  if (hasLO7_2021) {
+    scores.delete(35);
+  } else if (hasLey7_2021Clima) {
+    scores.delete(26);
+  }
+
+  // Guard 3: Extranjería T11 (sanciones/expulsión/CIE arts. 50-66) vs T10 (entrada/residencia/RD 240/2007)
   const t10 = scores.get(10);
   const t11 = scores.get(11);
   if (t11 && t11.score >= 10 && t10 && !/\brd\s*240\/2007\b/.test(fullText)) {
@@ -323,25 +363,45 @@ export function classifyQuestionTopicLocally(
     else scores.set(10, { score: reduced, labels: t10.labels });
   }
 
-  // 2) PRL Policía Nacional (T25: RD 2/2006 / RD 67/2010) overrides general PRL (T24)
+  // Guard 4: Asilo / Protección Internacional (T12) overrides generic extranjería (T10)
+  const t12 = scores.get(12);
+  if (t12 && t12.score >= 12 && scores.has(10)) {
+    const cur10 = scores.get(10)!;
+    const reduced = Math.max(0, Number((cur10.score - 10).toFixed(2)));
+    if (reduced <= 0) scores.delete(10);
+    else scores.set(10, { score: reduced, labels: cur10.labels });
+  }
+
+  // Guard 5: Marco normativo PRL (T25: RD 39/1997, RD 67/2010, RD 2/2006) overrides general PRL (T24)
+  // AND strictly prevents RD 2/2006 from landing in Tema 8 (DGP)
   const t24 = scores.get(24);
   const t25 = scores.get(25);
-  if (t25 && t25.score >= 11 && t24) {
-    const reduced = Math.max(0, Number((t24.score - 9).toFixed(2)));
-    if (reduced <= 0) scores.delete(24);
-    else scores.set(24, { score: reduced, labels: t24.labels });
+  if (t25 && t25.score >= 11) {
+    if (t24) {
+      const reduced = Math.max(0, Number((t24.score - 12).toFixed(2)));
+      if (reduced <= 0) scores.delete(24);
+      else scores.set(24, { score: reduced, labels: t24.labels });
+    }
+    if (/\brd\s*2\/2006\b|\breal\s+decreto\s+2\/2006\b|\bprl\s+en\s+la\s+policia\s+nacional\b/.test(fullText)) {
+      scores.delete(8);
+    }
   }
 
-  // 3) Delitos informáticos CP (T20) vs Ciberdelincuencia técnica (T41) / Patrimonio (T18)
+  // Guard 6: Delitos informáticos e intimidad digital (T20: arts. 197-201, 264, 588 LECrim)
+  // overrides generic T17 / T18 / T21 overlap
   const t20 = scores.get(20);
-  const t18 = scores.get(18);
-  if (t20 && t20.score >= 11 && t18 && /\b(?:informatic|197\s*bis|264|248\.2)\b/.test(fullText)) {
-    const reduced = Math.max(0, Number((t18.score - 10).toFixed(2)));
-    if (reduced <= 0) scores.delete(18);
-    else scores.set(18, { score: reduced, labels: t18.labels });
+  if (t20 && t20.score >= 11) {
+    for (const rival of [17, 18, 21] as const) {
+      const entry = scores.get(rival);
+      if (entry && /\b(?:informatic|intimidad\s+digital|197|198|199|200|201|264|248\.2|588)\b/.test(fullText)) {
+        const reduced = Math.max(0, Number((entry.score - 11).toFixed(2)));
+        if (reduced <= 0) scores.delete(rival);
+        else scores.set(rival, { score: reduced, labels: entry.labels });
+      }
+    }
   }
 
-  // 4) Delitos de odio art. 510 CP (T30) overrides general Penal (T16)
+  // Guard 7: Delitos de odio art. 510 CP (T30) overrides general Penal (T16)
   const t30 = scores.get(30);
   const t16 = scores.get(16);
   if (t30 && t30.score >= 11 && t16) {
@@ -350,12 +410,48 @@ export function classifyQuestionTopicLocally(
     else scores.set(16, { score: reduced, labels: t16.labels });
   }
 
+  // Guard 8: PRL en Seguridad Vial (T45) overrides generic PRL (T24) when road safety / in itinere / alcoholemia
+  const t45 = scores.get(45);
+  if (t45 && t45.score >= 11 && scores.has(24)) {
+    const cur24 = scores.get(24)!;
+    const reduced = Math.max(0, Number((cur24.score - 10).toFixed(2)));
+    if (reduced <= 0) scores.delete(24);
+    else scores.set(24, { score: reduced, labels: cur24.labels });
+  }
+
+  // Guard 9: Seguridad activa/pasiva/ADAS/tiempo de reacción (T44) & PRL en Seguridad Vial (T45)
+  // disambiguate cleanly from Vehículo Prioritario / Señal V-1 / RGC (T43)
+  const t44 = scores.get(44);
+  if (
+    t44 &&
+    t44.score >= 12 &&
+    scores.has(43) &&
+    !/\bsenal\s+v[\s-]?1\b|\bcarril\s+de\s+emergencia\b|\brd\s*1428\/2003\b/.test(fullText)
+  ) {
+    const cur43 = scores.get(43)!;
+    const reduced = Math.max(0, Number((cur43.score - 12).toFixed(2)));
+    if (reduced <= 0) scores.delete(43);
+    else scores.set(43, { score: reduced, labels: cur43.labels });
+  }
+  if (
+    t45 &&
+    t45.score >= 12 &&
+    scores.has(43) &&
+    !/\bsenal\s+v[\s-]?1\b|\bcarril\s+de\s+emergencia\b/.test(fullText)
+  ) {
+    const cur43 = scores.get(43)!;
+    const reduced = Math.max(0, Number((cur43.score - 12).toFixed(2)));
+    if (reduced <= 0) scores.delete(43);
+    else scores.set(43, { score: reduced, labels: cur43.labels });
+  }
+
   // Rank candidates
   const ranked = Array.from(scores.entries()).sort((a, b) => b[1].score - a[1].score);
   const best = ranked[0] ?? null;
   const second = ranked[1] ?? null;
 
-  const currentTema = typeof q.tema === 'number' && q.tema >= 1 && q.tema <= 45 ? q.tema : null;
+  const resolvedCurrent = resolveQuestionTopicNumber(q);
+  const currentTema = resolvedCurrent >= 1 && resolvedCurrent <= 45 ? resolvedCurrent : null;
   const currentScore = currentTema !== null ? (scores.get(currentTema)?.score ?? 0) : 0;
 
   if (!best) {
@@ -390,7 +486,6 @@ export function classifyQuestionTopicLocally(
     currentScore <= 3 &&
     (secondBestScore === 0 || bestEntry.score - secondBestScore >= 3 || bestEntry.score >= secondBestScore * 1.35);
 
-  // Also reassign when bestScore is overwhelming (>= 15) and at least double currentScore
   const overwhelminglyBeatsCurrent =
     bestTema !== currentTema &&
     bestEntry.score >= 15 &&
@@ -419,11 +514,121 @@ export function classifyQuestionTopicLocally(
   };
 }
 
+export interface StrictTopicHierarchyResult {
+  topicNumber: number; // 1..45 or 0 (Sin clasificar / Revisar)
+  topicName: string;
+  bloque: StudyQuestionBlock;
+  source: 'explicit' | 'deterministic' | 'unclassified';
+  confidence: 'high' | 'low';
+  reason: string;
+}
+
+/**
+ * Strict 3-priority classification engine (Priority 1 + Priority 2 deterministic stages):
+ * - Priority 1: Explicit document / answer-key topic tag (e.g. "Tema 22: Estatuto de la víctima")
+ *   is ALWAYS preserved verbatim without overwriting via generic heuristics.
+ * - Priority 2: Deterministic disambiguation rules (LO 4/2015 vs Ley 4/2015, RD 2/2006 -> T25, etc.).
+ * - Fallback: Returns `topicNumber: 0` ("Sin clasificar / Revisar") — NEVER defaults to Tema 1.
+ */
+export function classifyQuestionWithStrictHierarchy(params: {
+  explicitTopicHint?: number | string | null;
+  documentText?: string;
+  question: Pick<
+    StudyQuestion,
+    'bloque' | 'tema' | 'topicNumber' | 'enunciado' | 'opciones' | 'retroalimentacion' | 'ref'
+  >;
+}): StrictTopicHierarchyResult {
+  if (params.question.bloque === 'INGLES') {
+    return {
+      topicNumber: 0,
+      topicName: 'Inglés',
+      bloque: 'INGLES',
+      source: 'explicit',
+      confidence: 'high',
+      reason: 'Bloque Inglés',
+    };
+  }
+  if (params.question.bloque === 'PSICOTECNICOS') {
+    return {
+      topicNumber: 0,
+      topicName: 'Psicotécnicos',
+      bloque: 'PSICOTECNICOS',
+      source: 'explicit',
+      confidence: 'high',
+      reason: 'Bloque Psicotécnicos',
+    };
+  }
+
+  // Priority 1: Explicit topic tag from document / header / hint
+  const explicitFromHint = extractExactTopicNumber(params.explicitTopicHint);
+  if (explicitFromHint !== null && explicitFromHint >= 1 && explicitFromHint <= 45) {
+    return {
+      topicNumber: explicitFromHint,
+      topicName: getCanonicalTopicName(explicitFromHint),
+      bloque: 'TEORIA',
+      source: 'explicit',
+      confidence: 'high',
+      reason: `Etiqueta explícita del documento (Tema ${explicitFromHint})`,
+    };
+  }
+
+  const explicitFromDoc = params.documentText
+    ? extractExplicitTopicTagFromText(params.documentText)
+    : null;
+  if (explicitFromDoc !== null && explicitFromDoc >= 1 && explicitFromDoc <= 45) {
+    return {
+      topicNumber: explicitFromDoc,
+      topicName: getCanonicalTopicName(explicitFromDoc),
+      bloque: 'TEORIA',
+      source: 'explicit',
+      confidence: 'high',
+      reason: `Etiqueta explícita del documento (Tema ${explicitFromDoc})`,
+    };
+  }
+
+  // Priority 2: Deterministic disambiguation rules
+  const local = classifyQuestionTopicLocally(params.question);
+  if (local.bestBloque === 'INGLES') {
+    return {
+      topicNumber: 0,
+      topicName: 'Inglés',
+      bloque: 'INGLES',
+      source: 'deterministic',
+      confidence: 'high',
+      reason: 'Detectada pregunta de idioma inglés',
+    };
+  }
+  if (
+    local.bestTema !== null &&
+    local.bestTema >= 1 &&
+    local.bestTema <= 45 &&
+    (local.confidence === 'high' || local.bestScore >= 10)
+  ) {
+    return {
+      topicNumber: local.bestTema,
+      topicName: getCanonicalTopicName(local.bestTema),
+      bloque: 'TEORIA',
+      source: 'deterministic',
+      confidence: 'high',
+      reason: local.matchedLabels.slice(0, 2).join(' · ') || `Regla determinista Tema ${local.bestTema}`,
+    };
+  }
+
+  // Never default to Tema 1 on uncertainty
+  return {
+    topicNumber: UNCLASSIFIED_TOPIC_NUMBER,
+    topicName: UNCLASSIFIED_TOPIC_NAME,
+    bloque: 'TEORIA',
+    source: 'unclassified',
+    confidence: 'low',
+    reason: 'Sin señal determinista inequívoca (pendiente de revisión o clasificación IA)',
+  };
+}
+
 export interface LocalBankReclassificationResult {
   nextQuestions: StudyQuestion[];
   changedQuestions: StudyQuestion[];
   movedCount: number;
-  /** Number of questions verified strictly as matching their current topic with high local confidence */
   locallyConfirmedCount: number;
   movedFromCounts: Record<number, number>;
   movedToCounts: Record<number, number>;
@@ -431,11 +636,10 @@ export interface LocalBankReclassificationResult {
 
 /**
  * Runs instant deterministic topic reclassification across the entire question bank (< 50ms for 5,000 Qs).
+ * - NEVER touches questions with `topicLocked === true` (even if `forceAll` is true).
  * - Never overwrites questions already verified by AI/user with `CURRENT_TOPIC_AUDIT_VERSION`
  *   unless `forceAll` is explicitly true.
- * - Moves clearly misclassified questions immediately to their true official `tema` (1..45) or `INGLES`.
- * - Stamps `topicVerifiedVersion` ONLY when high-confidence unambiguous evidence confirms the topic
- *   (so ambiguous/generic questions remain eligible for Gemini pre-test & background verification).
+ * - Moves clearly misclassified questions immediately to their true official `tema`/`topicNumber` (1..45) or `INGLES`.
  */
 export function reclassifyQuestionBankLocally(
   questions: readonly StudyQuestion[],
@@ -450,6 +654,10 @@ export function reclassifyQuestionBankLocally(
   let locallyConfirmedCount = 0;
 
   for (const q of questions) {
+    if (q.topicLocked === true) {
+      nextQuestions.push(q);
+      continue;
+    }
     if (!forceAll && isTopicVerified(q)) {
       nextQuestions.push(q);
       continue;
@@ -458,10 +666,21 @@ export function reclassifyQuestionBankLocally(
     const res = classifyQuestionTopicLocally(q);
 
     if (res.shouldReassign) {
+      const nextTema = res.bestBloque === 'TEORIA' ? (res.bestTema ?? UNCLASSIFIED_TOPIC_NUMBER) : null;
+      const nextTopicNumber = res.bestBloque === 'TEORIA' ? (nextTema ?? UNCLASSIFIED_TOPIC_NUMBER) : 0;
+      const nextTopicName =
+        res.bestBloque === 'INGLES'
+          ? 'Inglés'
+          : res.bestBloque === 'PSICOTECNICOS'
+            ? 'Psicotécnicos'
+            : getCanonicalTopicName(nextTopicNumber);
+
       const updated: StudyQuestion = {
         ...q,
         bloque: res.bestBloque,
-        tema: res.bestBloque === 'TEORIA' ? res.bestTema : null,
+        tema: nextTema,
+        topicNumber: nextTopicNumber,
+        topicName: nextTopicName,
         topicVerifiedVersion: res.confidence === 'high' ? CURRENT_TOPIC_AUDIT_VERSION : q.topicVerifiedVersion,
       };
       nextQuestions.push(updated);
@@ -476,7 +695,6 @@ export function reclassifyQuestionBankLocally(
       continue;
     }
 
-    // If current topic is strongly confirmed with zero conflicting topics, stamp verified locally
     if (
       res.confidence === 'high' &&
       res.bestBloque === q.bloque &&
@@ -484,8 +702,16 @@ export function reclassifyQuestionBankLocally(
       res.currentScore >= 12 &&
       res.secondBestScore <= 4
     ) {
+      const nextTopicNumber = q.bloque === 'TEORIA' ? (q.tema ?? UNCLASSIFIED_TOPIC_NUMBER) : 0;
       const stamped: StudyQuestion = {
         ...q,
+        topicNumber: nextTopicNumber,
+        topicName:
+          q.bloque === 'TEORIA'
+            ? getCanonicalTopicName(nextTopicNumber)
+            : q.bloque === 'INGLES'
+              ? 'Inglés'
+              : 'Psicotécnicos',
         topicVerifiedVersion: CURRENT_TOPIC_AUDIT_VERSION,
       };
       nextQuestions.push(stamped);
@@ -508,11 +734,7 @@ export function reclassifyQuestionBankLocally(
 }
 
 /**
- * Picks unverified questions to send to `/api/study/verify-topic-questions`,
- * prioritizing:
- * 1) Suspect questions inside `priorityTemas` (questions with zero local evidence for their tagged topic)
- * 2) Other unverified questions inside `priorityTemas`
- * 3) If `restrictToPriorityTemas` is false, remaining unverified questions across the whole bank
+ * Picks unverified, unlocked questions to send to `/api/study/verify-topic-questions`.
  */
 export function pickPendingTopicVerificationBatch(
   bank: readonly StudyQuestion[],
@@ -523,7 +745,7 @@ export function pickPendingTopicVerificationBatch(
     skipIds?: ReadonlySet<string>;
   } = {}
 ): StudyQuestion[] {
-  const safeSize = Math.max(1, Math.min(40, Math.round(options.batchSize ?? 25)));
+  const safeSize = Math.max(1, Math.min(40, Math.round(options.batchSize ?? 20)));
   const prioritySet = new Set(options.priorityTemas ?? []);
   const restrict = Boolean(options.restrictToPriorityTemas);
   const skip = options.skipIds;
@@ -534,19 +756,21 @@ export function pickPendingTopicVerificationBatch(
   const tier4UnverifiedOther: StudyQuestion[] = [];
 
   for (const q of bank) {
+    if (q.topicLocked === true) continue;
     if (isTopicVerified(q)) continue;
     if (skip && skip.has(q.id)) continue;
     if (q.bloque === 'PSICOTECNICOS') continue;
 
-    const inPriority = prioritySet.size > 0 && q.tema !== null && prioritySet.has(q.tema);
+    const topicNum = resolveQuestionTopicNumber(q);
+    const inPriority = prioritySet.size > 0 && topicNum >= 0 && prioritySet.has(topicNum);
     if (restrict && !inPriority) continue;
 
     const cls = classifyQuestionTopicLocally(q);
     if (inPriority) {
-      if (cls.isSuspectForCurrentTema) tier1SuspectPriority.push(q);
+      if (cls.isSuspectForCurrentTema || topicNum === 0) tier1SuspectPriority.push(q);
       else tier2UnverifiedPriority.push(q);
     } else {
-      if (cls.isSuspectForCurrentTema) tier3SuspectOther.push(q);
+      if (cls.isSuspectForCurrentTema || topicNum === 0) tier3SuspectOther.push(q);
       else tier4UnverifiedOther.push(q);
     }
   }
@@ -562,13 +786,19 @@ export function pickPendingTopicVerificationBatch(
 export interface TopicVerificationVerdict {
   id: string;
   bloque: StudyQuestionBlock;
-  tema: number | null;
+  tema?: number | null;
+  topicNumber?: number;
+  confidence?: 'high' | 'low';
+  reason?: string;
   motivo?: string;
 }
 
 /**
  * Applies verified topic verdicts returned by `/api/study/verify-topic-questions`
- * into the question bank, stamping `topicVerifiedVersion` and counting moved questions.
+ * into the question bank.
+ * - NEVER modifies `topicLocked === true` questions.
+ * - If `confidence === 'low'` or `topicNumber`/`tema` is outside 1..45, assigns `0` ("Sin clasificar / Revisar")
+ *   instead of ever defaulting to Tema 1!
  */
 export function applyTopicVerificationVerdicts(
   batchQuestions: readonly StudyQuestion[],
@@ -590,6 +820,7 @@ export function applyTopicVerificationVerdicts(
   let confirmedCount = 0;
 
   for (const q of batchQuestions) {
+    if (q.topicLocked === true) continue;
     const verdict = byId.get(q.id);
     if (!verdict) continue;
 
@@ -597,17 +828,44 @@ export function applyTopicVerificationVerdicts(
       verdict.bloque === 'INGLES' || verdict.bloque === 'PSICOTECNICOS'
         ? verdict.bloque
         : 'TEORIA';
-    const nextTema: number | null =
-      nextBloque === 'TEORIA'
-        ? typeof verdict.tema === 'number' &&
-          Number.isInteger(verdict.tema) &&
-          verdict.tema >= 1 &&
-          verdict.tema <= 45
-          ? verdict.tema
-          : q.tema ?? 1
-        : null;
 
-    const moved = nextBloque !== q.bloque || nextTema !== q.tema;
+    let nextTema: number | null = null;
+    let nextTopicNumber = 0;
+    let nextTopicName =
+      nextBloque === 'INGLES'
+        ? 'Inglés'
+        : nextBloque === 'PSICOTECNICOS'
+          ? 'Psicotécnicos'
+          : UNCLASSIFIED_TOPIC_NAME;
+
+    if (nextBloque === 'TEORIA') {
+      const candidateNum =
+        typeof verdict.topicNumber === 'number'
+          ? verdict.topicNumber
+          : typeof verdict.tema === 'number'
+            ? verdict.tema
+            : null;
+      const isValidCandidate =
+        candidateNum !== null &&
+        Number.isInteger(candidateNum) &&
+        candidateNum >= 1 &&
+        candidateNum <= 45;
+
+      if (verdict.confidence === 'low' || !isValidCandidate) {
+        nextTema = UNCLASSIFIED_TOPIC_NUMBER;
+        nextTopicNumber = UNCLASSIFIED_TOPIC_NUMBER;
+        nextTopicName = UNCLASSIFIED_TOPIC_NAME;
+      } else {
+        nextTema = candidateNum;
+        nextTopicNumber = candidateNum;
+        nextTopicName = getCanonicalTopicName(candidateNum);
+      }
+    }
+
+    const currentTopicNum = resolveQuestionTopicNumber(q);
+    const moved =
+      nextBloque !== q.bloque ||
+      (nextBloque === 'TEORIA' && nextTopicNumber !== currentTopicNum);
     if (moved) movedCount += 1;
     else confirmedCount += 1;
 
@@ -615,9 +873,313 @@ export function applyTopicVerificationVerdicts(
       ...q,
       bloque: nextBloque,
       tema: nextTema,
+      topicNumber: nextTopicNumber,
+      topicName: nextTopicName,
       topicVerifiedVersion: CURRENT_TOPIC_AUDIT_VERSION,
     });
   }
 
   return { updates, movedCount, confirmedCount };
+}
+
+// ============================================================================
+// BANK AUDIT MODAL ENGINE (PHASE 1 DETERMINISTIC + PHASE 2 AI REVIEW TABLE)
+// ============================================================================
+
+export type TopicAuditScope = 'all' | number; // 'all', 0 (Sin clasificar), or 1..45
+
+export interface TopicAuditProposal {
+  questionId: string;
+  enunciado: string;
+  currentBloque: StudyQuestionBlock;
+  currentTopicNumber: number; // 0..45 for TEORIA, -1 for non-TEORIA
+  proposedBloque: StudyQuestionBlock;
+  proposedTopicNumber: number; // 0..45 for TEORIA, -1 for non-TEORIA
+  confidence: 'high' | 'low';
+  reason: string;
+  source: 'deterministic' | 'ai';
+  selected: boolean;
+}
+
+export interface Phase1AuditSummary {
+  proposals: TopicAuditProposal[];
+  scannedCount: number;
+  skippedLockedCount: number;
+  malformedCount: number;
+  misclassifiedCount: number;
+  /** Unlocked TEORIA questions inside scope that Phase 1 did not deterministically resolve and can be sent to Phase 2 AI */
+  aiCandidates: StudyQuestion[];
+}
+
+function matchesAuditScope(q: StudyQuestion, scope: TopicAuditScope): boolean {
+  if (scope === 'all') return true;
+  if (q.bloque !== 'TEORIA') return false;
+  return resolveQuestionTopicNumber(q) === scope;
+}
+
+/**
+ * Phase 1 (instant, 0 AI calls) bank audit:
+ * - Strictly skips `topicLocked === true` questions.
+ * - Detects malformed `topicNumber` / `tema` / missing canonical `topicName`.
+ * - Detects obvious cross-topic misclassifications via Priority 2 deterministic rules
+ *   (e.g., RD 2/2006 in T8 -> T25, Ley 4/2015 in T14 -> T22, Ley 7/2021 in T26 -> T35, etc.).
+ * - Never modifies the bank directly: returns reviewable proposals with checkboxes.
+ */
+export function buildPhase1DeterministicAuditProposals(
+  questions: readonly StudyQuestion[],
+  scope: TopicAuditScope = 'all'
+): Phase1AuditSummary {
+  const proposals: TopicAuditProposal[] = [];
+  const aiCandidates: StudyQuestion[] = [];
+  let scannedCount = 0;
+  let skippedLockedCount = 0;
+  let malformedCount = 0;
+  let misclassifiedCount = 0;
+
+  for (const q of questions) {
+    if (!matchesAuditScope(q, scope)) continue;
+
+    if (q.topicLocked === true) {
+      skippedLockedCount += 1;
+      continue;
+    }
+
+    scannedCount += 1;
+    if (q.bloque === 'PSICOTECNICOS') continue;
+
+    const currentTopicNum = resolveQuestionTopicNumber(q);
+    const hasMalformedTopicFields =
+      q.bloque === 'TEORIA' &&
+      (q.topicNumber !== currentTopicNum ||
+        q.tema !== currentTopicNum ||
+        !q.topicName ||
+        q.topicName !== getCanonicalTopicName(currentTopicNum));
+
+    const cls = classifyQuestionTopicLocally(q);
+
+    // Case A: Clear deterministic cross-topic mismatch (or unclassified resolved deterministically)
+    const deterministicResolvedUnclassified =
+      q.bloque === 'TEORIA' &&
+      currentTopicNum === 0 &&
+      cls.bestBloque === 'TEORIA' &&
+      cls.bestTema !== null &&
+      cls.bestTema >= 1 &&
+      cls.bestTema <= 45 &&
+      (cls.confidence === 'high' || cls.bestScore >= 10);
+
+    if (cls.shouldReassign || deterministicResolvedUnclassified) {
+      const proposedBloque = cls.bestBloque;
+      const proposedTopicNum =
+        proposedBloque === 'TEORIA'
+          ? (cls.bestTema ?? UNCLASSIFIED_TOPIC_NUMBER)
+          : -1;
+      const reasonText =
+        cls.matchedLabels.slice(0, 2).join(' · ') ||
+        (proposedBloque === 'INGLES'
+          ? 'Enunciado en idioma inglés'
+          : `Regla determinista → Tema ${proposedTopicNum}`);
+
+      proposals.push({
+        questionId: q.id,
+        enunciado: q.enunciado,
+        currentBloque: q.bloque,
+        currentTopicNumber: currentTopicNum,
+        proposedBloque,
+        proposedTopicNumber: proposedTopicNum,
+        confidence: cls.confidence === 'high' ? 'high' : 'low',
+        reason: reasonText,
+        source: 'deterministic',
+        selected: true,
+      });
+      misclassifiedCount += 1;
+      continue;
+    }
+
+    // Case B: Malformed topic metadata (e.g. missing topicNumber/topicName or invalid range)
+    if (hasMalformedTopicFields) {
+      proposals.push({
+        questionId: q.id,
+        enunciado: q.enunciado,
+        currentBloque: q.bloque,
+        currentTopicNumber: currentTopicNum,
+        proposedBloque: 'TEORIA',
+        proposedTopicNumber: currentTopicNum,
+        confidence: currentTopicNum >= 1 ? 'high' : 'low',
+        reason:
+          currentTopicNum === 0
+            ? 'Tema inválido o ausente → normalizado a Sin clasificar (0)'
+            : `Normalizar topicNumber=${currentTopicNum} y nombre canónico`,
+        source: 'deterministic',
+        selected: true,
+      });
+      malformedCount += 1;
+      if (currentTopicNum === 0 || cls.isSuspectForCurrentTema) {
+        aiCandidates.push(q);
+      }
+      continue;
+    }
+
+    // Otherwise, collect as candidate for optional Phase 2 AI verification (prioritizing suspect / unclassified)
+    if (q.bloque === 'TEORIA') {
+      aiCandidates.push(q);
+    }
+  }
+
+  // Sort AI candidates: unclassified (0) first, then suspect, then unverified, then rest
+  aiCandidates.sort((a, b) => {
+    const aNum = resolveQuestionTopicNumber(a);
+    const bNum = resolveQuestionTopicNumber(b);
+    const aScore =
+      (aNum === 0 ? 4 : 0) +
+      (classifyQuestionTopicLocally(a).isSuspectForCurrentTema ? 2 : 0) +
+      (!isTopicVerified(a) ? 1 : 0);
+    const bScore =
+      (bNum === 0 ? 4 : 0) +
+      (classifyQuestionTopicLocally(b).isSuspectForCurrentTema ? 2 : 0) +
+      (!isTopicVerified(b) ? 1 : 0);
+    return bScore - aScore;
+  });
+
+  return {
+    proposals,
+    scannedCount,
+    skippedLockedCount,
+    malformedCount,
+    misclassifiedCount,
+    aiCandidates,
+  };
+}
+
+/**
+ * Converts AI verdicts from `/api/study/verify-topic-questions` into reviewable `TopicAuditProposal` rows,
+ * skipping locked questions and ignoring verdicts that keep the exact same valid topic.
+ */
+export function buildPhase2AiAuditProposals(
+  batchQuestions: readonly StudyQuestion[],
+  verdicts: readonly TopicVerificationVerdict[]
+): TopicAuditProposal[] {
+  const byId = new Map<string, TopicVerificationVerdict>();
+  for (const v of verdicts) {
+    if (v && typeof v.id === 'string') byId.set(v.id, v);
+  }
+
+  const proposals: TopicAuditProposal[] = [];
+
+  for (const q of batchQuestions) {
+    if (q.topicLocked === true) continue;
+    const verdict = byId.get(q.id);
+    if (!verdict) continue;
+
+    const currentTopicNum = resolveQuestionTopicNumber(q);
+    const proposedBloque: StudyQuestionBlock =
+      verdict.bloque === 'INGLES' || verdict.bloque === 'PSICOTECNICOS'
+        ? verdict.bloque
+        : 'TEORIA';
+
+    let proposedTopicNum = -1;
+    let confidence: 'high' | 'low' = verdict.confidence === 'low' ? 'low' : 'high';
+    if (proposedBloque === 'TEORIA') {
+      const candidate =
+        typeof verdict.topicNumber === 'number'
+          ? verdict.topicNumber
+          : typeof verdict.tema === 'number'
+            ? verdict.tema
+            : null;
+      const isValid =
+        candidate !== null &&
+        Number.isInteger(candidate) &&
+        candidate >= 1 &&
+        candidate <= 45;
+      if (confidence === 'low' || !isValid) {
+        proposedTopicNum = UNCLASSIFIED_TOPIC_NUMBER;
+        confidence = 'low';
+      } else {
+        proposedTopicNum = candidate;
+      }
+    }
+
+    const changed =
+      proposedBloque !== q.bloque ||
+      (proposedBloque === 'TEORIA' && proposedTopicNum !== currentTopicNum);
+
+    if (!changed) continue;
+
+    const reasonText =
+      (typeof verdict.reason === 'string' && verdict.reason.trim()) ||
+      (typeof verdict.motivo === 'string' && verdict.motivo.trim()) ||
+      (proposedTopicNum === 0
+        ? 'Confianza baja IA → mover a Sin clasificar (0)'
+        : `Clasificación IA → Tema ${proposedTopicNum}`);
+
+    proposals.push({
+      questionId: q.id,
+      enunciado: q.enunciado,
+      currentBloque: q.bloque,
+      currentTopicNumber: currentTopicNum,
+      proposedBloque,
+      proposedTopicNumber: proposedTopicNum,
+      confidence,
+      reason: reasonText.slice(0, 140),
+      source: 'ai',
+      selected: true,
+    });
+  }
+
+  return proposals;
+}
+
+/**
+ * Applies ONLY user-selected proposals onto `questions`, preserving each question's `id`
+ * so stats, wrongMap, favMap, and history remain 100% intact. Never mutates locked questions.
+ */
+export function applySelectedTopicAuditProposals(
+  questions: readonly StudyQuestion[],
+  proposals: readonly TopicAuditProposal[]
+): {
+  updatedQuestions: StudyQuestion[];
+  nextBank: StudyQuestion[];
+} {
+  const selectedById = new Map<string, TopicAuditProposal>();
+  for (const p of proposals) {
+    if (p.selected) {
+      selectedById.set(p.questionId, p);
+    }
+  }
+
+  if (selectedById.size === 0) {
+    return { updatedQuestions: [], nextBank: questions.slice() };
+  }
+
+  const updatedQuestions: StudyQuestion[] = [];
+  const nextBank = questions.map((q) => {
+    if (q.topicLocked === true) return q;
+    const prop = selectedById.get(q.id);
+    if (!prop) return q;
+
+    const nextBloque = prop.proposedBloque;
+    const nextTema =
+      nextBloque === 'TEORIA'
+        ? Math.max(0, Math.min(45, Math.round(prop.proposedTopicNumber)))
+        : null;
+    const nextTopicNumber = nextBloque === 'TEORIA' ? (nextTema ?? 0) : 0;
+    const nextTopicName =
+      nextBloque === 'INGLES'
+        ? 'Inglés'
+        : nextBloque === 'PSICOTECNICOS'
+          ? 'Psicotécnicos'
+          : getCanonicalTopicName(nextTopicNumber);
+
+    const updated: StudyQuestion = {
+      ...q,
+      bloque: nextBloque,
+      tema: nextTema,
+      topicNumber: nextTopicNumber,
+      topicName: nextTopicName,
+      topicVerifiedVersion: CURRENT_TOPIC_AUDIT_VERSION,
+    };
+    updatedQuestions.push(updated);
+    return updated;
+  });
+
+  return { updatedQuestions, nextBank };
 }

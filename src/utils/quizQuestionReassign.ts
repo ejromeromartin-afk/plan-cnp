@@ -1,16 +1,25 @@
-import { BLOQUE_INFO, TEMARIO } from '../data/studyData';
-import type {
-  ActiveStudyQuiz,
-  StudyBlockId,
-  StudyHistoryRecord,
-  StudyQuestion,
-  StudyQuestionBlock,
+import {
+  BLOQUE_INFO,
+  getCanonicalTopicName,
+  TEMARIO,
+  UNCLASSIFIED_TOPIC_NAME,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData';
+import {
+  CURRENT_TOPIC_AUDIT_VERSION,
+  type ActiveStudyQuiz,
+  type StudyHistoryRecord,
+  type StudyQuestion,
+  type StudyQuestionBlock,
 } from '../types/study';
 import {
   evaluateStudyQuiz,
   removeQuestionFromActiveQuiz,
 } from './studyEngine';
-import { getBoeBlockForQuestion } from './studyQuestionV2';
+import {
+  getBoeBlockForQuestion,
+  resolveQuestionTopicNumber,
+} from './studyQuestionV2';
 
 export interface QuestionTopicTarget {
   bloque: StudyQuestionBlock;
@@ -42,10 +51,15 @@ export function doesQuestionMatchQuizScope(
   }
   if (quiz.scope === 'temas') {
     if (!quiz.targetTemas || quiz.targetTemas.length === 0) return true;
+    const exactNum = resolveQuestionTopicNumber({
+      bloque: target.bloque,
+      tema: target.tema,
+    });
     return (
       target.bloque === 'TEORIA' &&
-      target.tema !== null &&
-      quiz.targetTemas.includes(target.tema)
+      exactNum >= 1 &&
+      exactNum <= 45 &&
+      quiz.targetTemas.map(Number).includes(exactNum)
     );
   }
   if (quiz.scope === 'bloque') {
@@ -57,7 +71,9 @@ export function doesQuestionMatchQuizScope(
 }
 
 /**
- * Returns an updated copy of `question` reassigned to the chosen block/topic.
+ * Returns an updated copy of `question` reassigned to the chosen block/topic,
+ * synchronizing `tema`, `topicNumber`, `topicName`, and locking it (`topicLocked: true`)
+ * so future automatic audits never overwrite the user's manual classification.
  */
 export function applyQuestionTopicMove(
   question: StudyQuestion,
@@ -65,13 +81,30 @@ export function applyQuestionTopicMove(
 ): StudyQuestion {
   const safeTema =
     target.bloque === 'TEORIA'
-      ? Math.max(1, Math.min(45, Math.round(target.tema ?? 1)))
+      ? typeof target.tema === 'number' &&
+        Number.isInteger(target.tema) &&
+        target.tema >= 0 &&
+        target.tema <= 45
+        ? target.tema
+        : UNCLASSIFIED_TOPIC_NUMBER
       : null;
+
+  const topicNumber = target.bloque === 'TEORIA' ? (safeTema ?? UNCLASSIFIED_TOPIC_NUMBER) : 0;
+  const topicName =
+    target.bloque === 'INGLES'
+      ? 'Inglés'
+      : target.bloque === 'PSICOTECNICOS'
+        ? 'Psicotécnicos'
+        : getCanonicalTopicName(topicNumber);
 
   return {
     ...question,
     bloque: target.bloque,
     tema: safeTema,
+    topicNumber,
+    topicName,
+    topicLocked: true,
+    topicVerifiedVersion: CURRENT_TOPIC_AUDIT_VERSION,
   };
 }
 
@@ -84,9 +117,9 @@ export function formatQuestionDestinationLabel(
 ): string {
   if (bloque === 'INGLES') return 'Inglés';
   if (bloque === 'PSICOTECNICOS') return 'Psicotécnicos';
-  const safeTema = tema ?? 1;
-  const info = TEMARIO.find((t) => t.num === safeTema);
-  if (!info) return `Tema ${safeTema}`;
+  if (tema === null || tema === 0) return UNCLASSIFIED_TOPIC_NAME;
+  const info = TEMARIO.find((t) => t.num === tema);
+  if (!info) return `Tema ${tema}`;
   return `Tema ${info.num} (Bloque ${info.bloque} · ${BLOQUE_INFO[info.bloque].short})`;
 }
 

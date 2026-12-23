@@ -883,12 +883,14 @@ function PlanCnpApp() {
     user: store.user,
     authReady: store.authReady,
     athleteName: store.profile.displayName || 'Opositor CNP',
+    shareCode: coachSync.shareCode,
     weeklySchedule: scheduleStore.schedule,
     prefs: studyStore.studyState.simulacroCoachPrefs,
     onUpdatePrefs: studyStore.updateSimulacroCoachPrefs,
     onRecordHistory: studyStore.recordQuizCompletion,
     onUpdateHistory: studyStore.updateQuizCompletionRecord,
     onSyncCoachSnapshot: () => coachSync.publishNow({ force: false }),
+    onPublishExamReview: coachSync.publishCustomExamReview,
   });
 
   // Track automatic cloud sync timestamps
@@ -2353,6 +2355,7 @@ function PlanCnpApp() {
         open={officialSimulacros.correctionModalOpen}
         simulacros={officialSimulacros.simulacros}
         initialTargetId={officialSimulacros.correctionModalTargetId}
+        initialStartWithA9={officialSimulacros.correctionModalStartA9}
         prefs={officialSimulacros.prefs}
         onClose={officialSimulacros.closeCorrectionModal}
         onSaveCorrection={officialSimulacros.saveCorrectionAndCreateReport}

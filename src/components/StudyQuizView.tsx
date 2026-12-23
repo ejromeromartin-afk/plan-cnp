@@ -9,6 +9,7 @@ import {
   Flag,
   FolderInput,
   Loader2,
+  Lock,
   Pencil,
   RotateCcw,
   Send,
@@ -16,7 +17,12 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import { BLOQUE_INFO, TEMARIO } from '../data/studyData';
+import {
+  BLOQUE_INFO,
+  TEMARIO,
+  UNCLASSIFIED_TOPIC_NAME,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData';
 import type {
   ActiveStudyQuiz,
   StudyBlockId,
@@ -33,8 +39,18 @@ import {
   getBoeBlockForQuestion,
   getCorrectOptionIndex,
   getCorrectOptionLetter,
+  resolveQuestionTopicNumber,
 } from '../utils/studyQuestionV2';
 import { FormattedQuestionText } from './FormattedQuestionText';
+import { AiQuestionExplanationCard } from './AiQuestionExplanationCard';
+import {
+  getExplanationKeyForStudyQuestion,
+  loadCachedAiExplanation,
+  optionIndexToLetter,
+  sanitizeCachedExplanation,
+  saveCachedAiExplanation,
+  type CachedQuestionExplanation,
+} from '../utils/studyAiExplanation';
 
 interface StudyQuizViewProps {
   quiz: ActiveStudyQuiz;
@@ -80,15 +96,19 @@ const InlineTopicReassignPanel: React.FC<InlineTopicReassignPanelProps> = ({
   onCancel,
   onConfirm,
 }) => {
+  const initialTopicNum =
+    question.bloque === 'TEORIA'
+      ? Math.max(0, resolveQuestionTopicNumber(question))
+      : UNCLASSIFIED_TOPIC_NUMBER;
   const [targetBloque, setTargetBloque] = useState<StudyQuestionBlock>(question.bloque);
-  const [targetTema, setTargetTema] = useState<number>(question.tema ?? 1);
+  const [targetTema, setTargetTema] = useState<number>(initialTopicNum);
   const [removeIfOutOfScope, setRemoveIfOutOfScope] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
 
   const effectiveTema = targetBloque === 'TEORIA' ? targetTema : null;
   const isUnchanged =
     targetBloque === question.bloque &&
-    (targetBloque !== 'TEORIA' || effectiveTema === question.tema);
+    (targetBloque !== 'TEORIA' || effectiveTema === initialTopicNum);
   const leavesCurrentScope =
     !quiz.finished &&
     !doesQuestionMatchQuizScope({ bloque: targetBloque, tema: effectiveTema }, quiz);
@@ -114,7 +134,7 @@ const InlineTopicReassignPanel: React.FC<InlineTopicReassignPanelProps> = ({
           <span>Mover esta pregunta a su tema / bloque correcto</span>
         </div>
         <span className="text-[11px] text-slate-400">
-          Actual: {formatQuestionDestinationLabel(question.bloque, question.tema)}
+          Actual: {formatQuestionDestinationLabel(question.bloque, question.bloque === 'TEORIA' ? initialTopicNum : null)}
         </span>
       </div>
 
@@ -145,7 +165,7 @@ const InlineTopicReassignPanel: React.FC<InlineTopicReassignPanelProps> = ({
               htmlFor={`reassign-tema-${question.id}`}
               className="block text-[11px] font-semibold text-slate-300"
             >
-              Tema destino (BOE 2026)
+              Tema destino (Temario CNP 1–45)
             </label>
             <select
               id={`reassign-tema-${question.id}`}
@@ -154,6 +174,9 @@ const InlineTopicReassignPanel: React.FC<InlineTopicReassignPanelProps> = ({
               onChange={(e) => setTargetTema(Number(e.target.value))}
               className="w-full min-h-[38px] rounded-lg bg-[#090e17] border border-[#223047] px-2.5 text-xs font-semibold text-white outline-none focus:border-sky-400"
             >
+              <option value={UNCLASSIFIED_TOPIC_NUMBER}>
+                0 · {UNCLASSIFIED_TOPIC_NAME}
+              </option>
               {(['A', 'B', 'C'] as StudyBlockId[]).map((blk) => (
                 <optgroup
                   key={blk}
@@ -186,8 +209,9 @@ const InlineTopicReassignPanel: React.FC<InlineTopicReassignPanelProps> = ({
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-        <span className="text-[11px] text-slate-400">
-          Se guardará al instante en el banco de preguntas.
+        <span className="text-[11px] text-slate-400 inline-flex items-center gap-1">
+          <Lock className="w-3 h-3 text-emerald-400 shrink-0" aria-hidden="true" />
+          Se fijará manualmente y futuras auditorías respetarán este tema.
         </span>
         <div className="flex items-center gap-2">
           <button
@@ -211,7 +235,7 @@ const InlineTopicReassignPanel: React.FC<InlineTopicReassignPanelProps> = ({
               </>
             ) : (
               <>
-                <FolderInput className="w-3.5 h-3.5" /> Mover pregunta
+                <FolderInput className="w-3.5 h-3.5" /> Fijar y mover
               </>
             )}
           </button>
@@ -251,44 +275,80 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
   const [reassignQuestionId, setReassignQuestionId] = useState<string | null>(null);
   const [reviewFilter, setReviewFilter] = useState<'all' | 'wrong' | 'blank' | 'duda'>('all');
   const [aiExplanations, setAiExplanations] = useState<
-    Record<string, { explicacion: string; referencia: string; regla_memoria: string }>
+    Record<string, CachedQuestionExplanation>
   >({});
   const [aiExplainLoadingId, setAiExplainLoadingId] = useState<string | null>(null);
   const [aiExplainErrorMap, setAiExplainErrorMap] = useState<Record<string, string>>({});
 
-  const handleRequestAiExplanation = async (question: StudyQuestion) => {
+  const handleRequestAiExplanation = async (
+    question: StudyQuestion,
+    userAnswerIdx: number | null
+  ) => {
     if (aiExplainLoadingId === question.id) return;
+
+    const cacheKey = getExplanationKeyForStudyQuestion(question);
+    const cached = loadCachedAiExplanation(cacheKey);
+    if (cached) {
+      setAiExplanations((prev) => ({ ...prev, [question.id]: cached }));
+      setAiExplainErrorMap((prev) => {
+        if (!prev[question.id]) return prev;
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+      return;
+    }
+
     setAiExplainLoadingId(question.id);
     setAiExplainErrorMap((prev) => {
       const next = { ...prev };
       delete next[question.id];
       return next;
     });
+
     try {
+      const correctIdx = getCorrectOptionIndex(question.opciones);
+      const userAnswerLetter = optionIndexToLetter(userAnswerIdx);
       const resp = await fetch('/api/study/explain-question', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          tema: question.tema ?? 1,
+          questionId: question.id,
+          bloque: question.bloque,
+          tema: question.tema,
           enunciado: question.enunciado,
           opciones: question.opciones.map((o) => o.texto),
-          correcta: getCorrectOptionIndex(question.opciones),
-          ref: question.retroalimentacion.slice(0, 160),
+          correcta: correctIdx,
+          userAnswer: userAnswerLetter,
+          ref: question.retroalimentacion.slice(0, 220),
         }),
       });
-      const json = (await resp.json()) as {
-        ok?: boolean;
-        data?: { explicacion: string; referencia: string; regla_memoria: string };
-        error?: string;
-      };
-      if (!resp.ok || !json.ok || !json.data?.explicacion) {
+      const rawText = await resp.text();
+      let json: { ok?: boolean; data?: unknown; error?: string } = {};
+      try {
+        json = JSON.parse(rawText) as { ok?: boolean; data?: unknown; error?: string };
+      } catch {
+        throw new Error('La respuesta del servicio IA no es válida. Pulsa «Reintentar».');
+      }
+
+      const clean = sanitizeCachedExplanation(json.data, cacheKey);
+      if (!resp.ok || !json.ok || !clean) {
         throw new Error(json.error || 'No se pudo generar la explicación con IA.');
       }
-      setAiExplanations((prev) => ({ ...prev, [question.id]: json.data! }));
+
+      const finalEntry: CachedQuestionExplanation = {
+        ...clean,
+        questionKey: cacheKey,
+      };
+      saveCachedAiExplanation(finalEntry);
+      setAiExplanations((prev) => ({ ...prev, [question.id]: finalEntry }));
     } catch (err) {
       setAiExplainErrorMap((prev) => ({
         ...prev,
-        [question.id]: err instanceof Error ? err.message : 'Error consultando al generador IA.',
+        [question.id]:
+          err instanceof Error
+            ? err.message
+            : 'No se pudo conectar con Gemini IA. Reinténtalo ahora.',
       }));
     } finally {
       setAiExplainLoadingId(null);
@@ -463,6 +523,7 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
             {filteredItems.map(({ q, i, ans, duda }) => {
               const corrIdx = getCorrectOptionIndex(q.opciones);
               const boeBlock = getBoeBlockForQuestion(q);
+              const resolvedNum = resolveQuestionTopicNumber(q);
               const isCorrect = ans === corrIdx;
               const isBlank = ans === null;
               const isStillWrong = Boolean(wrongMap[q.id]);
@@ -474,11 +535,47 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono-num font-bold text-slate-300">#{i + 1}</span>
-                      <span className="px-2 py-0.5 rounded bg-[#172234] text-sky-300 font-semibold">
-                        {q.bloque === 'TEORIA' && q.tema !== null
-                          ? `Tema ${q.tema} · Bloque ${boeBlock ?? 'A'}`
+                      <span
+                        className={`px-2 py-0.5 rounded font-semibold inline-flex items-center gap-1 ${
+                          q.bloque === 'TEORIA' && resolvedNum === 0
+                            ? 'bg-amber-500/15 text-amber-300'
+                            : 'bg-[#172234] text-sky-300'
+                        }`}
+                      >
+                        {q.bloque === 'TEORIA'
+                          ? resolvedNum >= 1
+                            ? `Tema ${resolvedNum} · Bloque ${boeBlock ?? 'A'}`
+                            : 'Sin clasificar (0)'
                           : q.bloque}
+                        {q.topicLocked && (
+                          <span
+                            data-testid="topic-locked-badge"
+                            title="Tema fijado manualmente"
+                            className="inline-flex items-center text-emerald-300"
+                          >
+                            <Lock className="w-3 h-3" aria-hidden="true" />
+                          </span>
+                        )}
                       </span>
+                      {onReassignQuestionTopic && (
+                        <button
+                          type="button"
+                          data-testid="review-reassign-topic-btn"
+                          onClick={() => {
+                            setConfirmInvalidId(null);
+                            setReassignQuestionId(reassignQuestionId === q.id ? null : q.id);
+                          }}
+                          aria-label={`Cambiar tema de la pregunta ${i + 1}`}
+                          title="Cambiar tema y fijarlo manualmente"
+                          className={`min-h-[26px] px-2 rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                            reassignQuestionId === q.id
+                              ? 'border-sky-300 bg-sky-400 text-slate-950'
+                              : 'border-sky-400/40 bg-sky-400/10 hover:bg-sky-400/20 text-sky-300'
+                          }`}
+                        >
+                          <FolderInput className="w-3 h-3" aria-hidden="true" /> Cambiar tema
+                        </button>
+                      )}
                       <span
                         className={`font-bold ${
                           isCorrect
@@ -514,25 +611,6 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                       >
                         <Star className="w-3.5 h-3.5" />
                       </button>
-                      {onReassignQuestionTopic && (
-                        <button
-                          type="button"
-                          data-testid="review-reassign-topic-btn"
-                          onClick={() => {
-                            setConfirmInvalidId(null);
-                            setReassignQuestionId(reassignQuestionId === q.id ? null : q.id);
-                          }}
-                          aria-label={`Cambiar tema de la pregunta ${i + 1}`}
-                          title="Mover esta pregunta a su tema o bloque correcto"
-                          className={`min-h-[30px] px-2.5 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
-                            reassignQuestionId === q.id
-                              ? 'border-sky-300 bg-sky-400 text-slate-950'
-                              : 'border-sky-400/40 bg-sky-400/10 hover:bg-sky-400/20 text-sky-300'
-                          }`}
-                        >
-                          <FolderInput className="w-3 h-3" aria-hidden="true" /> Cambiar tema
-                        </button>
-                      )}
                       {onEditQuestion && (
                         <button
                           type="button"
@@ -639,42 +717,15 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                     </div>
                   )}
 
-                  {/* AI Explanation (Gemini 4 Hydrogen) */}
-                  <div className="space-y-2">
-                    {!aiExplanations[q.id] ? (
-                      <button
-                        type="button"
-                        disabled={aiExplainLoadingId === q.id}
-                        onClick={() => void handleRequestAiExplanation(q)}
-                        className="min-h-[34px] px-3 rounded-lg bg-amber-400/12 border border-amber-400/40 text-amber-200 hover:bg-amber-400 hover:text-slate-950 text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
-                      >
-                        {aiExplainLoadingId === q.id ? (
-                          <>
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" /> Generando explicación IA...
-                          </>
-                        ) : (
-                          <>
-                            <Sparkles className="w-3.5 h-3.5" /> Explicar con IA (BOE 2026)
-                          </>
-                        )}
-                      </button>
-                    ) : (
-                      <div className="rounded-lg bg-amber-500/10 border border-amber-400/35 p-3 space-y-1.5 text-xs">
-                        <div className="font-bold text-amber-300 inline-flex items-center gap-1.5">
-                          <Sparkles className="w-3.5 h-3.5" /> Explicación IA · {aiExplanations[q.id].referencia}
-                        </div>
-                        <p className="text-slate-200 leading-relaxed">{aiExplanations[q.id].explicacion}</p>
-                        {aiExplanations[q.id].regla_memoria && (
-                          <p className="text-[11px] text-emerald-300 font-medium">
-                            Truco memoria: {aiExplanations[q.id].regla_memoria}
-                          </p>
-                        )}
-                      </div>
-                    )}
-                    {aiExplainErrorMap[q.id] && (
-                      <p className="text-[11px] text-rose-300">{aiExplainErrorMap[q.id]}</p>
-                    )}
-                  </div>
+                  {/* Explicación IA detallada (4 bloques + caché local) */}
+                  <AiQuestionExplanationCard
+                    questionId={q.id}
+                    userAnswer={optionIndexToLetter(ans)}
+                    explanation={aiExplanations[q.id] ?? null}
+                    loading={aiExplainLoadingId === q.id}
+                    error={aiExplainErrorMap[q.id] ?? null}
+                    onRequest={() => void handleRequestAiExplanation(q, ans)}
+                  />
                 </article>
               );
             })}
@@ -686,7 +737,8 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
 
   // ACTIVE QUIZ SCREEN
   const q = quiz.questions[quiz.idx];
-  const temaInfo = q.tema !== null ? getTemaInfo(q.tema) : null;
+  const activeTopicNum = resolveQuestionTopicNumber(q);
+  const temaInfo = q.bloque === 'TEORIA' && activeTopicNum >= 1 ? getTemaInfo(activeTopicNum) : null;
   const boeBlock = getBoeBlockForQuestion(q);
   const activeCorrectIdx = getCorrectOptionIndex(q.opciones);
   const activeCorrectLetter = getCorrectOptionLetter(q.opciones);
@@ -793,11 +845,50 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         <section className="lg:col-span-8 rounded-2xl bg-[#111927] border border-[#223047] p-5 sm:p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-sky-400">
-              {q.bloque === 'TEORIA' && q.tema !== null && temaInfo
-                ? `Tema ${q.tema} · Bloque ${boeBlock ?? 'A'} — ${temaInfo.titulo}`
-                : q.bloque}
-            </span>
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span
+                className={`text-xs font-semibold inline-flex items-center gap-1.5 ${
+                  q.bloque === 'TEORIA' && activeTopicNum === 0
+                    ? 'text-amber-300'
+                    : 'text-sky-400'
+                }`}
+              >
+                {q.bloque === 'TEORIA'
+                  ? activeTopicNum >= 1 && temaInfo
+                    ? `Tema ${activeTopicNum} · Bloque ${boeBlock ?? 'A'} — ${temaInfo.titulo}`
+                    : 'Sin clasificar (0) · Revisar'
+                  : q.bloque}
+                {q.topicLocked && (
+                  <span
+                    data-testid="topic-locked-badge"
+                    title="Tema fijado manualmente"
+                    className="inline-flex items-center text-emerald-400"
+                  >
+                    <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                  </span>
+                )}
+              </span>
+              {onReassignQuestionTopic && (
+                <button
+                  type="button"
+                  data-testid="quiz-reassign-topic-btn"
+                  onClick={() => {
+                    setConfirmInvalidId(null);
+                    setReassignQuestionId(reassignQuestionId === q.id ? null : q.id);
+                  }}
+                  aria-label="Cambiar tema de esta pregunta"
+                  title="Cambiar tema y fijarlo manualmente"
+                  className={`min-h-[28px] px-2.5 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                    reassignQuestionId === q.id
+                      ? 'bg-sky-400 border-sky-300 text-slate-950'
+                      : 'bg-sky-500/10 border-sky-400/40 text-sky-300 hover:bg-sky-500/20'
+                  }`}
+                >
+                  <FolderInput className="w-3 h-3" aria-hidden="true" />
+                  <span>Cambiar tema</span>
+                </button>
+              )}
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -822,26 +913,6 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
               >
                 <Star className="w-3.5 h-3.5" />
               </button>
-              {onReassignQuestionTopic && (
-                <button
-                  type="button"
-                  data-testid="quiz-reassign-topic-btn"
-                  onClick={() => {
-                    setConfirmInvalidId(null);
-                    setReassignQuestionId(reassignQuestionId === q.id ? null : q.id);
-                  }}
-                  aria-label="Cambiar tema de esta pregunta"
-                  title="Reportar que esta pregunta pertenece a otro tema o bloque"
-                  className={`min-h-[34px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                    reassignQuestionId === q.id
-                      ? 'bg-sky-400 border-sky-300 text-slate-950'
-                      : 'bg-sky-500/10 border-sky-400/40 text-sky-300 hover:bg-sky-500/20'
-                  }`}
-                >
-                  <FolderInput className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Cambiar tema</span>
-                </button>
-              )}
               {onEditQuestion && (
                 <button
                   type="button"
@@ -995,39 +1066,15 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
                 )}
               </div>
 
-              {!aiExplanations[q.id] ? (
-                <button
-                  type="button"
-                  disabled={aiExplainLoadingId === q.id}
-                  onClick={() => void handleRequestAiExplanation(q)}
-                  className="min-h-[34px] px-3 rounded-lg bg-amber-400/15 border border-amber-400/45 text-amber-200 hover:bg-amber-400 hover:text-slate-950 text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  {aiExplainLoadingId === q.id ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" /> Explicando con IA...
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-3.5 h-3.5" /> Ampliar explicación con IA
-                    </>
-                  )}
-                </button>
-              ) : (
-                <div className="rounded-lg bg-[#090e17]/80 border border-amber-400/35 p-3 space-y-1">
-                  <div className="font-bold text-amber-300 inline-flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5" /> IA · {aiExplanations[q.id].referencia}
-                  </div>
-                  <p className="text-slate-200">{aiExplanations[q.id].explicacion}</p>
-                  {aiExplanations[q.id].regla_memoria && (
-                    <p className="text-[11px] text-emerald-300 font-medium">
-                      Regla: {aiExplanations[q.id].regla_memoria}
-                    </p>
-                  )}
-                </div>
-              )}
-              {aiExplainErrorMap[q.id] && (
-                <p className="text-[11px] text-rose-300">{aiExplainErrorMap[q.id]}</p>
-              )}
+              <AiQuestionExplanationCard
+                questionId={q.id}
+                userAnswer={optionIndexToLetter(chosen)}
+                explanation={aiExplanations[q.id] ?? null}
+                loading={aiExplainLoadingId === q.id}
+                error={aiExplainErrorMap[q.id] ?? null}
+                onRequest={() => void handleRequestAiExplanation(q, chosen)}
+                compact
+              />
             </div>
           )}
 

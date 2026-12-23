@@ -17,6 +17,7 @@ import {
   Pencil,
   Printer,
   RotateCcw,
+  ScanLine,
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
@@ -110,7 +111,7 @@ interface StudyPaperSimulacroCardProps {
   onBatchUpdateBankQuestions?: (
     updates: StudyQuestion[]
   ) => Promise<{ ok: boolean; updatedCount: number; syncedToCloud: boolean; errorMessage?: string }>;
-  onOpenCorrectionModal?: (simId?: string | null) => void;
+  onOpenCorrectionModal?: (simId?: string | null, options?: { startWithA9?: boolean }) => void;
   onToggleCorrectionAlarm?: (enabled: boolean) => Promise<void> | void;
   onUpdateSimulacroCoachPrefs?: (patch: Partial<SimulacroCoachPrefs>) => void;
   onEditorOpenChange?: (isOpen: boolean) => void;
@@ -1031,8 +1032,8 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
               <option value="fallos">Refuerzo de fallos activos ({wrongCount} fallos)</option>
             )}
             <option value="bloqueA">Bloque A · Jurídicas (T1–T26)</option>
-            <option value="bloqueB">Bloque B · Sociales (T27–T37)</option>
-            <option value="bloqueC">Bloque C · Técnico-Científicas (T38–T45)</option>
+            <option value="bloqueB">Bloque B · Sociales (T27–T35)</option>
+            <option value="bloqueC">Bloque C · Técnico-Científicas (T36–T45)</option>
           </select>
         </div>
 
@@ -1616,7 +1617,17 @@ export const StudyPaperSimulacroCard: React.FC<StudyPaperSimulacroCardProps> = (
                       }`}
                     >
                       <ClipboardCheck className="w-3 h-3 shrink-0" />
-                      <span>{isCorrected ? 'Editar nota' : 'Corregir'}</span>
+                      <span>{isCorrected ? 'Editar nota' : 'Corregir manual'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onOpenCorrectionModal?.(sim.id, { startWithA9: true })}
+                      data-testid={`sim-upload-a9-btn-${sim.number}`}
+                      className="col-span-2 min-h-[34px] px-2.5 rounded-lg bg-sky-500/15 border border-sky-400/50 hover:bg-sky-500 hover:text-slate-950 text-sky-200 text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <ScanLine className="w-3.5 h-3.5 shrink-0" />
+                      <span>Subir Hoja A9 y corregir</span>
                     </button>
                   </div>
                 </article>

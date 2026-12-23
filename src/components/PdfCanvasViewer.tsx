@@ -1,31 +1,31 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  BookOpen,
-  ChevronLeft,
-  ChevronRight,
+  ArrowLeft,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Cloud,
   Download,
   Eraser,
   ExternalLink,
   Eye,
   EyeOff,
-  Hand,
   Highlighter,
   ImagePlus,
   Loader2,
-  Lock,
+  Maximize2,
+  Minimize2,
   Minus,
+  MoreVertical,
   Move,
   Palette,
-  PenTool,
   Pencil,
   Plus,
   Redo2,
+  Sparkles,
   Trash2,
   Undo2,
-  Unlock,
   X,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist/types/src/display/api';
 import { usePdfAnnotations } from '../hooks/usePdfAnnotations';
@@ -40,6 +40,7 @@ import {
   ERASER_WIDTH_MAX,
   ERASER_WIDTH_MIN,
   ERASER_WIDTH_STEP,
+  formatCompactPdfTitle,
   formatTipSizeMm,
   HIGHLIGHTER_COLORS,
   HIGHLIGHTER_OPACITY,
@@ -63,20 +64,19 @@ import {
   type PenThicknessPreset,
 } from '../utils/pdfAnnotations';
 import {
-  PDF_MAX_ZOOM,
-  PDF_MIN_ZOOM,
-  computeClampedPinchZoom,
+  computeFitToWidthPageWidth,
   computePageAnchoredScrollPosition,
-  computePinchGeometry,
   computeSafeCanvasBackingScale,
   computeViewportTileRect,
   createPalmRejectionTracker,
-  isLikelyPalmContact,
+  DEFAULT_POST_PEN_COOLDOWN_MS,
+  PDF_MAX_ZOOM,
+  PDF_MIN_ZOOM,
+  shouldBlockTouchForPalmRejection,
   shouldUpdateViewportTile,
   stepPdfZoom,
   type PageZoomAnchor,
   type PalmRejectionTracker,
-  type TouchPoint,
   type ViewportTileRect,
 } from '../utils/pdfTouchGestures';
 import { PdfAnnotationCanvasLayer } from './PdfAnnotationCanvasLayer';
@@ -89,7 +89,15 @@ import {
 const ZOOM_MENU_PRESETS = [1, 1.5, 2.5, 4, 6, 8] as const;
 const EMPTY_STROKES: PdfAnnotationStroke[] = [];
 const EMPTY_IMAGES: PdfAnnotationImage[] = [];
-const PAN_DEADZONE_PX = 10;
+
+type FullscreenDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+
+type FullscreenElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+};
 
 interface PdfCanvasViewerProps {
   pdfBytes: Uint8Array;
@@ -97,6 +105,22 @@ interface PdfCanvasViewerProps {
   temaNum?: number | null;
   fileId?: string | null;
   isFullscreen?: boolean;
+  /** Optional compact single-line title override (e.g. from StudyPdfViewerModal) */
+  headerTitle?: string;
+  /** Optional back/close callback rendered as `←` at the far left of the single-row top bar */
+  onBack?: () => void;
+  /** External browser fullscreen state (optional; falls back to viewer-managed fullscreen) */
+  isBrowserFullscreen?: boolean;
+  /** External browser fullscreen toggle (optional; falls back to viewer-managed fullscreen) */
+  onToggleBrowserFullscreen?: () => void;
+  /** Optional topic read state & toggle exposed in compact `⋮` menu */
+  isTopicRead?: boolean;
+  onMarkTopicRead?: () => void;
+  /** Optional AI question generator exposed in compact `⋮` menu */
+  generatingAi?: boolean;
+  onGenerateMoreQuestions?: () => void;
+  /** Optional external Drive link exposed in compact `⋮` menu */
+  driveOpenUrl?: string;
 }
 
 interface PdfPageCanvasProps {
@@ -104,12 +128,10 @@ interface PdfPageCanvasProps {
   pageNumber: number;
   containerWidth: number;
   zoom: number;
-  maxPageWidth: number;
+  fitFullWidth: boolean;
   defaultPageRatio: number;
   strokes: PdfAnnotationStroke[];
   images: PdfAnnotationImage[];
-  isAnnotating: boolean;
-  allowTouchDrawing: boolean;
   activeTool: AnnotationTool;
   activeColor: string;
   activeWidth: number;
@@ -119,6 +141,8 @@ interface PdfPageCanvasProps {
   selectedImageId: string | null;
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   palmTracker: PalmRejectionTracker;
+  onPenActivity: (phase: 'hover' | 'down' | 'up', pointerId?: number) => void;
+  onStrokeStart: () => void;
   onAddStroke: (pageNumber: number, stroke: PdfAnnotationStroke) => void;
   onReplaceStrokes: (pageNumber: number, nextStrokes: PdfAnnotationStroke[]) => void;
   onEraseStrokes: (pageNumber: number, strokeIds: string[]) => void;
@@ -140,12 +164,10 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
     pageNumber,
     containerWidth,
     zoom,
-    maxPageWidth,
+    fitFullWidth,
     defaultPageRatio,
     strokes,
     images,
-    isAnnotating,
-    allowTouchDrawing,
     activeTool,
     activeColor,
     activeWidth,
@@ -155,6 +177,8 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
     selectedImageId,
     scrollContainerRef,
     palmTracker,
+    onPenActivity,
+    onStrokeStart,
     onAddStroke,
     onReplaceStrokes,
     onEraseStrokes,
@@ -169,7 +193,6 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
     const pageBoxRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const detailCanvasRef = useRef<HTMLCanvasElement | null>(null);
-    const baseCssScaleRef = useRef<number>(1);
     const [inView, setInView] = useState(pageNumber <= 2);
     const [rendered, setRendered] = useState(false);
     const [measuredRatio, setMeasuredRatio] = useState<number | null>(null);
@@ -183,10 +206,13 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
       zoomKey: number;
     } | null>(null);
 
-    // Deterministic synchronous CSS dimensions derived directly from zoom & aspect ratio:
-    // Eliminates async layout races where page heights change AFTER zoom scroll anchoring!
+    // Deterministic synchronous CSS dimensions derived directly from container width & zoom (fit-to-width)
     const pageRatio = measuredRatio ?? defaultPageRatio;
-    const basePageWidth = Math.max(240, Math.min(Math.max(240, containerWidth - 20), maxPageWidth));
+    const basePageWidth = computeFitToWidthPageWidth(
+      containerWidth,
+      8,
+      fitFullWidth ? undefined : 960
+    );
     const displayWidth = Math.max(240, Math.floor(basePageWidth * zoom));
     const displayHeight = Math.max(240, Math.floor(displayWidth * pageRatio));
 
@@ -215,8 +241,6 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
       return () => observer.disconnect();
     }, [pageNumber, onBecomeVisible]);
 
-    // Base full-page PDF render (canvas CSS stretches synchronously via w-full h-full while
-    // crisp backing pixels render smoothly behind it without shifting layout!)
     useEffect(() => {
       if (!inView || containerWidth <= 0) return;
 
@@ -235,8 +259,6 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
           }
 
           const cssScale = displayWidth / Math.max(1, baseViewport.width);
-          baseCssScaleRef.current = cssScale;
-
           const rawOutputScale = Math.max(2, Math.min(window.devicePixelRatio || 1, 2.5));
           const viewport = page.getViewport({ scale: cssScale });
           const outputScale = computeSafeCanvasBackingScale(
@@ -253,7 +275,6 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
           const pixelW = Math.max(1, Math.floor(viewport.width * outputScale));
           const pixelH = Math.max(1, Math.floor(viewport.height * outputScale));
 
-          // Render to an offscreen canvas when already rendered so zooming never flashes a blank white page
           const targetCanvas = rendered ? document.createElement('canvas') : canvas;
           targetCanvas.width = pixelW;
           targetCanvas.height = pixelH;
@@ -302,9 +323,8 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
           }
         }
       };
-    }, [pdfDoc, pageNumber, containerWidth, displayWidth, inView, pageRatio]);
+    }, [pdfDoc, pageNumber, containerWidth, displayWidth, inView, pageRatio, rendered]);
 
-    // Determine whether deep zoom needs a Retina PDF detail tile over the visible viewport
     const desiredDetailDpr = Math.max(
       2,
       Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 2, 2.5)
@@ -380,7 +400,6 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
       [desiredDetailDpr, displayHeight, displayWidth, needsDetailTile, scrollContainerRef]
     );
 
-    // Sync Retina PDF detail tile on zoom/size change and scroll
     useEffect(() => {
       if (!needsDetailTile) {
         detailTileRef.current = null;
@@ -417,7 +436,6 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
       };
     }, [needsDetailTile, refreshDetailTile, scrollContainerRef, zoom]);
 
-    // Render crisp 2x–2.5x Retina PDF detail tile into an offscreen buffer and swap atomically
     useEffect(() => {
       if (!needsDetailTile || !detailTile || detailTile.isFullPage) return;
 
@@ -431,7 +449,6 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
 
           const baseViewport = page.getViewport({ scale: 1 });
           const cssScale = displayWidth / Math.max(1, baseViewport.width);
-          baseCssScaleRef.current = cssScale;
           const viewport = page.getViewport({ scale: cssScale });
           const tileScale = computeSafeCanvasBackingScale(
             detailTile.width,
@@ -510,16 +527,15 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
         <div
           ref={pageBoxRef}
           data-pdf-page-box={pageNumber}
-          className={`relative rounded-lg overflow-visible bg-white shadow-xl border border-[#223047] ${
-            isAnnotating ? 'touch-none' : '[touch-action:pan-x_pan-y_pinch-zoom]'
-          }`}
+          data-pdf-touch-surface="true"
+          className="relative rounded-[2px] overflow-visible bg-white shadow-md"
           style={{
             width: `${displayWidth}px`,
             height: `${displayHeight}px`,
-            touchAction: isAnnotating ? 'none' : 'pan-x pan-y pinch-zoom',
+            touchAction: 'pan-x pan-y pinch-zoom',
           }}
         >
-          <div className="relative w-full h-full rounded-lg overflow-hidden">
+          <div className="relative w-full h-full rounded-[2px] overflow-hidden">
             <canvas
               ref={canvasRef}
               data-testid={`pdf-page-canvas-${pageNumber}`}
@@ -564,8 +580,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
                   cssWidth={displayWidth}
                   cssHeight={displayHeight}
                   strokes={strokes}
-                  isAnnotating={isAnnotating}
-                  allowTouchDrawing={allowTouchDrawing}
+                  isAnnotating={true}
                   activeTool={activeTool}
                   activeColor={activeColor}
                   activeWidth={activeWidth}
@@ -573,6 +588,8 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
                   showAnnotations={showAnnotations}
                   scrollContainerRef={scrollContainerRef}
                   palmTracker={palmTracker}
+                  onPenActivity={onPenActivity}
+                  onStrokeStart={onStrokeStart}
                   onAddStroke={onAddStroke}
                   onReplaceStrokes={onReplaceStrokes}
                   onEraseStrokes={onEraseStrokes}
@@ -581,9 +598,9 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
               </>
             )}
             {!rendered && (
-              <div className="absolute inset-0 flex items-center justify-center bg-[#111927]/85 text-slate-300 text-xs gap-2">
+              <div className="absolute inset-0 z-40 flex items-center justify-center bg-[#111827]/85 text-slate-300 text-xs gap-2">
                 <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-                <span>Cargando página {pageNumber}...</span>
+                <span>Pág. {pageNumber}...</span>
               </div>
             )}
           </div>
@@ -593,7 +610,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
               cssWidth={displayWidth}
               cssHeight={displayHeight}
               images={images}
-              isAnnotating={isAnnotating}
+              isAnnotating={true}
               showAnnotations={showAnnotations}
               isManagingImages={isManagingImages}
               selectedImageId={selectedImageId}
@@ -607,15 +624,6 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
             />
           )}
         </div>
-        <span className="mt-1.5 text-[11px] font-mono-num text-slate-400">
-          Página {pageNumber}
-          {strokes.length > 0
-            ? ` · ${strokes.length} ${strokes.length === 1 ? 'marca' : 'marcas'}`
-            : ''}
-          {images.length > 0
-            ? ` · ${images.length} ${images.length === 1 ? 'imagen' : 'imágenes'}`
-            : ''}
-        </span>
       </div>
     );
   }
@@ -628,40 +636,28 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   fileName,
   temaNum = null,
   fileId = null,
-  isFullscreen = false,
+  isFullscreen = true,
+  headerTitle,
+  onBack,
+  isBrowserFullscreen,
+  onToggleBrowserFullscreen,
+  isTopicRead = false,
+  onMarkTopicRead,
+  generatingAi = false,
+  onGenerateMoreQuestions,
+  driveOpenUrl,
 }) => {
-  const maxPageWidth = isFullscreen ? 1280 : 960;
+  const viewerRootRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pagesContentRef = useRef<HTMLDivElement | null>(null);
   const palmTrackerRef = useRef<PalmRejectionTracker>(createPalmRejectionTracker());
-  const touchPointsRef = useRef<Map<number, TouchPoint>>(new Map());
-  const panLastRef = useRef<{
-    id: number;
-    startX: number;
-    startY: number;
-    x: number;
-    y: number;
-    time: number;
-    engaged: boolean;
-  } | null>(null);
-  const velocityRef = useRef<{ vx: number; vy: number }>({ vx: 0, vy: 0 });
-  const inertiaRafRef = useRef<number | null>(null);
-  const pinchStateRef = useRef<{
-    startDistance: number;
-    startZoom: number;
-    lastZoom: number;
-    startMidX: number;
-    startMidY: number;
-    lastPanDx: number;
-    lastPanDy: number;
-    startScrollLeft: number;
-    startScrollTop: number;
-    focalX: number;
-    focalY: number;
-    contentOriginX: number;
-    contentOriginY: number;
-    anchor: PageZoomAnchor | null;
-  } | null>(null);
+
+  // Imperative automatic palm-rejection refs (zero React re-renders on pen hover/stroke)
+  const penLockRef = useRef<boolean>(false);
+  const penCooldownUntilRef = useRef<number>(0);
+  const penReleaseTimerRef = useRef<number | null>(null);
+  const activePenIdsRef = useRef<Set<number>>(new Set());
+
   const pendingAnchorRef = useRef<PageZoomAnchor | null>(null);
   const zoomSettlingUntilRef = useRef<number>(0);
 
@@ -672,21 +668,24 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [zoom, setZoom] = useState(1);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
-  const [containerWidth, setContainerWidth] = useState(760);
+  const [containerWidth, setContainerWidth] = useState(() =>
+    typeof window !== 'undefined' && window.innerWidth > 200 ? window.innerWidth : 760
+  );
   const [loading, setLoading] = useState(true);
   const [parseError, setParseError] = useState<string | null>(null);
   const [fallbackBlobUrl, setFallbackBlobUrl] = useState<string | null>(null);
 
-  // Annotation toolbar state (automatic pen vs. touch/palm detection, persisted colors & adjustable tip widths)
+  // Ultracompact bar + Total Reading Mode + Floating Popovers
+  const [isBarHidden, setIsBarHidden] = useState(false);
+  const [stylePopoverOpen, setStylePopoverOpen] = useState(false);
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [internalBrowserFs, setInternalBrowserFs] = useState(false);
+  const floatingPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  // Persistent stylus tool preferences (always ready to draw — zero manual pen/touch mode toggles)
   const initialPrefsRef = useRef(loadAnnotationToolPrefs());
-  const [isAnnotating, setIsAnnotating] = useState(false);
-  const [isScrollLocked, setIsScrollLocked] = useState(false);
-  const isScrollLockedRef = useRef(isScrollLocked);
-  isScrollLockedRef.current = isScrollLocked;
-  const [allowTouchDrawing, setAllowTouchDrawing] = useState(false);
-  const allowTouchDrawingRef = useRef(allowTouchDrawing);
-  allowTouchDrawingRef.current = allowTouchDrawing;
-  const [activeTool, setActiveTool] = useState<AnnotationTool>('highlighter');
+  const [activeTool, setActiveTool] = useState<AnnotationTool>('pen');
   const [highlighterColor, setHighlighterColor] = useState<string>(
     initialPrefsRef.current.highlighterColor
   );
@@ -703,8 +702,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [isInsertingImage, setIsInsertingImage] = useState(false);
   const [imageError, setImageError] = useState<string | null>(null);
   const imageFileInputRef = useRef<HTMLInputElement | null>(null);
-  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
-  const zoomMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const effectiveBrowserFullscreen =
+    typeof isBrowserFullscreen === 'boolean' ? isBrowserFullscreen : internalBrowserFs;
 
   useEffect(() => {
     saveAnnotationToolPrefs({
@@ -716,23 +716,253 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     });
   }, [penColor, penWidth, highlighterColor, highlighterWidth, eraserWidth]);
 
+  // Keep internal browser fullscreen state synced when used standalone
   useEffect(() => {
-    if (!zoomMenuOpen) return;
-    const handleOutside = (e: PointerEvent) => {
-      if (zoomMenuRef.current && !zoomMenuRef.current.contains(e.target as Node)) {
-        setZoomMenuOpen(false);
+    if (typeof isBrowserFullscreen === 'boolean') return;
+    const onFsChange = () => {
+      const doc = document as FullscreenDocument;
+      setInternalBrowserFs(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+    };
+  }, [isBrowserFullscreen]);
+
+  const handleToggleBrowserFullscreen = useCallback(async () => {
+    if (onToggleBrowserFullscreen) {
+      onToggleBrowserFullscreen();
+      return;
+    }
+    const doc = document as FullscreenDocument;
+    const target = viewerRootRef.current as FullscreenElement | null;
+    try {
+      if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+        if (doc.exitFullscreen) {
+          await doc.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        }
+      } else if (target?.requestFullscreen) {
+        await target.requestFullscreen();
+      } else if (target?.webkitRequestFullscreen) {
+        await target.webkitRequestFullscreen();
       }
+    } catch {
+      // Silent fallback if browser or iframe restricts Fullscreen API
+    }
+  }, [onToggleBrowserFullscreen]);
+
+  const closeAllPopovers = useCallback(() => {
+    setStylePopoverOpen(false);
+    setZoomMenuOpen(false);
+    setMoreMenuOpen(false);
+    setConfirmClearPage(null);
+  }, []);
+
+  // Outside tap or Escape closes any open floating popover (stopping Escape from closing viewer when popover was open)
+  useEffect(() => {
+    if (!stylePopoverOpen && !zoomMenuOpen && !moreMenuOpen) return;
+    const handleOutside = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (floatingPopoverRef.current?.contains(target)) return;
+      const topBar = viewerRootRef.current?.querySelector('[data-testid="pdf-top-bar"]');
+      if (topBar?.contains(target)) return;
+      closeAllPopovers();
     };
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setZoomMenuOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeAllPopovers();
+      }
     };
     window.addEventListener('pointerdown', handleOutside);
-    window.addEventListener('keydown', handleKey);
+    window.addEventListener('keydown', handleKey, true);
     return () => {
       window.removeEventListener('pointerdown', handleOutside);
-      window.removeEventListener('keydown', handleKey);
+      window.removeEventListener('keydown', handleKey, true);
     };
-  }, [zoomMenuOpen]);
+  }, [closeAllPopovers, moreMenuOpen, stylePopoverOpen, zoomMenuOpen]);
+
+  // =========================================================================
+  // ADVANCED AUTOMATIC PALM REJECTION (Honor Pad 9 + Honor Choice Pencil)
+  // 1. Immediate proximity/hover lock (`touch-action: none` imperatively)
+  // 2. 700ms inter-letter/word cooldown before restoring `pan-x pan-y pinch-zoom`
+  // 3. `{ passive: false }` touchstart/touchmove area filter (`radiusX/Y > 20`)
+  // 4. Block Chrome/MagicOS contextmenu, selectstart & dragstart menus
+  // =========================================================================
+  const applyTouchActionImperative = useCallback((locked: boolean) => {
+    penLockRef.current = locked;
+    const root = viewerRootRef.current;
+    const scrollEl = scrollContainerRef.current;
+    const touchActionValue = locked ? 'none' : 'pan-x pan-y pinch-zoom';
+
+    if (root) {
+      root.setAttribute('data-pen-lock', locked ? 'true' : 'false');
+      root.classList.toggle('pdf-pen-locked', locked);
+    }
+    if (scrollEl) {
+      scrollEl.style.touchAction = touchActionValue;
+      const surfaces = scrollEl.querySelectorAll<HTMLElement>('[data-pdf-touch-surface]');
+      for (let i = 0; i < surfaces.length; i++) {
+        surfaces[i].style.touchAction = touchActionValue;
+      }
+    }
+  }, []);
+
+  const scheduleCooldownReleaseCheck = useCallback(() => {
+    if (penReleaseTimerRef.current !== null) {
+      window.clearTimeout(penReleaseTimerRef.current);
+      penReleaseTimerRef.current = null;
+    }
+    const remaining = Math.max(
+      16,
+      penCooldownUntilRef.current - Date.now() + 12
+    );
+    penReleaseTimerRef.current = window.setTimeout(() => {
+      penReleaseTimerRef.current = null;
+      if (activePenIdsRef.current.size === 0 && Date.now() >= penCooldownUntilRef.current) {
+        applyTouchActionImperative(false);
+      } else if (activePenIdsRef.current.size === 0) {
+        scheduleCooldownReleaseCheck();
+      }
+    }, remaining);
+  }, [applyTouchActionImperative]);
+
+  const handlePenActivity = useCallback(
+    (phase: 'hover' | 'down' | 'up' | 'leave', pointerId?: number) => {
+      const now = Date.now();
+      penCooldownUntilRef.current = now + DEFAULT_POST_PEN_COOLDOWN_MS;
+
+      if (phase === 'down') {
+        if (typeof pointerId === 'number') {
+          activePenIdsRef.current.add(pointerId);
+          palmTrackerRef.current.onPenDown(pointerId, now);
+        }
+        if (penReleaseTimerRef.current !== null) {
+          window.clearTimeout(penReleaseTimerRef.current);
+          penReleaseTimerRef.current = null;
+        }
+        applyTouchActionImperative(true);
+        return;
+      }
+
+      if (phase === 'hover') {
+        palmTrackerRef.current.onPenHover(now);
+        applyTouchActionImperative(true);
+        // Auto-release 700ms after the last hover signal if stylus moves away without firing pointerleave
+        if (activePenIdsRef.current.size === 0) {
+          scheduleCooldownReleaseCheck();
+        }
+        return;
+      }
+
+      if (phase === 'up') {
+        if (typeof pointerId === 'number') {
+          activePenIdsRef.current.delete(pointerId);
+          palmTrackerRef.current.onPenUp(pointerId, now);
+        } else {
+          activePenIdsRef.current.clear();
+        }
+        applyTouchActionImperative(true);
+        scheduleCooldownReleaseCheck();
+        return;
+      }
+
+      // phase === 'leave'
+      activePenIdsRef.current.clear();
+      palmTrackerRef.current.onPenLeave(now);
+      applyTouchActionImperative(true);
+      scheduleCooldownReleaseCheck();
+    },
+    [applyTouchActionImperative, scheduleCooldownReleaseCheck]
+  );
+
+  // Attach viewer-level proximity/hover/pen capture listeners + `{ passive: false }` palm touch filters
+  useEffect(() => {
+    const root = viewerRootRef.current;
+    const scrollEl = scrollContainerRef.current;
+    if (!root || !scrollEl) return;
+
+    const onPenEnterOrMove = (ev: PointerEvent) => {
+      if (ev.pointerType !== 'pen') return;
+      handlePenActivity(ev.type === 'pointerdown' ? 'down' : 'hover', ev.pointerId);
+    };
+
+    const onPenUpOrCancel = (ev: PointerEvent) => {
+      if (ev.pointerType !== 'pen') return;
+      handlePenActivity('up', ev.pointerId);
+    };
+
+    const onPenLeave = (ev: PointerEvent) => {
+      if (ev.pointerType !== 'pen') return;
+      handlePenActivity('leave', ev.pointerId);
+    };
+
+    const onTouchPalmGuard = (ev: TouchEvent) => {
+      const touches: Array<{ radiusX?: number; radiusY?: number }> = [];
+      for (let i = 0; i < ev.touches.length; i++) {
+        const t = ev.touches[i];
+        touches.push({ radiusX: t.radiusX, radiusY: t.radiusY });
+      }
+      if (
+        shouldBlockTouchForPalmRejection({
+          penLocked: penLockRef.current,
+          nowMs: Date.now(),
+          cooldownUntilMs: penCooldownUntilRef.current,
+          touches,
+        })
+      ) {
+        if (ev.cancelable) {
+          ev.preventDefault();
+        }
+      }
+    };
+
+    const preventAccidentalBrowserMenu = (ev: Event) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      ev.preventDefault();
+    };
+
+    root.addEventListener('pointerenter', onPenEnterOrMove, { capture: true });
+    root.addEventListener('pointerover', onPenEnterOrMove, { capture: true });
+    root.addEventListener('pointermove', onPenEnterOrMove, { capture: true });
+    root.addEventListener('pointerdown', onPenEnterOrMove, { capture: true });
+    root.addEventListener('pointerleave', onPenLeave, { capture: true });
+    window.addEventListener('pointerup', onPenUpOrCancel, { capture: true });
+    window.addEventListener('pointercancel', onPenUpOrCancel, { capture: true });
+
+    scrollEl.addEventListener('touchstart', onTouchPalmGuard, { passive: false });
+    scrollEl.addEventListener('touchmove', onTouchPalmGuard, { passive: false });
+    scrollEl.addEventListener('contextmenu', preventAccidentalBrowserMenu);
+    scrollEl.addEventListener('selectstart', preventAccidentalBrowserMenu);
+    scrollEl.addEventListener('dragstart', preventAccidentalBrowserMenu);
+
+    return () => {
+      root.removeEventListener('pointerenter', onPenEnterOrMove, { capture: true });
+      root.removeEventListener('pointerover', onPenEnterOrMove, { capture: true });
+      root.removeEventListener('pointermove', onPenEnterOrMove, { capture: true });
+      root.removeEventListener('pointerdown', onPenEnterOrMove, { capture: true });
+      root.removeEventListener('pointerleave', onPenLeave, { capture: true });
+      window.removeEventListener('pointerup', onPenUpOrCancel, { capture: true });
+      window.removeEventListener('pointercancel', onPenUpOrCancel, { capture: true });
+
+      scrollEl.removeEventListener('touchstart', onTouchPalmGuard);
+      scrollEl.removeEventListener('touchmove', onTouchPalmGuard);
+      scrollEl.removeEventListener('contextmenu', preventAccidentalBrowserMenu);
+      scrollEl.removeEventListener('selectstart', preventAccidentalBrowserMenu);
+      scrollEl.removeEventListener('dragstart', preventAccidentalBrowserMenu);
+
+      if (penReleaseTimerRef.current !== null) {
+        window.clearTimeout(penReleaseTimerRef.current);
+        penReleaseTimerRef.current = null;
+      }
+    };
+  }, [handlePenActivity]);
 
   const {
     docId,
@@ -763,7 +993,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   }, [currentPage, flushNow]);
 
   const handlePageVisible = useCallback((pageNum: number) => {
-    // Ignore transient IntersectionObserver events right while zoom is anchoring
     if (performance.now() < zoomSettlingUntilRef.current) return;
     setCurrentPage((prev) => (prev !== pageNum ? pageNum : prev));
   }, []);
@@ -777,38 +1006,22 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     setIsManagingImages(false);
   }, []);
 
-  const selectDrawingTool = useCallback((tool: AnnotationTool) => {
-    setActiveTool(tool);
-    setSelectedImageId(null);
-    setIsManagingImages(false);
-  }, []);
-
-  const toggleAnnotating = () => {
-    setIsAnnotating((prev) => {
-      const next = !prev;
-      if (next) {
-        setShowAnnotations(true);
+  const handleToolButtonClick = useCallback(
+    (tool: AnnotationTool) => {
+      setZoomMenuOpen(false);
+      setMoreMenuOpen(false);
+      setShowAnnotations(true);
+      setSelectedImageId(null);
+      setIsManagingImages(false);
+      if (activeTool === tool) {
+        setStylePopoverOpen((open) => !open);
       } else {
-        setIsScrollLocked(false);
-        setConfirmClearPage(null);
-        setSelectedImageId(null);
-        setIsManagingImages(false);
-        setImageError(null);
-        flushNow({ forceCloud: true });
+        setActiveTool(tool);
+        setStylePopoverOpen(false);
       }
-      return next;
-    });
-  };
-
-  const exitToReadOnly = () => {
-    setIsAnnotating(false);
-    setIsScrollLocked(false);
-    setConfirmClearPage(null);
-    setSelectedImageId(null);
-    setIsManagingImages(false);
-    setImageError(null);
-    flushNow({ forceCloud: true });
-  };
+    },
+    [activeTool]
+  );
 
   const handleInsertImageBlob = useCallback(
     async (blob: Blob) => {
@@ -816,7 +1029,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       const existing = imagesByPage[pageKey] ?? [];
       if (existing.length >= MAX_IMAGES_PER_PAGE) {
         setImageError(
-          `Máximo ${MAX_IMAGES_PER_PAGE} imágenes en la página ${currentPage}. Elimina alguna para añadir otra.`
+          `Máximo ${MAX_IMAGES_PER_PAGE} imágenes en la página ${currentPage}.`
         );
         return;
       }
@@ -825,8 +1038,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       setImageError(null);
       try {
         const compressed = await compressImageFileForPdf(blob);
-
-        // Compute page aspect ratio and visible viewport center on current page
         let pageAspectRatio = 1.414;
         let visibleCenter: { x: number; y: number } | undefined;
         const scrollEl = scrollContainerRef.current;
@@ -871,11 +1082,12 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         addImage(currentPage, newImage);
         setSelectedImageId(newImage.id);
         setIsManagingImages(false);
+        setMoreMenuOpen(false);
       } catch (err: unknown) {
         setImageError(
           err instanceof Error
             ? err.message
-            : 'No se pudo insertar la imagen. Prueba con PNG, JPG o WebP.'
+            : 'No se pudo insertar la imagen.'
         );
       } finally {
         setIsInsertingImage(false);
@@ -894,9 +1106,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     [handleInsertImageBlob]
   );
 
-  // Support direct Ctrl+V / clipboard image paste while annotating
+  // Support Ctrl+V image paste
   useEffect(() => {
-    if (!isAnnotating || parseError) return;
+    if (parseError) return;
     const handlePaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
@@ -915,7 +1127,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [handleInsertImageBlob, isAnnotating, parseError]);
+  }, [handleInsertImageBlob, parseError]);
 
   const activeColor = activeTool === 'highlighter' ? highlighterColor : penColor;
   const activeWidth =
@@ -936,16 +1148,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const currentPageStrokes = annotationsByPage[String(currentPage)] ?? [];
   const currentPageImages = imagesByPage[String(currentPage)] ?? [];
   const currentPageMarksCount = currentPageStrokes.length + currentPageImages.length;
-  const totalDocStrokes = Object.values(annotationsByPage).reduce(
-    (sum, list) => sum + list.length,
-    0
-  );
-  const totalDocImages = Object.values(imagesByPage).reduce(
-    (sum, list) => sum + list.length,
-    0
-  );
-  const totalDocMarks = totalDocStrokes + totalDocImages;
 
+  // Responsive fit-to-width observer: immediately recalculates on resize, fullscreen toggle & tablet rotation
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -955,13 +1159,23 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     };
     updateWidth();
 
+    let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(updateWidth);
+      ro = new ResizeObserver(updateWidth);
       ro.observe(el);
-      return () => ro.disconnect();
     }
-    window.addEventListener('resize', updateWidth);
-    return () => window.removeEventListener('resize', updateWidth);
+    const scheduleUpdate = () => requestAnimationFrame(updateWidth);
+    window.addEventListener('resize', scheduleUpdate);
+    window.addEventListener('orientationchange', scheduleUpdate);
+    document.addEventListener('fullscreenchange', scheduleUpdate);
+    document.addEventListener('webkitfullscreenchange', scheduleUpdate);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', scheduleUpdate);
+      window.removeEventListener('orientationchange', scheduleUpdate);
+      document.removeEventListener('fullscreenchange', scheduleUpdate);
+      document.removeEventListener('webkitfullscreenchange', scheduleUpdate);
+    };
   }, []);
 
   useEffect(() => {
@@ -976,7 +1190,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     setNumPages(0);
     setCurrentPage(1);
 
-    // Clone buffer so PDF.js worker transfer never detaches the caller's Uint8Array
     const dataCopy = new Uint8Array(pdfBytes.byteLength);
     dataCopy.set(pdfBytes);
 
@@ -1000,7 +1213,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             setDefaultPageRatio(ratio);
           }
         } catch {
-          // Keep default A4 aspect ratio if first page probe fails
+          // Keep default A4 ratio
         }
         if (!active) return;
         loadedDoc = doc;
@@ -1045,15 +1258,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     };
   }, [parseError, pdfBytes]);
 
-  const scrollToPage = (targetPage: number) => {
-    const clamped = Math.max(1, Math.min(numPages, targetPage));
-    setCurrentPage(clamped);
-    const el = scrollContainerRef.current?.querySelector<HTMLElement>(
-      `[data-pdf-page="${clamped}"]`
-    );
-    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
-
   const handleDownloadPdf = () => {
     const copy = new Uint8Array(pdfBytes.byteLength);
     copy.set(pdfBytes);
@@ -1067,23 +1271,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   };
-
-  const stopInertia = useCallback(() => {
-    if (inertiaRafRef.current !== null) {
-      cancelAnimationFrame(inertiaRafRef.current);
-      inertiaRafRef.current = null;
-    }
-    velocityRef.current = { vx: 0, vy: 0 };
-  }, []);
-
-  const clearPinchPreview = useCallback(() => {
-    const pagesEl = pagesContentRef.current;
-    if (pagesEl) {
-      pagesEl.style.transform = '';
-      pagesEl.style.transformOrigin = '';
-      pagesEl.style.willChange = '';
-    }
-  }, []);
 
   const captureZoomAnchor = useCallback(
     (focalX?: number, focalY?: number): PageZoomAnchor | null => {
@@ -1132,8 +1319,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     []
   );
 
-  // Synchronously reposition scroll BEFORE browser paint right after zoom resizes page boxes!
-  // Guarantees 0.0px centering snap and 0.0px vertical drift on multi-page PDFs at 60%–800% zoom.
   useLayoutEffect(() => {
     const anchor = pendingAnchorRef.current;
     if (!anchor) return;
@@ -1177,25 +1362,19 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       );
       if (Math.abs(clamped - oldZoom) < 0.005) return;
 
-      stopInertia();
       pendingAnchorRef.current = captureZoomAnchor(focalX, focalY);
       zoomSettlingUntilRef.current = performance.now() + 300;
       setZoom(clamped);
     },
-    [captureZoomAnchor, stopInertia]
+    [captureZoomAnchor]
   );
 
-  // Desktop Ctrl+Wheel / trackpad pinch zoom up to 800% anchored at pointer position
-  // (plus wheel lock when user activates "Fijar página" while annotating)
+  // Desktop Ctrl+Wheel / trackpad pinch zoom up to 800% anchored at pointer
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
 
     const handleWheel = (ev: WheelEvent) => {
-      if (isScrollLockedRef.current) {
-        ev.preventDefault();
-        return;
-      }
       if (!ev.ctrlKey && !ev.metaKey) return;
       ev.preventDefault();
       const rect = container.getBoundingClientRect();
@@ -1209,433 +1388,638 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     };
   }, [applyZoomAnchored]);
 
-  // Prevent browser overscroll / pull-to-refresh while annotating so 1-finger pan & 2-finger pinch feel native
-  useEffect(() => {
-    const container = scrollContainerRef.current;
-    if (!container || !isAnnotating) return;
-
-    const preventNativeScroll = (ev: TouchEvent) => {
-      if (ev.cancelable) {
-        ev.preventDefault();
-      }
-    };
-
-    container.addEventListener('touchmove', preventNativeScroll, { passive: false });
-    return () => {
-      container.removeEventListener('touchmove', preventNativeScroll);
-    };
-  }, [isAnnotating]);
-
-  const endTouchPointer = useCallback(
-    (pointerId: number, cancelled: boolean) => {
-      palmTrackerRef.current.onTouchUp(pointerId);
-      const hadTouch = touchPointsRef.current.delete(pointerId);
-      if (!hadTouch) return;
-
-      const ps = pinchStateRef.current;
-      if (ps && touchPointsRef.current.size < 2) {
-        pinchStateRef.current = null;
-        clearPinchPreview();
-
-        const finalZoom = Number(
-          Math.max(PDF_MIN_ZOOM, Math.min(PDF_MAX_ZOOM, ps.lastZoom)).toFixed(2)
-        );
-        const adjustedAnchor: PageZoomAnchor | null = ps.anchor
-          ? {
-              ...ps.anchor,
-              focalX: ps.anchor.focalX + ps.lastPanDx,
-              focalY: ps.anchor.focalY + ps.lastPanDy,
-            }
-          : null;
-
-        if (Math.abs(finalZoom - zoomRef.current) >= 0.01) {
-          pendingAnchorRef.current = adjustedAnchor;
-          zoomSettlingUntilRef.current = performance.now() + 300;
-          setZoom(finalZoom);
-        } else if (adjustedAnchor && scrollContainerRef.current) {
-          const container = scrollContainerRef.current;
-          const pageBox = container.querySelector<HTMLElement>(
-            `[data-pdf-page-box="${adjustedAnchor.pageNumber}"]`
-          );
-          if (pageBox) {
-            const cRect = container.getBoundingClientRect();
-            const pRect = pageBox.getBoundingClientRect();
-            const pos = computePageAnchoredScrollPosition({
-              pageOffsetLeftInScroll: container.scrollLeft + (pRect.left - cRect.left),
-              pageOffsetTopInScroll: container.scrollTop + (pRect.top - cRect.top),
-              pageWidth: pRect.width,
-              pageHeight: pRect.height,
-              normX: adjustedAnchor.normX,
-              normY: adjustedAnchor.normY,
-              focalX: adjustedAnchor.focalX,
-              focalY: adjustedAnchor.focalY,
-              maxScrollLeft: container.scrollWidth - container.clientWidth,
-              maxScrollTop: container.scrollHeight - container.clientHeight,
-            });
-            container.scrollLeft = pos.scrollLeft;
-            container.scrollTop = pos.scrollTop;
-          }
-        }
-
-        // Re-anchor remaining single finger so lifting one finger of a pinch never jumps scroll
-        if (touchPointsRef.current.size === 1 && !allowTouchDrawingRef.current) {
-          const remaining = Array.from(touchPointsRef.current.values())[0];
-          panLastRef.current = {
-            id: remaining.id,
-            startX: remaining.x,
-            startY: remaining.y,
-            x: remaining.x,
-            y: remaining.y,
-            time: performance.now(),
-            engaged: false,
-          };
-          velocityRef.current = { vx: 0, vy: 0 };
-        } else {
-          panLastRef.current = null;
-        }
-        return;
-      }
-
-      if (touchPointsRef.current.size === 0) {
-        const lastPan = panLastRef.current;
-        panLastRef.current = null;
-
-        if (
-          !cancelled &&
-          !isScrollLockedRef.current &&
-          !allowTouchDrawingRef.current &&
-          !palmTrackerRef.current.isInPenCooldown() &&
-          lastPan &&
-          lastPan.engaged &&
-          performance.now() - lastPan.time < 90
-        ) {
-          const speed = Math.hypot(velocityRef.current.vx, velocityRef.current.vy);
-          if (speed > 1.2 && scrollContainerRef.current) {
-            const maxSpeed = 55;
-            const clampRatio = speed > maxSpeed ? maxSpeed / speed : 1;
-            let vx = velocityRef.current.vx * clampRatio;
-            let vy = velocityRef.current.vy * clampRatio;
-
-            const step = () => {
-              const container = scrollContainerRef.current;
-              if (
-                !container ||
-                isScrollLockedRef.current ||
-                palmTrackerRef.current.isInPenCooldown()
-              ) {
-                inertiaRafRef.current = null;
-                return;
-              }
-              container.scrollLeft += vx;
-              container.scrollTop += vy;
-              vx *= 0.91;
-              vy *= 0.91;
-              if (Math.hypot(vx, vy) > 0.4) {
-                inertiaRafRef.current = requestAnimationFrame(step);
-              } else {
-                inertiaRafRef.current = null;
-              }
-            };
-            inertiaRafRef.current = requestAnimationFrame(step);
-          }
-        }
-      }
-    },
-    [clearPinchPreview]
-  );
-
-  // Clean up touches even if a finger slides off the scroll container before lifting
-  useEffect(() => {
-    const onGlobalPointerEnd = (e: PointerEvent) => {
-      if (e.pointerType === 'touch') {
-        endTouchPointer(e.pointerId, e.type === 'pointercancel');
-      } else if (e.pointerType === 'pen') {
-        palmTrackerRef.current.onPenUp(e.pointerId);
-      }
-    };
-    window.addEventListener('pointerup', onGlobalPointerEnd);
-    window.addEventListener('pointercancel', onGlobalPointerEnd);
-    return () => {
-      window.removeEventListener('pointerup', onGlobalPointerEnd);
-      window.removeEventListener('pointercancel', onGlobalPointerEnd);
-      stopInertia();
-    };
-  }, [endTouchPointer, stopInertia]);
-
-  // Reset transient gesture state when switching between annotating, lock, or touch-draw modes
-  useEffect(() => {
-    stopInertia();
-    clearPinchPreview();
-    touchPointsRef.current.clear();
-    pinchStateRef.current = null;
-    panLastRef.current = null;
-    palmTrackerRef.current.reset();
-  }, [isAnnotating, isScrollLocked, allowTouchDrawing, clearPinchPreview, stopInertia]);
-
-  const handleScrollContainerPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === 'pen') {
-      // Stylus just touched down: immediately reject any resting palm touches and stop scroll inertia
-      stopInertia();
-      if (pinchStateRef.current) {
-        pinchStateRef.current = null;
-        clearPinchPreview();
-      }
-      touchPointsRef.current.clear();
-      panLastRef.current = null;
-      palmTrackerRef.current.onPenDown(e.pointerId);
-    }
-  };
-
-  const handleScrollContainerPointerMoveCapture = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === 'pen') {
-      // Stylus hovering or moving: immediately stop inertia and suppress resting palm contacts
-      stopInertia();
-      if (!palmTrackerRef.current.isPenActive()) {
-        palmTrackerRef.current.onPenHover();
-      }
-    }
-  };
-
-  const handleScrollContainerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isAnnotating || e.pointerType !== 'touch') return;
-    if (isScrollLockedRef.current) return;
-    if (isLikelyPalmContact(e.width, e.height)) return;
-
-    stopInertia();
-    if (!palmTrackerRef.current.onTouchDown(e.pointerId)) {
-      return;
-    }
-
-    touchPointsRef.current.set(e.pointerId, {
-      id: e.pointerId,
-      x: e.clientX,
-      y: e.clientY,
-    });
-
-    if (touchPointsRef.current.size === 1) {
-      // When "Dedo" touch-drawing is ON, 1-finger touch draws on the canvas (2 fingers pan & pinch-zoom!)
-      if (allowTouchDrawingRef.current) {
-        panLastRef.current = null;
-        velocityRef.current = { vx: 0, vy: 0 };
-        return;
-      }
-      panLastRef.current = {
-        id: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        x: e.clientX,
-        y: e.clientY,
-        time: performance.now(),
-        engaged: false,
-      };
-      velocityRef.current = { vx: 0, vy: 0 };
-      return;
-    }
-
-    if (touchPointsRef.current.size === 2) {
-      const container = scrollContainerRef.current;
-      if (!container) return;
-      const [p1, p2] = Array.from(touchPointsRef.current.values());
-      const geom = computePinchGeometry(p1, p2);
-      if (geom.distance < 10) return;
-
-      const rect = container.getBoundingClientRect();
-      const focalX = geom.midX - rect.left;
-      const focalY = geom.midY - rect.top;
-      panLastRef.current = null;
-      velocityRef.current = { vx: 0, vy: 0 };
-      pinchStateRef.current = {
-        startDistance: geom.distance,
-        startZoom: zoomRef.current,
-        lastZoom: zoomRef.current,
-        startMidX: geom.midX,
-        startMidY: geom.midY,
-        lastPanDx: 0,
-        lastPanDy: 0,
-        startScrollLeft: container.scrollLeft,
-        startScrollTop: container.scrollTop,
-        focalX,
-        focalY,
-        contentOriginX: container.scrollLeft + focalX,
-        contentOriginY: container.scrollTop + focalY,
-        anchor: captureZoomAnchor(focalX, focalY),
-      };
-    }
-  };
-
-  const handleScrollContainerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isAnnotating || e.pointerType !== 'touch') return;
-    if (isScrollLockedRef.current) return;
-    if (isLikelyPalmContact(e.width, e.height)) return;
-    if (!palmTrackerRef.current.isTouchAllowedForNavigation(e.pointerId)) return;
-    if (!touchPointsRef.current.has(e.pointerId)) return;
-
-    touchPointsRef.current.set(e.pointerId, {
-      id: e.pointerId,
-      x: e.clientX,
-      y: e.clientY,
-    });
-
-    const container = scrollContainerRef.current;
-    if (!container) return;
-
-    if (touchPointsRef.current.size === 2 && pinchStateRef.current) {
-      const [p1, p2] = Array.from(touchPointsRef.current.values());
-      const ps = pinchStateRef.current;
-      const geom = computePinchGeometry(p1, p2);
-      const nextZoom = computeClampedPinchZoom(
-        ps.startZoom,
-        ps.startDistance,
-        geom.distance,
-        PDF_MIN_ZOOM,
-        PDF_MAX_ZOOM
-      );
-      ps.lastZoom = nextZoom;
-      const panDx = geom.midX - ps.startMidX;
-      const panDy = geom.midY - ps.startMidY;
-      ps.lastPanDx = panDx;
-      ps.lastPanDy = panDy;
-
-      const pagesEl = pagesContentRef.current;
-      if (pagesEl) {
-        const scaleRatio = nextZoom / ps.startZoom;
-        pagesEl.style.willChange = 'transform';
-        pagesEl.style.transformOrigin = `${ps.contentOriginX}px ${ps.contentOriginY}px`;
-        pagesEl.style.transform = `translate3d(${panDx}px, ${panDy}px, 0) scale(${scaleRatio})`;
-      }
-      return;
-    }
-
-    if (
-      touchPointsRef.current.size === 1 &&
-      !pinchStateRef.current &&
-      !allowTouchDrawingRef.current
-    ) {
-      const last = panLastRef.current;
-      const now = performance.now();
-      if (last && last.id === e.pointerId) {
-        if (!last.engaged) {
-          const totalDist = Math.hypot(e.clientX - last.startX, e.clientY - last.startY);
-          if (totalDist < PAN_DEADZONE_PX) {
-            return;
-          }
-          last.engaged = true;
-          last.x = e.clientX;
-          last.y = e.clientY;
-          last.time = now;
-          return;
-        }
-
-        const dx = e.clientX - last.x;
-        const dy = e.clientY - last.y;
-        const dt = Math.max(1, now - last.time);
-
-        container.scrollLeft -= dx;
-        container.scrollTop -= dy;
-
-        const frameScale = 16 / dt;
-        velocityRef.current = {
-          vx: velocityRef.current.vx * 0.45 + -dx * frameScale * 0.55,
-          vy: velocityRef.current.vy * 0.45 + -dy * frameScale * 0.55,
-        };
-        last.x = e.clientX;
-        last.y = e.clientY;
-        last.time = now;
-      }
-    }
-  };
-
-  const handleScrollContainerPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === 'touch') {
-      endTouchPointer(e.pointerId, false);
-    }
-  };
-
-  const handleScrollContainerPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === 'touch') {
-      endTouchPointer(e.pointerId, true);
-    }
-  };
-
+  const displayTitle = headerTitle || formatCompactPdfTitle(temaNum, null, fileName);
   const pageNumbers = Array.from({ length: numPages }, (_, i) => i + 1);
 
-  return (
-    <div className="flex flex-col h-full w-full max-w-full overflow-hidden overflow-x-hidden">
-      {/* Compact PDF Toolbar */}
-      <div className="w-full max-w-full px-3 py-2 bg-[#0d1422] border-b border-[#223047] flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={currentPage <= 1 || numPages === 0}
-            onClick={() => scrollToPage(currentPage - 1)}
-            aria-label="Página anterior"
-            className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white disabled:opacity-40 flex items-center justify-center cursor-pointer"
-          >
-            <ChevronLeft className="w-4 h-4" />
-          </button>
-          <span
-            data-testid="pdf-page-indicator"
-            className="px-2 text-xs font-mono-num text-slate-200 whitespace-nowrap"
-          >
-            Pág. {numPages > 0 ? currentPage : 0} / {numPages}
-          </span>
-          <button
-            type="button"
-            disabled={currentPage >= numPages || numPages === 0}
-            onClick={() => scrollToPage(currentPage + 1)}
-            aria-label="Página siguiente"
-            className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white disabled:opacity-40 flex items-center justify-center cursor-pointer"
-          >
-            <ChevronRight className="w-4 h-4" />
-          </button>
-        </div>
+  const saveTooltip =
+    saveStatus === 'saving'
+      ? 'Guardando anotaciones...'
+      : saveStatus === 'saved_local'
+      ? 'Guardado en el dispositivo'
+      : 'Guardado en la nube';
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div ref={zoomMenuRef} className="relative inline-flex items-center gap-1">
-            <button
-              type="button"
-              disabled={zoom <= PDF_MIN_ZOOM}
-              onClick={() => applyZoomAnchored(stepPdfZoom(zoom, 'out'))}
-              aria-label="Reducir zoom"
-              data-testid="pdf-zoom-out"
-              className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white disabled:opacity-40 flex items-center justify-center cursor-pointer"
+  return (
+    <div
+      ref={viewerRootRef}
+      data-testid="pdf-canvas-viewer-root"
+      data-pen-lock="false"
+      data-doc-id={docId}
+      className="relative flex flex-col h-full w-full max-w-full overflow-hidden bg-[#111827] pdf-viewer-surface"
+    >
+      {/* Hidden file input for optional image insertion */}
+      <input
+        ref={imageFileInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleImageFileChange}
+        aria-label="Insertar imagen en el PDF"
+        data-testid="pdf-image-file-input"
+        className="sr-only"
+      />
+
+      {/* ULTRACOMPACT SINGLE-ROW TOP BAR (38px-42px, strictly 1 row, zero wrap) */}
+      {!isBarHidden && (
+        <header
+          data-testid="pdf-top-bar"
+          className="w-full h-[40px] max-h-[42px] py-1 px-2 bg-[#0f172a]/95 border-b border-slate-800/90 flex items-center flex-nowrap gap-1.5 overflow-x-auto pdf-scrollbar-none shrink-0"
+        >
+          {/* Left: Back icon + Compact 1-line Title + Discrete page ratio (3/24) */}
+          <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+            {onBack && (
+              <button
+                type="button"
+                onClick={() => {
+                  flushNow({ forceCloud: true });
+                  onBack();
+                }}
+                aria-label="Cerrar visor PDF"
+                title="Volver (Esc)"
+                data-testid="pdf-viewer-close-btn"
+                className="w-7 h-7 rounded-md text-slate-200 hover:bg-slate-800 hover:text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+            )}
+            <span
+              data-testid="pdf-viewer-title"
+              title={displayTitle}
+              className="text-xs font-semibold text-slate-100 truncate max-w-[160px] sm:max-w-[260px] leading-none"
             >
-              <ZoomOut className="w-3.5 h-3.5" />
-            </button>
+              {displayTitle}
+            </span>
+            <span
+              data-testid="pdf-page-indicator"
+              className="text-[11px] font-mono-num text-slate-400 tabular-nums whitespace-nowrap shrink-0 leading-none"
+            >
+              {numPages > 0 ? currentPage : 0}/{numPages}
+            </span>
+          </div>
+
+          {/* Right: Compact 28x28 Icon-Only Stylus Tools + Popover Trigger + Undo/Redo + Fullscreen + Save + Hide Bar */}
+          <div className="flex items-center gap-1 ml-auto shrink-0 flex-nowrap">
+            {!parseError && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleToolButtonClick('pen')}
+                  aria-pressed={activeTool === 'pen'}
+                  aria-label="Lápiz"
+                  title="Lápiz (pulsa de nuevo para color y grosor)"
+                  data-testid="pdf-tool-pen"
+                  className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                    activeTool === 'pen'
+                      ? 'bg-sky-400 text-slate-950'
+                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                  }`}
+                >
+                  <Pencil className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleToolButtonClick('highlighter')}
+                  aria-pressed={activeTool === 'highlighter'}
+                  aria-label="Subrayador"
+                  title="Subrayador (pulsa de nuevo para color y grosor)"
+                  data-testid="pdf-tool-highlighter"
+                  className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                    activeTool === 'highlighter'
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                  }`}
+                >
+                  <Highlighter className="w-4 h-4" />
+                </button>
+
+                {/* Active Color Dot / Thickness Popover Trigger */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoomMenuOpen(false);
+                    setMoreMenuOpen(false);
+                    setStylePopoverOpen((open) => !open);
+                  }}
+                  aria-expanded={stylePopoverOpen}
+                  aria-label="Color y grosor"
+                  title="Color y grosor"
+                  data-testid="pdf-style-popover-trigger"
+                  className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                    stylePopoverOpen ? 'bg-slate-700' : 'hover:bg-slate-800'
+                  }`}
+                >
+                  {activeTool === 'eraser' ? (
+                    <span className="w-3.5 h-3.5 rounded-full border-2 border-rose-400 bg-rose-400/25 block" />
+                  ) : (
+                    <span
+                      className="w-4 h-4 rounded-full border border-white/75 block shadow-xs"
+                      style={{ backgroundColor: activeColor }}
+                    />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleToolButtonClick('eraser')}
+                  aria-pressed={activeTool === 'eraser'}
+                  aria-label="Goma"
+                  title="Goma (pulsa de nuevo para grosor)"
+                  data-testid="pdf-tool-eraser"
+                  className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                    activeTool === 'eraser'
+                      ? 'bg-rose-400 text-slate-950'
+                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                  }`}
+                >
+                  <Eraser className="w-4 h-4" />
+                </button>
+
+                <span aria-hidden="true" className="w-px h-4 bg-slate-700/70 mx-0.5 shrink-0" />
+
+                <button
+                  type="button"
+                  disabled={!canUndoPage(currentPage)}
+                  onClick={() => undoPage(currentPage)}
+                  aria-label="Deshacer"
+                  title="Deshacer"
+                  data-testid="pdf-undo-btn"
+                  className="w-7 h-7 rounded-md text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-30 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                >
+                  <Undo2 className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!canRedoPage(currentPage)}
+                  onClick={() => redoPage(currentPage)}
+                  aria-label="Rehacer"
+                  title="Rehacer"
+                  data-testid="pdf-redo-btn"
+                  className="w-7 h-7 rounded-md text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-30 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                >
+                  <Redo2 className="w-4 h-4" />
+                </button>
+              </>
+            )}
+
+            {/* Compact Zoom Trigger */}
             <button
               type="button"
-              onClick={() => setZoomMenuOpen((open) => !open)}
+              onClick={() => {
+                setStylePopoverOpen(false);
+                setMoreMenuOpen(false);
+                setZoomMenuOpen((open) => !open);
+              }}
               aria-expanded={zoomMenuOpen}
-              aria-haspopup="menu"
-              aria-label={`Nivel de zoom ${Math.round(zoom * 100)}%, abrir accesos rápidos de zoom`}
-              title="Elegir nivel de zoom rápido (hasta 800%)"
+              aria-label={`Zoom ${Math.round(zoom * 100)}%`}
+              title="Zoom (ajustar al ancho o ampliar)"
               data-testid="pdf-zoom-value"
-              className={`min-h-[32px] min-w-[54px] px-2 rounded-lg border text-[11px] font-mono-num cursor-pointer transition-colors ${
+              className={`h-7 px-1.5 rounded-md text-[11px] font-mono-num tabular-nums whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                 zoomMenuOpen
-                  ? 'bg-sky-500/20 border-sky-400 text-sky-200'
-                  : 'bg-[#111927] border-[#223047] text-slate-200 hover:text-white'
+                  ? 'bg-sky-500/20 text-sky-200'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
               }`}
             >
               {Math.round(zoom * 100)}%
             </button>
+
+            {/* Browser Fullscreen Icon Button */}
             <button
               type="button"
-              disabled={zoom >= PDF_MAX_ZOOM}
-              onClick={() => applyZoomAnchored(stepPdfZoom(zoom, 'in'))}
-              aria-label="Aumentar zoom"
-              data-testid="pdf-zoom-in"
-              className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white disabled:opacity-40 flex items-center justify-center cursor-pointer"
+              onClick={() => void handleToggleBrowserFullscreen()}
+              aria-label={
+                effectiveBrowserFullscreen
+                  ? 'Salir de pantalla completa del navegador'
+                  : 'Pantalla completa del navegador'
+              }
+              title={
+                effectiveBrowserFullscreen
+                  ? 'Salir de pantalla completa'
+                  : 'Pantalla completa del navegador'
+              }
+              data-testid="pdf-fullscreen-toggle"
+              className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                effectiveBrowserFullscreen
+                  ? 'bg-sky-400 text-slate-950'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
             >
-              <ZoomIn className="w-3.5 h-3.5" />
+              {effectiveBrowserFullscreen ? (
+                <Minimize2 className="w-4 h-4" />
+              ) : (
+                <Maximize2 className="w-4 h-4" />
+              )}
             </button>
 
-            {zoomMenuOpen && (
-              <div
-                role="menu"
-                aria-label="Niveles rápidos de zoom"
-                data-testid="pdf-zoom-menu"
-                className="absolute right-0 top-full mt-1.5 z-50 w-44 rounded-xl bg-[#0f1726] border border-[#2b3d5c] shadow-2xl p-1.5 grid grid-cols-2 gap-1"
+            {/* Minimal Save Indicator (14px cloud icon, zero long status text) */}
+            {!parseError && (
+              <span
+                data-testid="pdf-save-indicator"
+                data-save-status={saveStatus}
+                title={saveTooltip}
+                aria-label={saveTooltip}
+                className="w-5 h-7 flex items-center justify-center shrink-0"
               >
+                {saveStatus === 'saving' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                ) : saveStatus === 'saved_local' ? (
+                  <Cloud className="w-3.5 h-3.5 text-sky-400" />
+                ) : (
+                  <Cloud className="w-3.5 h-3.5 text-emerald-400" />
+                )}
+              </span>
+            )}
+
+            {/* Compact More Options Menu Trigger (Tema leído, +15 IA, Imagen, Limpiar pág., Descargar) */}
+            <button
+              type="button"
+              onClick={() => {
+                setStylePopoverOpen(false);
+                setZoomMenuOpen(false);
+                setConfirmClearPage(null);
+                setMoreMenuOpen((open) => !open);
+              }}
+              aria-expanded={moreMenuOpen}
+              aria-label="Más opciones"
+              title="Más opciones"
+              data-testid="pdf-more-options-btn"
+              className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                moreMenuOpen
+                  ? 'bg-slate-700 text-white'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+            >
+              <MoreVertical className="w-4 h-4" />
+            </button>
+
+            {/* Hide Top Bar (Total Reading Mode) */}
+            <button
+              type="button"
+              onClick={() => {
+                closeAllPopovers();
+                setIsBarHidden(true);
+              }}
+              aria-label="Ocultar barra"
+              title="Ocultar barra (modo lectura total)"
+              data-testid="pdf-hide-toolbar-btn"
+              className="w-7 h-7 rounded-md text-slate-300 hover:bg-slate-800 hover:text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+            >
+              <ChevronUp className="w-4 h-4" />
+            </button>
+          </div>
+        </header>
+      )}
+
+      {/* TOTAL READING MODE: Single semi-transparent 28x28 floating button in top-right corner */}
+      {isBarHidden && (
+        <button
+          type="button"
+          onClick={() => setIsBarHidden(false)}
+          aria-label="Mostrar barra superior"
+          title="Mostrar barra"
+          data-testid="pdf-show-toolbar-btn"
+          className="absolute top-2 right-2 z-40 w-7 h-7 rounded-md bg-slate-900/85 border border-slate-700/80 text-slate-100 opacity-60 hover:opacity-100 flex items-center justify-center cursor-pointer shadow-lg transition-opacity"
+        >
+          <ChevronDown className="w-4 h-4" />
+        </button>
+      )}
+
+      {/* FLOATING MINI POPOVERS (rendered outside overflow-x-auto bar so they NEVER clip) */}
+      {!isBarHidden && (stylePopoverOpen || zoomMenuOpen || moreMenuOpen) && (
+        <div ref={floatingPopoverRef} className="pointer-events-none absolute inset-x-0 top-[44px] z-50 px-2 flex justify-end">
+          {/* Color & Thickness Popover */}
+          {stylePopoverOpen && !parseError && (
+            <div
+              role="dialog"
+              aria-label="Color y grosor de herramienta"
+              data-testid="pdf-style-popover"
+              className="pointer-events-auto w-[268px] max-w-[calc(100vw-16px)] rounded-xl bg-[#0f172a]/98 backdrop-blur-md border border-slate-700/80 shadow-2xl p-2.5 space-y-2.5"
+            >
+              {activeTool === 'pen' && (
+                <>
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Colores de lápiz">
+                    {PEN_COLORS.map((color) => {
+                      const selected = penColor.toLowerCase() === color.hex.toLowerCase();
+                      return (
+                        <button
+                          key={color.id}
+                          type="button"
+                          onClick={() => {
+                            setPenColor(color.hex);
+                            setStylePopoverOpen(false);
+                          }}
+                          aria-label={`Color lápiz ${color.label}`}
+                          aria-pressed={selected}
+                          title={color.label}
+                          data-testid={`pdf-pen-color-${color.id}`}
+                          className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-transform ${
+                            selected ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0f172a] scale-105' : 'opacity-90 hover:opacity-100'
+                          }`}
+                        >
+                          <span className={`w-5 h-5 rounded-full block border border-white/40 ${color.swatchClass}`} />
+                        </button>
+                      );
+                    })}
+                    <label
+                      title="Color personalizado"
+                      className={`relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer border ${
+                        isCustomPenColor ? 'ring-2 ring-white border-white/70' : 'border-slate-600 bg-slate-800'
+                      }`}
+                      style={isCustomPenColor ? { backgroundColor: penColor } : undefined}
+                    >
+                      <Palette className="w-3.5 h-3.5 text-slate-200 pointer-events-none" />
+                      <input
+                        type="color"
+                        value={penColor}
+                        onChange={(e) => setPenColor(e.target.value)}
+                        aria-label="Color personalizado de lápiz"
+                        data-testid="pdf-pen-color-custom"
+                        className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-1" role="group" aria-label="Grosor de lápiz">
+                    {(['micro', 'thin', 'medium', 'thick'] as PenThicknessPreset[]).map((preset) => {
+                      const presetWidth = PEN_THICKNESS_VALUES[preset].width;
+                      const selected = Math.abs(penWidth - presetWidth) < 0.00012;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => {
+                            setPenWidth(presetWidth);
+                            setStylePopoverOpen(false);
+                          }}
+                          aria-pressed={selected}
+                          data-testid={`pdf-thickness-${preset}`}
+                          className={`h-7 rounded-md text-[11px] font-semibold cursor-pointer transition-colors ${
+                            selected
+                              ? 'bg-sky-400 text-slate-950'
+                              : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                          }`}
+                        >
+                          {PEN_THICKNESS_VALUES[preset].label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={penWidth <= PEN_WIDTH_MIN}
+                      onClick={() => setPenWidth((w) => clampPenWidth(w - PEN_WIDTH_STEP))}
+                      aria-label="Reducir grosor"
+                      className="w-6 h-6 rounded bg-slate-800 text-slate-200 disabled:opacity-35 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Minus className="w-3 h-3" />
+                    </button>
+                    <input
+                      type="range"
+                      min={PEN_WIDTH_MIN}
+                      max={PEN_WIDTH_MAX}
+                      step={0.00005}
+                      value={penWidth}
+                      onChange={(e) => setPenWidth(clampPenWidth(Number(e.target.value)))}
+                      aria-label="Ajustar grosor del lápiz"
+                      data-testid="pdf-tip-width-slider"
+                      className="flex-1 accent-sky-400 cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      disabled={penWidth >= PEN_WIDTH_MAX}
+                      onClick={() => setPenWidth((w) => clampPenWidth(w + PEN_WIDTH_STEP))}
+                      aria-label="Aumentar grosor"
+                      className="w-6 h-6 rounded bg-slate-800 text-slate-200 disabled:opacity-35 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                    <span className="text-[11px] font-mono-num text-sky-200 min-w-[44px] text-right whitespace-nowrap">
+                      {formatTipSizeMm(penWidth)}
+                    </span>
+                  </div>
+                </>
+              )}
+
+              {activeTool === 'highlighter' && (
+                <>
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Colores de subrayador">
+                    {HIGHLIGHTER_COLORS.map((color) => {
+                      const selected = highlighterColor.toLowerCase() === color.hex.toLowerCase();
+                      return (
+                        <button
+                          key={color.id}
+                          type="button"
+                          onClick={() => {
+                            setHighlighterColor(color.hex);
+                            setStylePopoverOpen(false);
+                          }}
+                          aria-label={`Color subrayador ${color.label}`}
+                          aria-pressed={selected}
+                          title={color.label}
+                          data-testid={`pdf-color-${color.id}`}
+                          className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-transform ${
+                            selected ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0f172a] scale-105' : 'opacity-90 hover:opacity-100'
+                          }`}
+                        >
+                          <span className={`w-5 h-5 rounded-full block border border-black/25 ${color.swatchClass}`} />
+                        </button>
+                      );
+                    })}
+                    <label
+                      title="Color personalizado"
+                      className={`relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer border ${
+                        isCustomHighlighterColor ? 'ring-2 ring-white border-white/70' : 'border-slate-600 bg-slate-800'
+                      }`}
+                      style={isCustomHighlighterColor ? { backgroundColor: highlighterColor } : undefined}
+                    >
+                      <Palette className="w-3.5 h-3.5 text-slate-200 pointer-events-none" />
+                      <input
+                        type="color"
+                        value={highlighterColor}
+                        onChange={(e) => setHighlighterColor(e.target.value)}
+                        aria-label="Color personalizado de subrayador"
+                        data-testid="pdf-highlighter-color-custom"
+                        className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1" role="group" aria-label="Grosor de subrayador">
+                    {(['thin', 'medium', 'wide'] as HighlighterThicknessPreset[]).map((preset) => {
+                      const presetWidth = HIGHLIGHTER_THICKNESS_VALUES[preset].width;
+                      const selected = Math.abs(highlighterWidth - presetWidth) < 0.0012;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => {
+                            setHighlighterWidth(presetWidth);
+                            setStylePopoverOpen(false);
+                          }}
+                          aria-pressed={selected}
+                          data-testid={`pdf-hl-thickness-${preset}`}
+                          className={`h-7 rounded-md text-[11px] font-semibold cursor-pointer transition-colors ${
+                            selected
+                              ? 'bg-amber-400 text-slate-950'
+                              : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                          }`}
+                        >
+                          {HIGHLIGHTER_THICKNESS_VALUES[preset].label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={highlighterWidth <= HIGHLIGHTER_WIDTH_MIN}
+                      onClick={() =>
+                        setHighlighterWidth((w) => clampHighlighterWidth(w - HIGHLIGHTER_WIDTH_STEP))
+                      }
+                      aria-label="Reducir grosor del subrayador"
+                      className="w-6 h-6 rounded bg-slate-800 text-slate-200 disabled:opacity-35 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Minus className="w-3 h-3" />
+                    </button>
+                    <input
+                      type="range"
+                      min={HIGHLIGHTER_WIDTH_MIN}
+                      max={HIGHLIGHTER_WIDTH_MAX}
+                      step={0.001}
+                      value={highlighterWidth}
+                      onChange={(e) => setHighlighterWidth(clampHighlighterWidth(Number(e.target.value)))}
+                      aria-label="Ajustar grosor del subrayador"
+                      data-testid="pdf-tip-width-slider"
+                      className="flex-1 accent-amber-400 cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      disabled={highlighterWidth >= HIGHLIGHTER_WIDTH_MAX}
+                      onClick={() =>
+                        setHighlighterWidth((w) => clampHighlighterWidth(w + HIGHLIGHTER_WIDTH_STEP))
+                      }
+                      aria-label="Aumentar grosor del subrayador"
+                      className="w-6 h-6 rounded bg-slate-800 text-slate-200 disabled:opacity-35 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                    <span className="text-[11px] font-mono-num text-amber-200 min-w-[44px] text-right whitespace-nowrap">
+                      {formatTipSizeMm(highlighterWidth)}
+                    </span>
+                  </div>
+                </>
+              )}
+
+              {activeTool === 'eraser' && (
+                <>
+                  <div className="grid grid-cols-3 gap-1" role="group" aria-label="Grosor de la goma">
+                    {(['fine', 'medium', 'wide'] as EraserThicknessPreset[]).map((preset) => {
+                      const presetWidth = ERASER_THICKNESS_VALUES[preset].width;
+                      const selected = Math.abs(eraserWidth - presetWidth) < 0.0015;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => {
+                            setEraserWidth(presetWidth);
+                            setStylePopoverOpen(false);
+                          }}
+                          aria-pressed={selected}
+                          data-testid={`pdf-eraser-thickness-${preset}`}
+                          className={`h-7 rounded-md text-[11px] font-semibold cursor-pointer transition-colors ${
+                            selected
+                              ? 'bg-rose-400 text-slate-950'
+                              : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                          }`}
+                        >
+                          {ERASER_THICKNESS_VALUES[preset].label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={eraserWidth <= ERASER_WIDTH_MIN}
+                      onClick={() => setEraserWidth((w) => clampEraserWidth(w - ERASER_WIDTH_STEP))}
+                      aria-label="Reducir punta de goma"
+                      className="w-6 h-6 rounded bg-slate-800 text-slate-200 disabled:opacity-35 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Minus className="w-3 h-3" />
+                    </button>
+                    <input
+                      type="range"
+                      min={ERASER_WIDTH_MIN}
+                      max={ERASER_WIDTH_MAX}
+                      step={0.001}
+                      value={eraserWidth}
+                      onChange={(e) => setEraserWidth(clampEraserWidth(Number(e.target.value)))}
+                      aria-label="Ajustar tamaño de la goma"
+                      data-testid="pdf-tip-width-slider"
+                      className="flex-1 accent-rose-400 cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      disabled={eraserWidth >= ERASER_WIDTH_MAX}
+                      onClick={() => setEraserWidth((w) => clampEraserWidth(w + ERASER_WIDTH_STEP))}
+                      aria-label="Aumentar punta de goma"
+                      className="w-6 h-6 rounded bg-slate-800 text-slate-200 disabled:opacity-35 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                    <span className="text-[11px] font-mono-num text-rose-200 min-w-[44px] text-right whitespace-nowrap">
+                      {formatTipSizeMm(eraserWidth)}
+                    </span>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Compact Zoom Popover */}
+          {zoomMenuOpen && (
+            <div
+              role="menu"
+              aria-label="Controles de zoom"
+              data-testid="pdf-zoom-menu"
+              className="pointer-events-auto w-48 rounded-xl bg-[#0f172a]/98 backdrop-blur-md border border-slate-700/80 shadow-2xl p-2 space-y-1.5"
+            >
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={zoom <= PDF_MIN_ZOOM}
+                  onClick={() => applyZoomAnchored(stepPdfZoom(zoom, 'out'))}
+                  aria-label="Reducir zoom"
+                  data-testid="pdf-zoom-out"
+                  className="flex-1 h-7 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                >
+                  <Minus className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    applyZoomAnchored(1);
+                    setZoomMenuOpen(false);
+                  }}
+                  className="px-2 h-7 rounded-md bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-sky-300 cursor-pointer whitespace-nowrap"
+                >
+                  Ajustar
+                </button>
+                <button
+                  type="button"
+                  disabled={zoom >= PDF_MAX_ZOOM}
+                  onClick={() => applyZoomAnchored(stepPdfZoom(zoom, 'in'))}
+                  aria-label="Aumentar zoom"
+                  data-testid="pdf-zoom-in"
+                  className="flex-1 h-7 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
                 {ZOOM_MENU_PRESETS.map((preset) => {
                   const pct = Math.round(preset * 100);
                   const active = Math.abs(zoom - preset) < 0.05;
@@ -1644,16 +2028,15 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                       key={pct}
                       type="button"
                       role="menuitem"
-                      aria-pressed={active}
                       data-testid={`pdf-zoom-preset-${pct}`}
                       onClick={() => {
                         applyZoomAnchored(preset);
                         setZoomMenuOpen(false);
                       }}
-                      className={`min-h-[30px] px-2 rounded-lg text-[11px] font-mono-num font-semibold cursor-pointer transition-colors ${
+                      className={`h-7 rounded-md text-[11px] font-mono-num font-semibold cursor-pointer transition-colors ${
                         active
                           ? 'bg-sky-400 text-slate-950'
-                          : 'bg-[#152033] text-slate-200 hover:bg-[#1e2d47] hover:text-white'
+                          : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
                       }`}
                     >
                       {pct}%
@@ -1661,764 +2044,216 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                   );
                 })}
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
-          {!parseError && (
-            <>
-              <button
-                type="button"
-                onClick={toggleAnnotating}
-                aria-pressed={isAnnotating}
-                aria-label={
-                  isAnnotating
-                    ? 'Salir de anotaciones y volver a solo lectura'
-                    : 'Activar capa de lápiz y subrayado'
-                }
-                data-testid="pdf-annotate-toggle"
-                className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
-                  isAnnotating
-                    ? 'bg-amber-400 border-amber-300 text-slate-950 hover:bg-amber-300'
-                    : 'bg-[#111927] border-[#223047] text-amber-300 hover:border-amber-400/60 hover:text-amber-200'
-                }`}
-              >
-                <Pencil className="w-3.5 h-3.5 shrink-0" />
-                <span>{isAnnotating ? 'Anotando' : 'Anotar'}</span>
-                {!isAnnotating && totalDocMarks > 0 && (
-                  <span className="px-1 py-0.5 rounded bg-amber-400/20 text-[10px] font-mono-num text-amber-200 leading-none">
-                    {totalDocMarks}
-                  </span>
-                )}
-              </button>
-
-              {!isAnnotating && totalDocMarks > 0 && (
+          {/* Compact More Options Popover */}
+          {moreMenuOpen && (
+            <div
+              role="menu"
+              aria-label="Opciones adicionales del PDF"
+              data-testid="pdf-more-options-menu"
+              className="pointer-events-auto w-56 rounded-xl bg-[#0f172a]/98 backdrop-blur-md border border-slate-700/80 shadow-2xl p-1.5 space-y-1 text-xs"
+            >
+              {onMarkTopicRead && (
                 <button
                   type="button"
-                  onClick={() => setShowAnnotations((v) => !v)}
-                  aria-pressed={!showAnnotations}
-                  aria-label={showAnnotations ? 'Ocultar mis marcas' : 'Mostrar mis marcas'}
-                  title={showAnnotations ? 'Ocultar mis marcas' : 'Mostrar mis marcas'}
-                  data-testid="pdf-readonly-toggle-marks-btn"
-                  className="min-h-[32px] min-w-[32px] rounded-lg bg-[#111927] border border-[#223047] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
+                  role="menuitem"
+                  onClick={() => {
+                    onMarkTopicRead();
+                    setMoreMenuOpen(false);
+                  }}
+                  data-testid="pdf-modal-read-toggle"
+                  className={`w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left cursor-pointer transition-colors ${
+                    isTopicRead
+                      ? 'bg-emerald-500/20 text-emerald-200'
+                      : 'text-slate-200 hover:bg-slate-800'
+                  }`}
                 >
-                  {showAnnotations ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5 text-amber-300" />}
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>{isTopicRead ? 'Tema leído ✓ · Raúl' : 'Marcar leído · Raúl'}</span>
                 </button>
               )}
-            </>
-          )}
 
-          <button
-            type="button"
-            onClick={handleDownloadPdf}
-            aria-label="Descargar PDF"
-            className="min-h-[32px] px-2.5 rounded-lg bg-[#111927] border border-[#223047] text-[11px] font-semibold text-sky-300 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Descargar</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Compact Responsive Annotation Toolbar */}
-      {isAnnotating && !parseError && (
-        <div
-          data-testid="pdf-annotation-toolbar"
-          data-doc-id={docId}
-          data-save-status={saveStatus}
-          className="w-full max-w-full overflow-x-hidden px-2.5 sm:px-3 py-1.5 bg-[#0a101c] border-b border-[#223047] flex flex-col gap-1.5 shrink-0"
-        >
-          {/* Row 1: Primary Tools + Image Insert + Page History Actions */}
-          <div className="flex flex-wrap items-center justify-between gap-1.5 w-full max-w-full">
-            <div className="inline-flex flex-wrap items-center gap-1.5">
-              <div className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5">
+              {onGenerateMoreQuestions && (
                 <button
                   type="button"
-                  onClick={() => selectDrawingTool('highlighter')}
-                  aria-pressed={activeTool === 'highlighter' && !isManagingImages && !selectedImageId}
-                  aria-label="Subrayador translúcido"
-                  data-testid="pdf-tool-highlighter"
-                  className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                    activeTool === 'highlighter' && !isManagingImages && !selectedImageId
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Highlighter className="w-3.5 h-3.5 shrink-0" />
-                  <span>Subrayar</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => selectDrawingTool('pen')}
-                  aria-pressed={activeTool === 'pen' && !isManagingImages && !selectedImageId}
-                  aria-label="Bolígrafo de precisión"
-                  data-testid="pdf-tool-pen"
-                  className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                    activeTool === 'pen' && !isManagingImages && !selectedImageId
-                      ? 'bg-sky-400 text-slate-950'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <PenTool className="w-3.5 h-3.5 shrink-0" />
-                  <span>Bolígrafo</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => selectDrawingTool('eraser')}
-                  aria-pressed={activeTool === 'eraser' && !isManagingImages && !selectedImageId}
-                  aria-label="Goma de precisión por punta"
-                  data-testid="pdf-tool-eraser"
-                  className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                    activeTool === 'eraser' && !isManagingImages && !selectedImageId
-                      ? 'bg-rose-400 text-slate-950'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Eraser className="w-3.5 h-3.5 shrink-0" />
-                  <span>Goma</span>
-                </button>
-              </div>
-
-              <input
-                ref={imageFileInputRef}
-                type="file"
-                accept="image/*"
-                onChange={handleImageFileChange}
-                aria-label="Seleccionar imagen o esquema para insertar en el PDF"
-                data-testid="pdf-image-file-input"
-                className="sr-only"
-              />
-              <button
-                type="button"
-                disabled={isInsertingImage}
-                onClick={() => imageFileInputRef.current?.click()}
-                aria-label="Insertar imagen o esquema en el PDF"
-                title="Insertar imagen o esquema (también puedes pegar con Ctrl+V)"
-                data-testid="pdf-tool-insert-image"
-                className="min-h-[30px] px-2.5 rounded-lg bg-[#111927] border border-[#223047] hover:border-emerald-400/70 text-emerald-300 hover:text-emerald-200 disabled:opacity-50 text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
-              >
-                {isInsertingImage ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                ) : (
-                  <ImagePlus className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span>Imagen</span>
-              </button>
-
-              {currentPageImages.length > 0 && (
-                <button
-                  type="button"
+                  role="menuitem"
+                  disabled={generatingAi}
                   onClick={() => {
-                    if (isManagingImages || selectedImageId) {
-                      handleDoneEditingImages();
-                    } else {
-                      setShowAnnotations(true);
-                      setIsManagingImages(true);
-                      if (currentPageImages.length === 1) {
-                        setSelectedImageId(currentPageImages[0].id);
-                      }
-                    }
+                    onGenerateMoreQuestions();
+                    setMoreMenuOpen(false);
                   }}
-                  aria-pressed={isManagingImages || Boolean(selectedImageId)}
-                  aria-label="Mover o cambiar tamaño de imágenes en esta página"
-                  title="Mover, encoger o eliminar imágenes insertadas"
-                  data-testid="pdf-edit-images-btn"
-                  className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
-                    isManagingImages || selectedImageId
-                      ? 'bg-sky-400 border-sky-300 text-slate-950'
-                      : 'bg-[#111927] border-[#223047] text-sky-300 hover:border-sky-400/60'
-                  }`}
+                  data-testid="pdf-modal-ai-generate-btn"
+                  className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left text-amber-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer transition-colors"
                 >
-                  <Move className="w-3.5 h-3.5 shrink-0" />
-                  <span>Ajustar ({currentPageImages.length})</span>
+                  {generatingAi ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                  )}
+                  <span>{generatingAi ? 'Creando preguntas...' : '+15 preguntas IA'}</span>
                 </button>
               )}
-            </div>
 
-            {/* Right controls: Page Lock + Touch Draw + Read-only + Per-page Undo / Redo / Visibility / Clear */}
-            <div className="inline-flex flex-wrap items-center gap-1 ml-auto">
-              <button
-                type="button"
-                onClick={() => setIsScrollLocked((v) => !v)}
-                aria-pressed={isScrollLocked}
-                aria-label={
-                  isScrollLocked
-                    ? 'Desbloquear desplazamiento de la página'
-                    : 'Fijar página para escribir sin que se mueva'
-                }
-                title={
-                  isScrollLocked
-                    ? 'Página fija (pulsa para volver a desplazar con el dedo)'
-                    : 'Fijar página para que no se mueva ni se descoloque al escribir'
-                }
-                data-testid="pdf-lock-scroll-btn"
-                className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
-                  isScrollLocked
-                    ? 'bg-emerald-400 border-emerald-300 text-slate-950'
-                    : 'bg-[#111927] border-[#223047] text-slate-200 hover:border-emerald-400/60 hover:text-white'
-                }`}
-              >
-                {isScrollLocked ? (
-                  <Lock className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <Unlock className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span>{isScrollLocked ? 'Fija' : 'Fijar'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setAllowTouchDrawing((v) => !v)}
-                aria-pressed={allowTouchDrawing}
-                aria-label={
-                  allowTouchDrawing
-                    ? 'Volver a modo solo lápiz (palma bloqueada)'
-                    : 'Permitir escribir o subrayar también con el dedo'
-                }
-                title={
-                  allowTouchDrawing
-                    ? 'Dedo activado (1 dedo escribe, 2 dedos mueven/zoom)'
-                    : 'Solo lápiz (el dedo mueve la página; activa si usas lápiz pasivo o dedo)'
-                }
-                data-testid="pdf-touch-draw-btn"
-                className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
-                  allowTouchDrawing
-                    ? 'bg-sky-400/25 border-sky-400 text-sky-200'
-                    : 'bg-[#111927] border-[#223047] text-slate-300 hover:text-white'
-                }`}
-              >
-                <Hand className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">{allowTouchDrawing ? 'Dedo sí' : 'Solo lápiz'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={exitToReadOnly}
-                aria-label="Cerrar barra de anotaciones"
-                title="Cerrar barra de anotaciones"
-                data-testid="pdf-readonly-btn"
-                className="min-h-[30px] px-2 rounded-lg bg-[#111927] border border-[#223047] text-[11px] font-semibold text-slate-300 hover:text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <BookOpen className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden md:inline">Solo lectura</span>
-              </button>
-              <button
-                type="button"
-                disabled={!canUndoPage(currentPage)}
-                onClick={() => undoPage(currentPage)}
-                aria-label={`Deshacer en página ${currentPage}`}
-                title="Deshacer último cambio de esta página"
-                data-testid="pdf-undo-btn"
-                className="min-h-[30px] min-w-[30px] rounded-lg bg-[#111927] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
-              >
-                <Undo2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                disabled={!canRedoPage(currentPage)}
-                onClick={() => redoPage(currentPage)}
-                aria-label={`Rehacer en página ${currentPage}`}
-                title="Rehacer en esta página"
-                data-testid="pdf-redo-btn"
-                className="min-h-[30px] min-w-[30px] rounded-lg bg-[#111927] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
-              >
-                <Redo2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowAnnotations((v) => !v)}
-                aria-pressed={!showAnnotations}
-                aria-label={showAnnotations ? 'Ocultar mis marcas' : 'Mostrar mis marcas'}
-                title={showAnnotations ? 'Ocultar mis marcas sin borrarlas' : 'Mostrar mis marcas'}
-                data-testid="pdf-toggle-marks-btn"
-                className={`min-h-[30px] px-2 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
-                  showAnnotations
-                    ? 'bg-[#111927] border-[#223047] text-slate-200 hover:text-white'
-                    : 'bg-amber-500/20 border-amber-400/50 text-amber-200'
-                }`}
-              >
-                {showAnnotations ? <Eye className="w-3.5 h-3.5 shrink-0" /> : <EyeOff className="w-3.5 h-3.5 shrink-0" />}
-                <span className="hidden sm:inline">{showAnnotations ? 'Ocultar' : 'Mostrar'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={currentPageMarksCount === 0}
-                onClick={() => setConfirmClearPage(currentPage)}
-                aria-label={`Limpiar anotaciones de página ${currentPage}`}
-                title={`Limpiar todas las marcas e imágenes de la página ${currentPage}`}
-                data-testid="pdf-clear-page-btn"
-                className="min-h-[30px] px-2 rounded-lg bg-[#111927] border border-[#223047] hover:border-rose-400/60 text-rose-300 hover:text-rose-200 disabled:opacity-35 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">Limpiar pág.</span>
-              </button>
-            </div>
-          </div>
+              {!parseError && (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isInsertingImage}
+                    onClick={() => imageFileInputRef.current?.click()}
+                    data-testid="pdf-tool-insert-image"
+                    className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer transition-colors"
+                  >
+                    <ImagePlus className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span>Insertar imagen</span>
+                  </button>
 
-          {imageError && (
-            <div
-              role="alert"
-              data-testid="pdf-image-error-banner"
-              className="flex items-center justify-between gap-2 rounded-lg bg-rose-500/15 border border-rose-400/40 px-2.5 py-1.5 text-xs text-rose-100"
-            >
-              <span>{imageError}</span>
-              <button
-                type="button"
-                onClick={() => setImageError(null)}
-                aria-label="Cerrar aviso de imagen"
-                className="p-0.5 rounded hover:bg-rose-400/20 text-rose-200 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
-          {/* Row 2: Expanded Color Palette + Adjustable Tip Control (Pen & Highlighter) */}
-          {activeTool === 'highlighter' && (
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#1a2538] w-full max-w-full">
-              {/* 8 Highlighter Colors + Custom Color */}
-              <div
-                className="inline-flex flex-wrap items-center gap-1"
-                role="group"
-                aria-label="Colores de subrayador"
-              >
-                {HIGHLIGHTER_COLORS.map((color) => {
-                  const selected = highlighterColor.toLowerCase() === color.hex.toLowerCase();
-                  return (
+                  {currentPageImages.length > 0 && (
                     <button
-                      key={color.id}
                       type="button"
-                      onClick={() => setHighlighterColor(color.hex)}
-                      aria-label={`Color subrayador ${color.label}`}
-                      aria-pressed={selected}
-                      title={color.label}
-                      data-testid={`pdf-color-${color.id}`}
-                      className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-transform ${
-                        selected
-                          ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0a101c] scale-105'
-                          : 'opacity-85 hover:opacity-100'
-                      }`}
-                    >
-                      <span
-                        className={`w-5 h-5 rounded-full block border border-black/25 ${color.swatchClass}`}
-                      />
-                    </button>
-                  );
-                })}
-                <label
-                  title="Elegir color personalizado de subrayador"
-                  className={`relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer border transition-transform ${
-                    isCustomHighlighterColor
-                      ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0a101c] scale-105 border-white/60'
-                      : 'border-[#334663] bg-[#111927] hover:border-amber-300'
-                  }`}
-                  style={isCustomHighlighterColor ? { backgroundColor: highlighterColor } : undefined}
-                >
-                  <Palette
-                    className={`w-3.5 h-3.5 pointer-events-none ${
-                      isCustomHighlighterColor ? 'text-slate-950 drop-shadow-sm' : 'text-slate-300'
-                    }`}
-                  />
-                  <input
-                    type="color"
-                    value={highlighterColor}
-                    onChange={(e) => setHighlighterColor(e.target.value)}
-                    aria-label="Color personalizado de subrayador"
-                    data-testid="pdf-highlighter-color-custom"
-                    className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                  />
-                </label>
-              </div>
-
-              {/* Adjustable Highlighter Tip */}
-              <div className="inline-flex flex-wrap items-center gap-1.5">
-                <div
-                  className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5"
-                  role="group"
-                  aria-label="Grosor predefinido de subrayador"
-                >
-                  {(['thin', 'medium', 'wide'] as HighlighterThicknessPreset[]).map((preset) => {
-                    const presetWidth = HIGHLIGHTER_THICKNESS_VALUES[preset].width;
-                    const selected = Math.abs(highlighterWidth - presetWidth) < 0.0012;
-                    return (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setHighlighterWidth(presetWidth)}
-                        aria-label={`Punta subrayador ${HIGHLIGHTER_THICKNESS_VALUES[preset].label}`}
-                        aria-pressed={selected}
-                        data-testid={`pdf-hl-thickness-${preset}`}
-                        className={`min-h-[26px] px-2 rounded-md text-[11px] font-semibold cursor-pointer transition-colors ${
-                          selected
-                            ? 'bg-amber-400 text-slate-950'
-                            : 'text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        {HIGHLIGHTER_THICKNESS_VALUES[preset].label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#111927] border border-[#223047] px-2 py-1">
-                  <span
-                    aria-hidden="true"
-                    className="w-5 h-5 rounded bg-white/95 border border-slate-600/40 flex items-center justify-center shrink-0"
-                  >
-                    <span
-                      className="block rounded-full"
-                      style={{
-                        width: '14px',
-                        height: `${Math.max(3, Math.min(14, Math.round(((highlighterWidth - HIGHLIGHTER_WIDTH_MIN) / (HIGHLIGHTER_WIDTH_MAX - HIGHLIGHTER_WIDTH_MIN)) * 11 + 3)))}px`,
-                        backgroundColor: highlighterColor,
-                        opacity: 0.85,
+                      role="menuitem"
+                      onClick={() => {
+                        if (isManagingImages || selectedImageId) {
+                          handleDoneEditingImages();
+                        } else {
+                          setShowAnnotations(true);
+                          setIsManagingImages(true);
+                          if (currentPageImages.length === 1) {
+                            setSelectedImageId(currentPageImages[0].id);
+                          }
+                        }
+                        setMoreMenuOpen(false);
                       }}
-                    />
-                  </span>
-                  <button
-                    type="button"
-                    disabled={highlighterWidth <= HIGHLIGHTER_WIDTH_MIN}
-                    onClick={() =>
-                      setHighlighterWidth((w) => clampHighlighterWidth(w - HIGHLIGHTER_WIDTH_STEP))
-                    }
-                    aria-label="Reducir punta del subrayador"
-                    data-testid="pdf-tip-decrease"
-                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
-                  >
-                    <Minus className="w-3 h-3" />
-                  </button>
-                  <input
-                    type="range"
-                    min={HIGHLIGHTER_WIDTH_MIN}
-                    max={HIGHLIGHTER_WIDTH_MAX}
-                    step={0.001}
-                    value={highlighterWidth}
-                    onChange={(e) => setHighlighterWidth(clampHighlighterWidth(Number(e.target.value)))}
-                    aria-label="Ajustar punta del subrayador"
-                    data-testid="pdf-tip-width-slider"
-                    className="w-20 sm:w-24 accent-amber-400 cursor-pointer"
-                  />
-                  <button
-                    type="button"
-                    disabled={highlighterWidth >= HIGHLIGHTER_WIDTH_MAX}
-                    onClick={() =>
-                      setHighlighterWidth((w) => clampHighlighterWidth(w + HIGHLIGHTER_WIDTH_STEP))
-                    }
-                    aria-label="Aumentar punta del subrayador"
-                    data-testid="pdf-tip-increase"
-                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" />
-                  </button>
-                  <span
-                    data-testid="pdf-tip-size-label"
-                    className="text-[11px] font-mono-num text-amber-200 min-w-[44px] text-right whitespace-nowrap"
-                  >
-                    {formatTipSizeMm(highlighterWidth)}
-                  </span>
-                </div>
-              </div>
-            </div>
-          )}
+                      className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left text-sky-200 hover:bg-slate-800 cursor-pointer transition-colors"
+                    >
+                      <Move className="w-4 h-4 text-sky-400 shrink-0" />
+                      <span>Ajustar imágenes ({currentPageImages.length})</span>
+                    </button>
+                  )}
 
-          {activeTool === 'pen' && (
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#1a2538] w-full max-w-full">
-              {/* 8 Pen Colors + Custom Color */}
-              <div
-                className="inline-flex flex-wrap items-center gap-1"
-                role="group"
-                aria-label="Colores de bolígrafo"
-              >
-                {PEN_COLORS.map((color) => {
-                  const selected = penColor.toLowerCase() === color.hex.toLowerCase();
-                  return (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowAnnotations((v) => !v);
+                      setMoreMenuOpen(false);
+                    }}
+                    data-testid="pdf-toggle-marks-btn"
+                    className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left text-slate-200 hover:bg-slate-800 cursor-pointer transition-colors"
+                  >
+                    {showAnnotations ? (
+                      <EyeOff className="w-4 h-4 text-slate-400 shrink-0" />
+                    ) : (
+                      <Eye className="w-4 h-4 text-amber-400 shrink-0" />
+                    )}
+                    <span>{showAnnotations ? 'Ocultar anotaciones' : 'Mostrar anotaciones'}</span>
+                  </button>
+
+                  {confirmClearPage === currentPage ? (
+                    <div className="p-2 rounded-lg bg-rose-500/15 border border-rose-400/40 space-y-1.5">
+                      <p className="text-[11px] text-rose-100">
+                        ¿Borrar {currentPageMarksCount} marcas de pág. {currentPage}?
+                      </p>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearPage(currentPage);
+                            setConfirmClearPage(null);
+                            setSelectedImageId(null);
+                            setIsManagingImages(false);
+                            setMoreMenuOpen(false);
+                          }}
+                          data-testid="pdf-confirm-clear-btn"
+                          className="flex-1 h-7 rounded bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          Borrar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClearPage(null)}
+                          className="flex-1 h-7 rounded bg-slate-800 text-slate-200 text-[11px] cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
                     <button
-                      key={color.id}
                       type="button"
-                      onClick={() => setPenColor(color.hex)}
-                      aria-label={`Color bolígrafo ${color.label}`}
-                      aria-pressed={selected}
-                      title={color.label}
-                      data-testid={`pdf-pen-color-${color.id}`}
-                      className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-transform ${
-                        selected
-                          ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0a101c] scale-105'
-                          : 'opacity-85 hover:opacity-100'
-                      }`}
+                      role="menuitem"
+                      disabled={currentPageMarksCount === 0}
+                      onClick={() => setConfirmClearPage(currentPage)}
+                      data-testid="pdf-clear-page-btn"
+                      className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left text-rose-300 hover:bg-slate-800 disabled:opacity-35 cursor-pointer transition-colors"
                     >
-                      <span
-                        className={`w-5 h-5 rounded-full block border border-white/40 ${color.swatchClass}`}
-                      />
+                      <Trash2 className="w-4 h-4 shrink-0" />
+                      <span>Limpiar pág. {currentPage}</span>
                     </button>
-                  );
-                })}
-                <label
-                  title="Elegir color personalizado de bolígrafo"
-                  className={`relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer border transition-transform ${
-                    isCustomPenColor
-                      ? 'ring-2 ring-white ring-offset-1 ring-offset-[#0a101c] scale-105 border-white/70'
-                      : 'border-[#334663] bg-[#111927] hover:border-sky-300'
-                  }`}
-                  style={isCustomPenColor ? { backgroundColor: penColor } : undefined}
+                  )}
+                </>
+              )}
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  handleDownloadPdf();
+                  setMoreMenuOpen(false);
+                }}
+                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left text-slate-200 hover:bg-slate-800 cursor-pointer transition-colors"
+              >
+                <Download className="w-4 h-4 text-sky-400 shrink-0" />
+                <span>Descargar PDF</span>
+              </button>
+
+              {driveOpenUrl && (
+                <a
+                  href={driveOpenUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  role="menuitem"
+                  onClick={() => setMoreMenuOpen(false)}
+                  className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left text-sky-300 hover:bg-slate-800 transition-colors"
                 >
-                  <Palette
-                    className={`w-3.5 h-3.5 pointer-events-none ${
-                      isCustomPenColor ? 'text-white drop-shadow' : 'text-slate-300'
-                    }`}
-                  />
-                  <input
-                    type="color"
-                    value={penColor}
-                    onChange={(e) => setPenColor(e.target.value)}
-                    aria-label="Color personalizado de bolígrafo"
-                    data-testid="pdf-pen-color-custom"
-                    className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                  />
-                </label>
-              </div>
-
-              {/* Adjustable Pen Tip (Micro..Grueso presets + Fine continuous slider + mm readout) */}
-              <div className="inline-flex flex-wrap items-center gap-1.5">
-                <div
-                  className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5"
-                  role="group"
-                  aria-label="Grosor de bolígrafo"
-                >
-                  {(['micro', 'thin', 'medium', 'thick'] as PenThicknessPreset[]).map((preset) => {
-                    const presetWidth = PEN_THICKNESS_VALUES[preset].width;
-                    const selected = Math.abs(penWidth - presetWidth) < 0.00012;
-                    const dotSize =
-                      preset === 'micro'
-                        ? 'w-1 h-1'
-                        : preset === 'thin'
-                        ? 'w-1.5 h-1.5'
-                        : preset === 'medium'
-                        ? 'w-2 h-2'
-                        : 'w-2.5 h-2.5';
-                    return (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setPenWidth(presetWidth)}
-                        aria-label={`Punta ${PEN_THICKNESS_VALUES[preset].label}`}
-                        aria-pressed={selected}
-                        data-testid={`pdf-thickness-${preset}`}
-                        className={`min-h-[26px] px-2 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                          selected
-                            ? 'bg-sky-400 text-slate-950'
-                            : 'text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        <span className={`rounded-full bg-current ${dotSize}`} />
-                        <span>{PEN_THICKNESS_VALUES[preset].label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#111927] border border-[#223047] px-2 py-1">
-                  <span
-                    aria-hidden="true"
-                    className="w-5 h-5 rounded-full bg-white/95 border border-slate-600/40 flex items-center justify-center shrink-0"
-                  >
-                    <span
-                      className="block rounded-full"
-                      style={{
-                        width: `${Math.max(2, Math.min(14, Math.round(((penWidth - PEN_WIDTH_MIN) / (PEN_WIDTH_MAX - PEN_WIDTH_MIN)) * 12 + 2)))}px`,
-                        height: `${Math.max(2, Math.min(14, Math.round(((penWidth - PEN_WIDTH_MIN) / (PEN_WIDTH_MAX - PEN_WIDTH_MIN)) * 12 + 2)))}px`,
-                        backgroundColor: penColor,
-                      }}
-                    />
-                  </span>
-                  <button
-                    type="button"
-                    disabled={penWidth <= PEN_WIDTH_MIN}
-                    onClick={() => setPenWidth((w) => clampPenWidth(w - PEN_WIDTH_STEP))}
-                    aria-label="Reducir punta del bolígrafo"
-                    data-testid="pdf-tip-decrease"
-                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
-                  >
-                    <Minus className="w-3 h-3" />
-                  </button>
-                  <input
-                    type="range"
-                    min={PEN_WIDTH_MIN}
-                    max={PEN_WIDTH_MAX}
-                    step={0.00005}
-                    value={penWidth}
-                    onChange={(e) => setPenWidth(clampPenWidth(Number(e.target.value)))}
-                    aria-label="Ajustar punta del bolígrafo"
-                    data-testid="pdf-tip-width-slider"
-                    className="w-20 sm:w-24 accent-sky-400 cursor-pointer"
-                  />
-                  <button
-                    type="button"
-                    disabled={penWidth >= PEN_WIDTH_MAX}
-                    onClick={() => setPenWidth((w) => clampPenWidth(w + PEN_WIDTH_STEP))}
-                    aria-label="Aumentar punta del bolígrafo"
-                    data-testid="pdf-tip-increase"
-                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" />
-                  </button>
-                  <span
-                    data-testid="pdf-tip-size-label"
-                    className="text-[11px] font-mono-num text-sky-200 min-w-[48px] text-right whitespace-nowrap"
-                  >
-                    {formatTipSizeMm(penWidth)}
-                  </span>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {activeTool === 'eraser' && (
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#1a2538] w-full max-w-full">
-              <span className="text-[11px] text-slate-300">
-                Goma de precisión · borra solo donde pasa la punta
-              </span>
-
-              <div className="inline-flex flex-wrap items-center gap-1.5">
-                <div
-                  className="inline-flex items-center rounded-lg bg-[#111927] border border-[#223047] p-0.5 gap-0.5"
-                  role="group"
-                  aria-label="Tamaño de punta de la goma"
-                >
-                  {(['fine', 'medium', 'wide'] as EraserThicknessPreset[]).map((preset) => {
-                    const presetWidth = ERASER_THICKNESS_VALUES[preset].width;
-                    const selected = Math.abs(eraserWidth - presetWidth) < 0.0015;
-                    const dotSize =
-                      preset === 'fine'
-                        ? 'w-1.5 h-1.5'
-                        : preset === 'medium'
-                        ? 'w-2 h-2'
-                        : 'w-2.5 h-2.5';
-                    return (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setEraserWidth(presetWidth)}
-                        aria-label={`Punta goma ${ERASER_THICKNESS_VALUES[preset].label}`}
-                        aria-pressed={selected}
-                        data-testid={`pdf-eraser-thickness-${preset}`}
-                        className={`min-h-[26px] px-2 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                          selected
-                            ? 'bg-rose-400 text-slate-950'
-                            : 'text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        <span className={`rounded-full border border-current ${dotSize}`} />
-                        <span>{ERASER_THICKNESS_VALUES[preset].label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#111927] border border-[#223047] px-2 py-1">
-                  <span
-                    aria-hidden="true"
-                    className="w-5 h-5 rounded-full bg-white/95 border border-slate-600/40 flex items-center justify-center shrink-0"
-                  >
-                    <span
-                      className="block rounded-full border-2 border-rose-500 bg-rose-400/25"
-                      style={{
-                        width: `${Math.max(4, Math.min(16, Math.round(((eraserWidth - ERASER_WIDTH_MIN) / (ERASER_WIDTH_MAX - ERASER_WIDTH_MIN)) * 12 + 4)))}px`,
-                        height: `${Math.max(4, Math.min(16, Math.round(((eraserWidth - ERASER_WIDTH_MIN) / (ERASER_WIDTH_MAX - ERASER_WIDTH_MIN)) * 12 + 4)))}px`,
-                      }}
-                    />
-                  </span>
-                  <button
-                    type="button"
-                    disabled={eraserWidth <= ERASER_WIDTH_MIN}
-                    onClick={() => setEraserWidth((w) => clampEraserWidth(w - ERASER_WIDTH_STEP))}
-                    aria-label="Reducir punta de la goma"
-                    data-testid="pdf-tip-decrease"
-                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
-                  >
-                    <Minus className="w-3 h-3" />
-                  </button>
-                  <input
-                    type="range"
-                    min={ERASER_WIDTH_MIN}
-                    max={ERASER_WIDTH_MAX}
-                    step={0.001}
-                    value={eraserWidth}
-                    onChange={(e) => setEraserWidth(clampEraserWidth(Number(e.target.value)))}
-                    aria-label="Ajustar punta de la goma"
-                    data-testid="pdf-tip-width-slider"
-                    className="w-20 sm:w-24 accent-rose-400 cursor-pointer"
-                  />
-                  <button
-                    type="button"
-                    disabled={eraserWidth >= ERASER_WIDTH_MAX}
-                    onClick={() => setEraserWidth((w) => clampEraserWidth(w + ERASER_WIDTH_STEP))}
-                    aria-label="Aumentar punta de la goma"
-                    data-testid="pdf-tip-increase"
-                    className="w-6 h-6 rounded bg-[#0a101c] border border-[#223047] text-slate-200 hover:text-white disabled:opacity-35 flex items-center justify-center cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" />
-                  </button>
-                  <span
-                    data-testid="pdf-tip-size-label"
-                    className="text-[11px] font-mono-num text-rose-200 min-w-[46px] text-right whitespace-nowrap"
-                  >
-                    {formatTipSizeMm(eraserWidth)}
-                  </span>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Inline Confirmation for Clear Page (never window.confirm) */}
-          {confirmClearPage === currentPage && currentPageMarksCount > 0 && (
-            <div
-              data-testid="pdf-clear-confirm-bar"
-              className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-rose-500/10 border border-rose-400/40 px-2.5 py-1.5 text-xs text-rose-100"
-            >
-              <span>
-                ¿Borrar las <strong>{currentPageMarksCount}</strong>{' '}
-                {currentPageMarksCount === 1 ? 'anotación' : 'anotaciones'} de la página {currentPage}?
-              </span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    clearPage(currentPage);
-                    setConfirmClearPage(null);
-                    setSelectedImageId(null);
-                    setIsManagingImages(false);
-                  }}
-                  data-testid="pdf-confirm-clear-btn"
-                  className="min-h-[28px] px-2.5 rounded-md bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-bold cursor-pointer"
-                >
-                  Confirmar borrado
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmClearPage(null)}
-                  data-testid="pdf-cancel-clear-btn"
-                  className="min-h-[28px] px-2.5 rounded-md bg-[#111927] border border-[#223047] text-slate-200 hover:text-white text-[11px] font-semibold cursor-pointer"
-                >
-                  Cancelar
-                </button>
-              </div>
+                  <ExternalLink className="w-4 h-4 shrink-0" />
+                  <span>Abrir en Drive</span>
+                </a>
+              )}
             </div>
           )}
         </div>
       )}
 
-      {/* Scrollable Canvas Pages (dedicated 1-finger pan + 2-finger pinch-zoom in annotate mode; native in read-only) */}
+      {/* Optional transient image error banner */}
+      {imageError && (
+        <div
+          role="alert"
+          className="absolute top-[46px] left-2 right-2 z-40 flex items-center justify-between gap-2 rounded-lg bg-rose-950/95 border border-rose-400/50 px-2.5 py-1.5 text-xs text-rose-100 shadow-lg"
+        >
+          <span>{imageError}</span>
+          <button
+            type="button"
+            onClick={() => setImageError(null)}
+            aria-label="Cerrar aviso"
+            className="p-0.5 rounded hover:bg-rose-400/20 text-rose-200 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* FULL-BLEED SCROLLABLE PDF PAGES (padding: 2px 4px, max 6px page gap, native pan/pinch + imperative pen lock) */}
       <div
         ref={scrollContainerRef}
         data-testid="pdf-scroll-container"
-        data-scroll-locked={isScrollLocked ? 'true' : 'false'}
-        onPointerDownCapture={handleScrollContainerPointerDownCapture}
-        onPointerMoveCapture={handleScrollContainerPointerMoveCapture}
-        onPointerDown={handleScrollContainerPointerDown}
-        onPointerMove={handleScrollContainerPointerMove}
-        onPointerUp={handleScrollContainerPointerUp}
-        onPointerCancel={handleScrollContainerPointerCancel}
-        style={{ touchAction: isAnnotating ? 'none' : 'pan-x pan-y pinch-zoom' }}
-        className={`flex-1 overflow-auto overscroll-contain bg-[#070b13] px-2.5 sm:px-3 py-4 pb-safe ${
-          isAnnotating ? 'touch-none select-none' : '[touch-action:pan-x_pan-y_pinch-zoom]'
-        }`}
+        style={{
+          padding: '2px 4px',
+          touchAction: 'pan-x pan-y pinch-zoom',
+        }}
+        className="flex-1 overflow-auto overscroll-contain bg-[#111827] pdf-viewer-surface"
       >
         {loading && (
           <div className="h-full min-h-[240px] flex flex-col items-center justify-center gap-2 text-slate-300 text-xs">
@@ -2430,28 +2265,28 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         {!loading && parseError && (
           <div
             data-testid="pdf-native-fallback"
-            className="h-full min-h-[420px] flex flex-col gap-2.5"
+            className="h-full min-h-[420px] flex flex-col gap-2 p-2"
           >
-            <div className="rounded-xl bg-amber-500/10 border border-amber-400/35 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs text-amber-200">
-                <strong className="font-bold">Visor nativo activo:</strong> el motor PDF.js no pudo cargar este módulo, mostrando el documento directamente con el visor del navegador.
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="rounded-lg bg-amber-500/10 border border-amber-400/35 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-amber-200">
+                Mostrando el documento con el visor nativo del navegador.
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
                 {fallbackBlobUrl && (
                   <a
                     href={fallbackBlobUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     data-testid="pdf-fallback-open-tab"
-                    className="min-h-[34px] px-3 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5"
+                    className="h-8 px-3 rounded-lg bg-sky-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5"
                   >
-                    <ExternalLink className="w-3.5 h-3.5" /> Abrir en pestaña nueva
+                    <ExternalLink className="w-3.5 h-3.5" /> Abrir pestaña
                   </a>
                 )}
                 <button
                   type="button"
                   onClick={handleDownloadPdf}
-                  className="min-h-[34px] px-3 rounded-lg bg-[#111927] border border-[#223047] hover:border-sky-400 text-sky-300 hover:text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="h-8 px-3 rounded-lg bg-slate-800 border border-slate-700 text-sky-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" /> Descargar
                 </button>
@@ -2463,7 +2298,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 src={fallbackBlobUrl}
                 title={fileName}
                 data-testid="pdf-native-fallback-iframe"
-                className="flex-1 w-full min-h-[460px] rounded-xl border border-[#223047] bg-white"
+                className="flex-1 w-full min-h-[460px] rounded-lg border border-slate-800 bg-white"
               />
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3">
@@ -2471,9 +2306,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 <button
                   type="button"
                   onClick={handleDownloadPdf}
-                  className="min-h-[40px] px-4 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="h-9 px-4 rounded-lg bg-sky-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Download className="w-4 h-4" /> Descargar PDF para abrir en tu dispositivo
+                  <Download className="w-4 h-4" /> Descargar PDF
                 </button>
               </div>
             )}
@@ -2484,7 +2319,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           <div
             ref={pagesContentRef}
             data-testid="pdf-pages-content"
-            className="w-fit min-w-full flex flex-col items-center gap-5 origin-top-left"
+            className="w-fit min-w-full flex flex-col items-center gap-1.5 origin-top-left"
           >
             {pageNumbers.map((pageNum) => (
               <PdfPageCanvas
@@ -2493,12 +2328,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 pageNumber={pageNum}
                 containerWidth={containerWidth}
                 zoom={zoom}
-                maxPageWidth={maxPageWidth}
+                fitFullWidth={isFullscreen}
                 defaultPageRatio={defaultPageRatio}
                 strokes={annotationsByPage[String(pageNum)] ?? EMPTY_STROKES}
                 images={imagesByPage[String(pageNum)] ?? EMPTY_IMAGES}
-                isAnnotating={isAnnotating}
-                allowTouchDrawing={allowTouchDrawing}
                 activeTool={activeTool}
                 activeColor={activeColor}
                 activeWidth={activeWidth}
@@ -2508,6 +2341,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 selectedImageId={selectedImageId}
                 scrollContainerRef={scrollContainerRef}
                 palmTracker={palmTrackerRef.current}
+                onPenActivity={handlePenActivity}
+                onStrokeStart={closeAllPopovers}
                 onAddStroke={addStroke}
                 onReplaceStrokes={replacePageStrokes}
                 onEraseStrokes={eraseStrokes}

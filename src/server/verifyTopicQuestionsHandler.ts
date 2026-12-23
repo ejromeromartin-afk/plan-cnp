@@ -1,5 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { TEMARIO } from '../data/studyData.ts';
+import { TEMARIO, UNCLASSIFIED_TOPIC_NUMBER } from '../data/studyData.ts';
 import {
   extractFriendlyGeminiError,
   isTransientGeminiError,
@@ -30,6 +30,9 @@ interface RawTopicVerdict {
   id?: string;
   bloque?: string;
   tema?: number | null;
+  topicNumber?: number | null;
+  confidence?: string;
+  reason?: string;
   motivo?: string;
 }
 
@@ -61,27 +64,28 @@ function createGeminiClient(): GoogleGenAI | null {
 
 function buildVerifyTopicPrompt(chunk: InputTopicQuestion[]): string {
   return [
-    'Eres un clasificador experto del temario oficial de Policía Nacional (Escala Básica, 45 temas oficiales, convocatoria 2026).',
-    'Tu ÚNICA misión es verificar y asignar el TEMA OFICIAL EXACTO (1 a 45) y el BLOQUE (TEORIA, INGLES o PSICOTECNICOS) a cada pregunta, SIN confiar en el tema actual porque muchas preguntas vienen mal etiquetadas desde simulacros mezclados.',
+    'Eres un clasificador experto del temario oficial de Policía Nacional (Escala Básica, 45 temas oficiales).',
+    'Bloques oficiales: Jurídicas (Temas 1–26), Sociales (Temas 27–35), Técnico-Científicas (Temas 36–45).',
+    'Tu ÚNICA misión es verificar y asignar el TEMA OFICIAL EXACTO (`topicNumber`: entero 1..45, o 0 si tienes duda/baja confianza) y el BLOQUE (TEORIA, INGLES o PSICOTECNICOS), SIN confiar en el tema actual.',
     '',
     'TEMARIO OFICIAL COMPLETO (45 TEMAS):',
     COMPACT_TEMARIO_GUIDE,
     '',
-    'REGLAS CRÍTICAS DE CLASIFICACIÓN:',
-    '1) Ignora el campo "temaActual" si el contenido de la pregunta (enunciado, opciones o referencia normativa) pertenece claramente a otro tema.',
-    '2) Distingue con precisión temas parecidos:',
-    '   - T1 (Código Civil: nacionalidad, vecindad civil, ausencia, fallecimiento, premoriencia/conmoriencia, fuentes del Derecho) vs T21 (LECrim: denuncia, querella, detención, derechos del detenido, Habeas Corpus, entrada y registro).',
-    '   - T2 (CE Título Preliminar y Título I: derechos fundamentales, Defensor del Pueblo, estados alarma/excepción/sitio) vs T3 (CE Títulos II-X: Corona, Cortes, Gobierno, Poder Judicial, TC, CCAA, reforma).',
-    '   - T5 (AGE: Ley 40/2015, Ley 39/2015, órganos superiores/directivos, Ministerios, Delegados Gobierno) vs T6 (TREBEP RDL 5/2015: funcionarios de carrera/interinos, personal laboral/eventual, situaciones administrativas, acceso).',
-    '   - T7 (Ministerio del Interior RD 207/2024, SES, CITCO) vs T8 (DGP, LO 9/2015, LO 4/2010 régimen disciplinario PN, Orden INT/859/2023) vs T9 (LO 2/1986 FCS, principios básicos actuación, GC, Policías Locales/Autonómicas).',
-    '   - T10 (Extranjería I: RD 240/2007 ciudadanos UE y familiares, LO 4/2000 arts. 1-49 entrada, estancia, visados, residencia, arraigo, trabajo, reagrupación, menores extranjeros) vs T11 (Extranjería II: LO 4/2000 arts. 50-66 infracciones, sanciones, multas, expulsión ordinaria/preferente, CIE, devolución, retorno) vs T12 (Asilo y Protección Internacional Ley 12/2009) vs T31 (Sociología de la inmigración y migraciones).',
-    '   - T16 (Penal I Libro I: dolo, imprudencia, tentativa, autoría, agravantes/atenuantes/eximentes, penas) vs T17 (Penal II: homicidio, lesiones, libertad) vs T18 (Penal III: hurto, robo, estafa, patrimonio) vs T19 (Penal IV: orden público, atentado, resistencia, organizaciones criminales) vs T20 (Delitos informáticos en el CP: arts. 197 bis, 248.2, 264) vs T41 (Ciberdelincuencia técnica, malware, INCIBE).',
-    '   - T24 (PRL general Ley 31/1995) vs T25 (PRL específica Policía Nacional RD 2/2006 y RD 67/2010) vs T45 (PRL en Seguridad Vial).',
-    '   - T27 (Derechos Humanos DUDH, CEDH, TEDH, OPCAT, generaciones de derechos) vs T2 (CE Derechos Fundamentales en España).',
-    '   - T36 (Gramática NGLE) vs T37 (Ortografía OLE/tildes/grafías).',
-    '   - T43 (Vehículo prioritario: facultades, señal V-1, RDL 6/2015, RD 1428/2003) vs T44 (Seguridad conducción prioritarios: activa/pasiva/ADAS).',
-    '3) Si la pregunta es de idioma inglés (vocabulario, grammar, fill in the blank), pon bloque="INGLES" y tema=null.',
-    '4) Devuelve exactamente un objeto por cada "id" de entrada, con motivo muy breve (máximo 8 palabras) cuando cambie el tema.',
+    'REGLAS CRÍTICAS DE DESAMBIGUACIÓN:',
+    '1) PROHIBIDO asignar Tema 1 por defecto ante la duda: si no estás seguro o la pregunta es ambigua, devuelve `topicNumber: 0`, `confidence: "low"` y explica brevemente el motivo.',
+    '2) Desambiguación obligatoria:',
+    '   - LO 4/2015 (Seguridad Ciudadana) -> T14 | Ley 4/2015 (Estatuto de la Víctima) -> T22.',
+    '   - LO 7/2021 (Protección de Datos Penal), LO 3/2018 o RGPD -> T26 | Ley 7/2021 (Cambio Climático), Agenda 2030, ODS, Desarrollo Sostenible -> T35.',
+    '   - RD 207/2024 (Ministerio Interior, SES, CITCO, DGCE, DGRIE) -> T7 | Orden INT/859/2023, LO 9/2015, LO 4/2010 (DGP, escalas, régimen disciplinario PN) -> T8 | LO 2/1986 (LOFCS, principios básicos, Guardia Civil, Policías Autonómicas/Locales) -> T9.',
+    '   - LO 4/2000 entrada/estancia/residencia, RD 240/2007, RD 1155/2024 -> T10 | Infracciones, sanciones, expulsión, devolución, CIE (arts. 50-66 LO 4/2000) -> T11 | Asilo, protección subsidiaria, apátridas, protección temporal (Ley 12/2009, RD 865/2001, RD 1325/2003, RD 220/2022) -> T12.',
+    '   - Ley 5/2014 (Seguridad Privada) -> T13 | Ley 8/2011, RD 704/2011, RDL 12/2018 (Infraestructuras Críticas / CNPIC) -> T15.',
+    '   - Código Penal: Parte General (arts. 1-137) -> T16 | Personas (arts. 138-194: homicidio, asesinato, lesiones, detención ilegal, tortura, libertad sexual) -> T17 | Patrimonio/socioeconómico (arts. 234-304) -> T18 | Orden público y Admón. Pública (atentado, desobediencia, desórdenes, malversación, omisión perseguir delitos, falsedades) -> T19 | Delitos informáticos e intimidad digital (arts. 197-201, 264, 588 LECrim) -> T20.',
+    '   - LECrim, Ministerio Fiscal, LO 6/1984 Habeas Corpus, Tribunal del Jurado, LO 1/2025 planta judicial -> T21.',
+    '   - LO 1/2004 Violencia de Género, LO 3/2007 Igualdad, Ley 4/2023 Trans/LGTBI, Ley 39/2006 Dependencia -> T23.',
+    '   - Ley 31/1995 conceptos básicos y principios preventivos -> T24 | Marco normativo PRL, RD 39/1997, RD 67/2010, RD 2/2006 (PRL en Policía Nacional, NUNCA en T8) -> T25.',
+    '   - Seguridad Vial: Vehículo prioritario y RGC urgencias (arts. 67-70, señal V-1, carril de emergencia) -> T43 | Seguridad activa/pasiva, conducción, ABS/ESP/ADAS, tiempo de reacción -> T44 | Riesgos laborales seguridad vial, alcoholemia, mantenimiento preventivo, in itinere -> T45.',
+    '3) Si la pregunta es de idioma inglés, pon bloque="INGLES", topicNumber=0, confidence="high".',
+    '4) Devuelve exactamente un objeto por cada "id" de entrada con `{ id, bloque, topicNumber, confidence ("high"|"low"), reason }` (reason máximo 10 palabras).',
     '',
     'PREGUNTAS A CLASIFICAR (JSON):',
     JSON.stringify(
@@ -107,10 +111,11 @@ const VERIFY_TOPIC_SCHEMA = {
         properties: {
           id: { type: Type.STRING },
           bloque: { type: Type.STRING },
-          tema: { type: Type.INTEGER, nullable: true },
-          motivo: { type: Type.STRING },
+          topicNumber: { type: Type.INTEGER },
+          confidence: { type: Type.STRING },
+          reason: { type: Type.STRING },
         },
-        required: ['id', 'bloque'],
+        required: ['id', 'bloque', 'topicNumber', 'confidence'],
       },
     },
   },
@@ -186,7 +191,9 @@ function parseVerdictsJson(rawText: string): RawTopicVerdict[] {
 
 /**
  * Shared handler for `POST /api/study/verify-topic-questions`.
- * Classifies up to 30 questions per request against the official 45-topic CNP syllabus.
+ * Classifies batches of 15–20 (up to 30) questions against the official 45-topic CNP catalog.
+ * Returns `{ id, bloque, tema, topicNumber, confidence: "high" | "low", reason, motivo }`.
+ * NEVER defaults uncertain questions to Tema 1 — assigns `topicNumber: 0` ("Sin clasificar / Revisar").
  */
 export async function handleVerifyTopicQuestions(
   rawBody: unknown
@@ -236,16 +243,16 @@ export async function handleVerifyTopicQuestions(
         .filter(Boolean);
 
       const bloque = normalizeStudyBlock(rawQ.bloque, 'TEORIA');
+      const rawTopic = typeof rawQ.topicNumber === 'number' ? rawQ.topicNumber : rawQ.tema;
       const tema =
-        bloque === 'TEORIA' &&
-        typeof rawQ.tema === 'number' &&
-        Number.isFinite(rawQ.tema) &&
-        rawQ.tema >= 1 &&
-        rawQ.tema <= 45
-          ? Math.round(rawQ.tema)
-          : bloque === 'TEORIA'
-            ? 1
-            : null;
+        bloque === 'TEORIA'
+          ? typeof rawTopic === 'number' &&
+            Number.isFinite(rawTopic) &&
+            rawTopic >= 0 &&
+            rawTopic <= 45
+            ? Math.round(rawTopic)
+            : UNCLASSIFIED_TOPIC_NUMBER
+          : null;
 
       batchInput.push({
         id,
@@ -279,20 +286,45 @@ export async function handleVerifyTopicQuestions(
         const orig = (item.id && inputById.get(item.id)) || batchInput[idx];
         if (!orig) return null;
         const bloque = normalizeStudyBlock(item.bloque, orig.bloque);
-        const tema =
+        const rawConf = String(item.confidence || '').trim().toLowerCase();
+        const confidence: 'high' | 'low' = rawConf === 'low' ? 'low' : 'high';
+        const candidate =
+          typeof item.topicNumber === 'number'
+            ? item.topicNumber
+            : typeof item.tema === 'number'
+              ? item.tema
+              : null;
+        const validTopic =
+          candidate !== null &&
+          Number.isFinite(candidate) &&
+          Math.round(candidate) >= 1 &&
+          Math.round(candidate) <= 45
+            ? Math.round(candidate)
+            : UNCLASSIFIED_TOPIC_NUMBER;
+
+        // STRICT RULE: Never default uncertain questions to Tema 1; assign 0 (Sin clasificar / Revisar)
+        const finalTopicNumber =
           bloque === 'TEORIA'
-            ? typeof item.tema === 'number' &&
-              Number.isFinite(item.tema) &&
-              item.tema >= 1 &&
-              item.tema <= 45
-              ? Math.round(item.tema)
-              : orig.tema ?? 1
-            : null;
+            ? confidence === 'low'
+              ? UNCLASSIFIED_TOPIC_NUMBER
+              : validTopic
+            : 0;
+        const finalTema = bloque === 'TEORIA' ? finalTopicNumber : null;
+        const finalConfidence: 'high' | 'low' =
+          bloque === 'TEORIA' && finalTopicNumber === 0 ? 'low' : confidence;
+        const reason =
+          (typeof item.reason === 'string' && item.reason.trim()) ||
+          (typeof item.motivo === 'string' && item.motivo.trim()) ||
+          undefined;
+
         return {
           id: orig.id,
           bloque,
-          tema,
-          motivo: typeof item.motivo === 'string' ? item.motivo.trim().slice(0, 120) : undefined,
+          tema: finalTema,
+          topicNumber: finalTopicNumber,
+          confidence: finalConfidence,
+          reason: reason ? reason.slice(0, 140) : undefined,
+          motivo: reason ? reason.slice(0, 140) : undefined,
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);

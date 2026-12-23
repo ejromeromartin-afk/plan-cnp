@@ -14,6 +14,7 @@ import {
   eraseStrokeByCircle,
   eraseStrokesAlongSegment,
   extractCoalescedPointerSamples,
+  formatCompactPdfTitle,
   formatTipSizeMm,
   HIGHLIGHTER_COLORS,
   HIGHLIGHTER_WIDTH_MAX,
@@ -96,14 +97,13 @@ test('appendNormalizedPoint supports pixel-aware micro-sampling at high zoom and
   assert.equal(normalizePressure(1.4, 'pen'), 1);
 });
 
-test('shouldAcceptPointerForDrawing automatically separates pen, touch (palm/scroll), and desktop left mouse without mode toggles', () => {
+test('shouldAcceptPointerForDrawing strictly isolates pen/mouse drawing and ALWAYS rejects touch without manual mode toggles', () => {
   // Closed/hidden annotations reject everything
   assert.equal(shouldAcceptPointerForDrawing('pen', false), false);
   assert.equal(shouldAcceptPointerForDrawing('mouse', false, { button: 0 }), false);
   assert.equal(shouldAcceptPointerForDrawing('touch', false), false);
 
-  // When annotation bar is open:
-  // - touch (finger or palm) is ALWAYS ignored so native scroll & pinch-zoom work freely
+  // - touch (finger or palm) is ALWAYS ignored for drawing
   assert.equal(shouldAcceptPointerForDrawing('touch', true), false);
   // - pen (stylus) ALWAYS draws immediately
   assert.equal(shouldAcceptPointerForDrawing('pen', true), true);
@@ -122,19 +122,12 @@ test('shouldAcceptPointerForDrawing automatically separates pen, touch (palm/scr
     shouldAcceptPointerForDrawing('pen', true, { hasActivePenStroke: true }),
     false
   );
+});
 
-  // Optional finger / passive-stylus drawing mode accepts single touch unless a pen stroke is active
-  assert.equal(
-    shouldAcceptPointerForDrawing('touch', true, { allowTouchDrawing: true }),
-    true
-  );
-  assert.equal(
-    shouldAcceptPointerForDrawing('touch', true, {
-      allowTouchDrawing: true,
-      hasActivePenStroke: true,
-    }),
-    false
-  );
+test('formatCompactPdfTitle formats topic numbers and removes redundant prefixes and .pdf suffix', () => {
+  assert.equal(formatCompactPdfTitle(5, 'Tema 5: La Constitución Española', 'TEMA 05.pdf'), 'T5 · La Constitución Española');
+  assert.equal(formatCompactPdfTitle(12, '', 'Tema 12 - Fuerzas y Cuerpos.pdf'), 'T12 · Fuerzas y Cuerpos');
+  assert.equal(formatCompactPdfTitle(null, '', 'Simulacro Oficial #2.pdf'), 'Simulacro Oficial #2');
 });
 
 test('computeModulatedStrokeWidth supports ultra-fine micro tips and smooth pressure curves', () => {

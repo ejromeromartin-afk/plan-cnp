@@ -40,6 +40,8 @@ import {
   handleParseWorkoutScreenshot,
 } from './src/server/parseWorkoutScreenshotHandler.ts';
 import { resolveServerGeminiApiKey } from './src/server/geminiServerEnv.ts';
+import { handleExplainQuestion } from './src/server/explainQuestionHandler.ts';
+import { handleParseAnswerSheetA9 } from './src/server/parseAnswerSheetA9Handler.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1592,98 +1594,25 @@ async function startServer() {
     }
   });
 
-  // Gemini 4 Hydrogen Explanation Generator for Estudio / Quiz Review (BOE 2026)
+  // Structured 4-block AI Explanation for Estudio & Quiz Review (45 Temas CNP)
   app.post('/api/study/explain-question', async (req, res) => {
     try {
-      const { tema, enunciado, opciones, correcta, ref } = req.body ?? {};
-      const safeEnunciado = typeof enunciado === 'string' ? enunciado.trim().slice(0, 700) : '';
-      const safeOpciones = Array.isArray(opciones)
-        ? opciones.slice(0, 3).map((o) => String(o || '').trim().slice(0, 350))
-        : [];
-      const safeCorrecta = Number(correcta);
-      if (!safeEnunciado || safeOpciones.length !== 3 || ![0, 1, 2].includes(safeCorrecta)) {
-        res.status(400).json({ error: 'Datos de la pregunta incompletos para generar explicación.' });
-        return;
-      }
-
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error: 'No se encontró GEMINI_API_KEY en el servidor. Configúrala en Settings > Secrets.',
-        });
-        return;
-      }
-
-      const safeTema = Number.isFinite(Number(tema)) ? Math.max(1, Math.min(45, Math.round(Number(tema)))) : 1;
-      const safeRef = typeof ref === 'string' ? ref.trim().slice(0, 160) : '';
-      const cacheKey = `exp:t${safeTema}:${safeCorrecta}:${safeEnunciado.toLowerCase().slice(0, 220)}`;
-      const cached = getCachedAiResponse<{ explicacion: string; referencia: string; regla_memoria: string; modelUsed?: string }>(cacheKey);
-      if (cached) {
-        res.json({ ok: true, data: cached });
-        return;
-      }
-
-      const correctLetter = ['A', 'B', 'C'][safeCorrecta];
-      const prompt = [
-        `Eres profesor titular experto de Policía Nacional Escala Básica (BOE 2026), Tema ${safeTema}.`,
-        'Redacta una explicación clara, rigurosa y breve en español que justifique por qué la opción correcta es verdadera y descarte brevemente las distractoras.',
-        `Enunciado: ${safeEnunciado}`,
-        `A) ${safeOpciones[0]}`,
-        `B) ${safeOpciones[1]}`,
-        `C) ${safeOpciones[2]}`,
-        `Respuesta marcada como correcta: ${correctLetter}`,
-        safeRef ? `Referencia actual: ${safeRef}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const response = await generateContentWithRetry(ai, {
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              explicacion: {
-                type: Type.STRING,
-                description: 'Explicación jurídica/técnica directa de 2 a 4 frases en español.',
-              },
-              referencia: {
-                type: Type.STRING,
-                description: 'Artículo, ley o norma exacta BOE 2026 (ej. Art. 17.2 CE, LO 2/1986).',
-              },
-              regla_memoria: {
-                type: Type.STRING,
-                description: 'Truco breve de memorización o palabra clave para examen (1 frase).',
-              },
-            },
-            required: ['explicacion', 'referencia', 'regla_memoria'],
-          },
-        },
-      });
-
-      const raw = (response.text ?? '').trim();
-      if (!raw) {
-        res.status(502).json({ error: 'Gemini no devolvió una explicación para esta pregunta.' });
-        return;
-      }
-      const parsed = JSON.parse(raw) as {
-        explicacion?: string;
-        referencia?: string;
-        regla_memoria?: string;
-      };
-      const payload = {
-        explicacion: String(parsed.explicacion || '').trim().slice(0, 900),
-        referencia: String(parsed.referencia || safeRef || `Tema ${safeTema} BOE 2026`).trim().slice(0, 160),
-        regla_memoria: String(parsed.regla_memoria || '').trim().slice(0, 240),
-        modelUsed: response._modelUsed || PRIMARY_TEXT_MODEL,
-      };
-      setCachedAiResponse(cacheKey, payload);
-      res.json({ ok: true, data: payload });
+      const result = await handleExplainQuestion(req.body ?? {});
+      res.status(result.status).json(result.body);
     } catch (err: unknown) {
-      const friendly = extractFriendlyGeminiError(err, 'Error generando explicación con Gemini IA.');
       console.error('Error in /api/study/explain-question:', err instanceof Error ? err.message : err);
-      res.status(friendly.status).json({ error: friendly.message });
+      res.status(500).json({ error: 'Error inesperado al generar la explicación IA.' });
+    }
+  });
+
+  // Multimodal Gemini OCR reader for official CNP Hoja A9 answer sheets (ZONA 1)
+  app.post('/api/study/parse-answer-sheet-a9', async (req, res) => {
+    try {
+      const result = await handleParseAnswerSheetA9(req.body ?? {});
+      res.status(result.status).json(result.body);
+    } catch (err: unknown) {
+      console.error('Error in /api/study/parse-answer-sheet-a9:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Error inesperado al analizar la Hoja A9 con Gemini.' });
     }
   });
 

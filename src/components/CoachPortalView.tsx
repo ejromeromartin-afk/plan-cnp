@@ -24,8 +24,20 @@ import {
   loadLocalExamReview,
   sanitizeCoachExamReviewDoc,
   type CoachExamReviewDoc,
+  type CoachExamReviewItem,
   type CoachExamReviewLoadState,
 } from '../utils/examReviewSnapshot';
+import {
+  answerChoiceToIndex,
+  sanitizeA9StoredDetails,
+  type BlankQuestionDetail,
+  type FailedQuestionDetail,
+  type TopicErrorSummary,
+} from '../utils/answerSheetA9';
+import {
+  loadLocalSimulacroReport,
+  type CoachSimulacroReportDoc,
+} from '../utils/officialPdfSimulacros';
 import {
   computeGeneralSimulacroStats,
   INTERNAL_COMPAT_CUTOFF,
@@ -34,6 +46,71 @@ import {
 } from '../utils/studyStats';
 import { formatClock, formatPace } from '../utils/trainingMath';
 import { CoachExamReviewModal } from './CoachExamReviewModal';
+
+function buildReviewDocFromSimulacroReport(
+  report: CoachSimulacroReportDoc,
+  test: CoachSnapshotTest,
+  shareCode: string
+): CoachExamReviewDoc {
+  const items: CoachExamReviewItem[] = [];
+  (report.failedQuestions ?? []).forEach((fq) => {
+    items.push({
+      n: fq.number,
+      tema: fq.tema,
+      bloque: 'TEORIA',
+      enunciado: fq.stem || `Pregunta ${fq.number}`,
+      optA: fq.options?.[0] || 'Opción A',
+      optB: fq.options?.[1] || 'Opción B',
+      optC: fq.options?.[2] || 'Opción C',
+      correctIdx: Math.max(0, answerChoiceToIndex(fq.correctAnswer)) as 0 | 1 | 2,
+      selectedIdx: answerChoiceToIndex(fq.userAnswer),
+      isDuda: false,
+      retro: '',
+    });
+  });
+  (report.blankQuestions ?? []).forEach((bq) => {
+    items.push({
+      n: bq.number,
+      tema: bq.tema,
+      bloque: 'TEORIA',
+      enunciado: bq.stem || `Pregunta ${bq.number}`,
+      optA: 'Opción A',
+      optB: 'Opción B',
+      optC: 'Opción C',
+      correctIdx: Math.max(0, answerChoiceToIndex(bq.correctAnswer)) as 0 | 1 | 2,
+      selectedIdx: -1,
+      isDuda: false,
+      retro: '',
+    });
+  });
+  items.sort((a, b) => a.n - b.n);
+
+  return {
+    examId: test.id || report.reportId,
+    ownerId: report.ownerId || 'local_preview',
+    shareCode,
+    date: report.date || test.date,
+    label: report.title || test.label,
+    examType: test.examType,
+    total: report.totalQuestions,
+    correct: report.aciertos,
+    wrong: report.fallos,
+    blank: report.blancas,
+    score: report.nota,
+    scoreNoDudas: report.nota,
+    dudaCount: 0,
+    dudaRight: 0,
+    dudaWrong: 0,
+    timeSpent: 0,
+    items,
+    ...(report.answerSheetImage ? { answerSheetImage: report.answerSheetImage } : {}),
+    ...(report.errorsByTopic && report.errorsByTopic.length > 0
+      ? { errorsByTopic: report.errorsByTopic }
+      : {}),
+    reportId: report.reportId,
+    ...(report.notes ? { notes: report.notes } : {}),
+  };
+}
 
 interface CoachPortalViewProps {
   shareCode: string;
@@ -140,6 +217,56 @@ export const CoachPortalView: React.FC<CoachPortalViewProps> = ({ shareCode }) =
         }
       } catch {
         fetchFailed = true;
+      }
+
+      // Fallback for paper simulacros linked via reportId
+      if (!remoteDoc && !localDoc && test.reportId) {
+        const localRep = loadLocalSimulacroReport(test.reportId);
+        if (localRep) {
+          remoteDoc = buildReviewDocFromSimulacroReport(localRep, test, shareCode);
+        } else {
+          try {
+            const repSnap = await getDoc(doc(db, 'coachSimulacroReports', test.reportId));
+            if (repSnap.exists()) {
+              const d = repSnap.data() as Record<string, unknown>;
+              const a9 = sanitizeA9StoredDetails({
+                answerSheetImage:
+                  typeof d.answerSheetImage === 'string' ? d.answerSheetImage : undefined,
+                failedQuestions: Array.isArray(d.failedQuestions)
+                  ? (d.failedQuestions as FailedQuestionDetail[])
+                  : undefined,
+                blankQuestions: Array.isArray(d.blankQuestions)
+                  ? (d.blankQuestions as BlankQuestionDetail[])
+                  : undefined,
+                errorsByTopic: Array.isArray(d.errorsByTopic)
+                  ? (d.errorsByTopic as TopicErrorSummary[])
+                  : undefined,
+              });
+              const repDoc: CoachSimulacroReportDoc = {
+                reportId: test.reportId,
+                ownerId: String(d.ownerId || ''),
+                athleteName: String(d.athleteName || 'Opositor CNP'),
+                title: String(d.title || test.label),
+                date: String(d.date || test.date),
+                model: d.model === 'B' || d.model === 'PAPEL' ? d.model : 'A',
+                totalQuestions: Math.max(1, Math.round(Number(d.totalQuestions) || test.total)),
+                aciertos: Math.max(0, Math.round(Number(d.aciertos) || test.correct)),
+                fallos: Math.max(0, Math.round(Number(d.fallos) || (test.wrong ?? 0))),
+                blancas: Math.max(0, Math.round(Number(d.blancas) || (test.blank ?? 0))),
+                nota: Math.max(0, Math.min(10, Number(d.nota) || test.score)),
+                notes: String(d.notes || ''),
+                photos: [],
+                ...(a9.answerSheetImage ? { answerSheetImage: a9.answerSheetImage } : {}),
+                ...(a9.failedQuestions.length > 0 ? { failedQuestions: a9.failedQuestions } : {}),
+                ...(a9.blankQuestions.length > 0 ? { blankQuestions: a9.blankQuestions } : {}),
+                ...(a9.errorsByTopic.length > 0 ? { errorsByTopic: a9.errorsByTopic } : {}),
+              };
+              remoteDoc = buildReviewDocFromSimulacroReport(repDoc, test, shareCode);
+            }
+          } catch {
+            // Keep existing fetchFailed state
+          }
+        }
       }
 
       if (remoteDoc) {

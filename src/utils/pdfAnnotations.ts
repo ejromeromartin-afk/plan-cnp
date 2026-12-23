@@ -312,11 +312,10 @@ export function sanitizeAnnotationDocId(
 }
 
 /**
- * Automatic pointer separation for native tablet behavior (Honor Pad 9 + stylus, iPad, desktop):
+ * Automatic pointer separation for native tablet behavior (Honor Pad 9 + Honor Choice Pencil, desktop):
  * - Closed/hidden annotations: never draws.
  * - Active pen stroke in progress: rejects any other pointer (total palm rejection).
- * - 'touch' (finger or palm): rejected by default so touch handles scroll & pinch-zoom;
- *   accepted ONLY when `allowTouchDrawing` is explicitly enabled (for passive styluses or finger highlighting).
+ * - 'touch' (finger or palm): ALWAYS rejected for drawing so touch exclusively handles pan & pinch-zoom.
  * - 'pen' (stylus): ALWAYS accepted when annotations are active.
  * - 'mouse' (desktop): accepted on primary left button when annotations are active.
  */
@@ -328,12 +327,11 @@ export function shouldAcceptPointerForDrawing(
     buttons?: number;
     isMove?: boolean;
     hasActivePenStroke?: boolean;
-    allowTouchDrawing?: boolean;
   }
 ): boolean {
   if (!isAnnotating) return false;
   if (options?.hasActivePenStroke) return false;
-  if (pointerType === 'touch') return Boolean(options?.allowTouchDrawing);
+  if (pointerType === 'touch') return false;
   if (pointerType === 'pen') return true;
   if (pointerType === 'mouse') {
     if (options?.isMove) {
@@ -342,6 +340,28 @@ export function shouldAcceptPointerForDrawing(
     return typeof options?.button === 'number' ? options.button === 0 : true;
   }
   return false;
+}
+
+/**
+ * Formats a concise single-line title for the ultracompact PDF top bar
+ * without redundant `.pdf` extensions or duplicate topic prefixes.
+ */
+export function formatCompactPdfTitle(
+  temaNum: number | null | undefined,
+  temaTitle: string | null | undefined,
+  fileName: string
+): string {
+  const cleanFile = (fileName || 'Documento').replace(/\.pdf$/i, '').trim();
+  const cleanTemaTitle = (temaTitle || '').trim();
+  if (typeof temaNum === 'number' && Number.isInteger(temaNum) && temaNum >= 1) {
+    if (cleanTemaTitle) {
+      const stripped = cleanTemaTitle.replace(/^tema\s*\d+\s*[:·.\-–—]?\s*/i, '').trim();
+      return stripped ? `T${temaNum} · ${stripped}` : `Tema ${temaNum}`;
+    }
+    const strippedFile = cleanFile.replace(/^tema\s*\d+\s*[:·.\-–—]?\s*/i, '').trim();
+    return strippedFile ? `T${temaNum} · ${strippedFile}` : `Tema ${temaNum}`;
+  }
+  return cleanTemaTitle || cleanFile || 'Documento PDF';
 }
 
 export interface PointerSampleLike {
@@ -396,13 +416,18 @@ export function computeModulatedStrokeWidth(baseWidthPx: number, pressure?: numb
 }
 
 /**
- * Acquires a reliable, synchronized 2D canvas context.
- * Avoids `{ desynchronized: true }` which causes severe flickering, dropped ink, and broken
- * CSS `mix-blend-mode: multiply` compositing on Chrome Android mobile GPUs (e.g. Adreno / Honor Pad).
+ * Acquires a low-latency 2D canvas context preferring `{ desynchronized: true }`
+ * for stylus ink responsiveness, with safe fallback to standard 2D context.
  */
 export function getLowLatency2DContext(
   canvas: HTMLCanvasElement
 ): CanvasRenderingContext2D | null {
+  try {
+    const lowLatency = canvas.getContext('2d', { desynchronized: true });
+    if (lowLatency) return lowLatency;
+  } catch {
+    // Fallback cleanly if environment rejects desynchronized option
+  }
   return canvas.getContext('2d');
 }
 

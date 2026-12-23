@@ -1,9 +1,16 @@
+import {
+  extractExactTopicNumber,
+  getCanonicalTopicBlock,
+  getCanonicalTopicName,
+  UNCLASSIFIED_TOPIC_NAME,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData.ts';
 import type {
   StudyBlockId,
   StudyQuestion,
   StudyQuestionBlock,
   StudyQuestionOption,
-} from '../types/study';
+} from '../types/study.ts';
 
 export type AnswerLetter = 'A' | 'B' | 'C';
 
@@ -163,19 +170,49 @@ export function getCorrectOptionLetter(
 }
 
 /**
- * Derives the BOE syllabus sub-block (A: T1-T26, B: T27-T37, C: T38-T45)
+ * Resolves the exact integer topic number for a question:
+ * - Returns 1..45 for classified TEORIA questions
+ * - Returns 0 (UNCLASSIFIED_TOPIC_NUMBER) for unclassified TEORIA questions
+ * - Returns -1 for non-TEORIA blocks (INGLES / PSICOTECNICOS)
+ * Never uses substring or prefix matching and NEVER defaults invalid values to 1.
+ */
+export function resolveQuestionTopicNumber(
+  q: Pick<StudyQuestion, 'bloque' | 'tema' | 'topicNumber'> & { topic?: unknown }
+): number {
+  if (q.bloque !== 'TEORIA') return -1;
+
+  const fromTopicNumber = extractExactTopicNumber(q.topicNumber);
+  if (fromTopicNumber !== null && fromTopicNumber >= 1 && fromTopicNumber <= 45) {
+    return fromTopicNumber;
+  }
+
+  const fromTema = extractExactTopicNumber(q.tema);
+  if (fromTema !== null && fromTema >= 1 && fromTema <= 45) {
+    return fromTema;
+  }
+
+  const fromLegacyTopic = extractExactTopicNumber(q.topic);
+  if (fromLegacyTopic !== null && fromLegacyTopic >= 1 && fromLegacyTopic <= 45) {
+    return fromLegacyTopic;
+  }
+
+  return UNCLASSIFIED_TOPIC_NUMBER;
+}
+
+/**
+ * Derives the official syllabus sub-block (A: Jurídicas T1-T26, B: Sociales T27-T35, C: Técnico-Científicas T36-T45)
  * for TEORIA questions with a valid tema (1..45).
  */
 export function getBoeBlockForTema(tema: number): StudyBlockId {
-  if (tema <= 26) return 'A';
-  if (tema <= 37) return 'B';
-  return 'C';
+  return getCanonicalTopicBlock(tema) ?? (tema <= 26 ? 'A' : tema <= 35 ? 'B' : 'C');
 }
 
-export function getBoeBlockForQuestion(q: Pick<StudyQuestion, 'bloque' | 'tema'>): StudyBlockId | null {
-  if (q.bloque !== 'TEORIA' || typeof q.tema !== 'number') return null;
-  if (!Number.isInteger(q.tema) || q.tema < 1 || q.tema > 45) return null;
-  return getBoeBlockForTema(q.tema);
+export function getBoeBlockForQuestion(
+  q: Pick<StudyQuestion, 'bloque' | 'tema' | 'topicNumber'>
+): StudyBlockId | null {
+  if (q.bloque !== 'TEORIA') return null;
+  const topicNum = resolveQuestionTopicNumber(q);
+  return getCanonicalTopicBlock(topicNum);
 }
 
 /**
@@ -253,12 +290,33 @@ export function isValidStudyQuestionV2(value: unknown): value is StudyQuestion {
     if (
       typeof q.tema !== 'number' ||
       !Number.isInteger(q.tema) ||
-      q.tema < 1 ||
+      q.tema < 0 ||
       q.tema > 45
     ) {
       return false;
     }
-  } else if (q.tema !== null) {
+    if (
+      q.topicNumber !== undefined &&
+      (typeof q.topicNumber !== 'number' ||
+        !Number.isInteger(q.topicNumber) ||
+        q.topicNumber < 0 ||
+        q.topicNumber > 45 ||
+        q.topicNumber !== q.tema)
+    ) {
+      return false;
+    }
+  } else {
+    if (q.tema !== null) return false;
+    if (q.topicNumber !== undefined && q.topicNumber !== 0) return false;
+  }
+
+  if (
+    q.topicName !== undefined &&
+    (typeof q.topicName !== 'string' || q.topicName.trim().length > 180)
+  ) {
+    return false;
+  }
+  if (q.topicLocked !== undefined && typeof q.topicLocked !== 'boolean') {
     return false;
   }
 
@@ -305,6 +363,10 @@ export interface StudyQuestionNormalizeInput {
   id?: string;
   bloque?: StudyQuestionBlock | StudyBlockId | string;
   tema?: number | string | null;
+  topicNumber?: number | string | null;
+  topic?: string | null;
+  topicName?: string;
+  topicLocked?: boolean;
   enunciado: string;
   opciones:
     | [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption]
@@ -393,9 +455,24 @@ export function normalizeStudyQuestionV2(
 
   const bloque = resolveQuestionBlock(raw.bloque);
   let tema: number | null = null;
+  let topicNumber = UNCLASSIFIED_TOPIC_NUMBER;
+  let topicName = bloque === 'INGLES' ? 'Inglés' : bloque === 'PSICOTECNICOS' ? 'Psicotécnicos' : UNCLASSIFIED_TOPIC_NAME;
+
   if (bloque === 'TEORIA') {
-    const parsedTema = Math.round(Number(raw.tema));
-    tema = Number.isFinite(parsedTema) && parsedTema >= 1 && parsedTema <= 45 ? parsedTema : 1;
+    const parsedFromTopicNum = extractExactTopicNumber(raw.topicNumber);
+    const parsedFromTema = extractExactTopicNumber(raw.tema);
+    const parsedFromTopic = extractExactTopicNumber(raw.topic);
+    const resolved =
+      parsedFromTopicNum !== null && parsedFromTopicNum >= 1
+        ? parsedFromTopicNum
+        : parsedFromTema !== null && parsedFromTema >= 1
+          ? parsedFromTema
+          : parsedFromTopic !== null && parsedFromTopic >= 1
+            ? parsedFromTopic
+            : UNCLASSIFIED_TOPIC_NUMBER;
+    tema = resolved;
+    topicNumber = resolved;
+    topicName = getCanonicalTopicName(resolved);
   }
 
   const enforced = enforceDependentOptionRule(
@@ -445,6 +522,9 @@ export function normalizeStudyQuestionV2(
     id,
     bloque,
     tema,
+    topicNumber,
+    topicName,
+    ...(raw.topicLocked === true ? { topicLocked: true } : {}),
     enunciado,
     opciones: enforced.opciones,
     permitirBarajado: finalPermitirBarajado,

@@ -80,16 +80,27 @@ test('doesQuestionMatchQuizScope distinguishes temas, bloque, and general scopes
   );
 });
 
-test('applyQuestionTopicMove updates TEORIA tema and clears tema for INGLES/PSICOTECNICOS', () => {
+test('applyQuestionTopicMove updates TEORIA tema, syncs topicNumber/topicName, locks topic, and clears tema for INGLES/PSICOTECNICOS', () => {
   const orig = makeQuestion({ id: 'q_move', bloque: 'TEORIA', tema: 14 });
   const movedTopic = applyQuestionTopicMove(orig, { bloque: 'TEORIA', tema: 38 });
   assert.equal(movedTopic.bloque, 'TEORIA');
   assert.equal(movedTopic.tema, 38);
+  assert.equal(movedTopic.topicNumber, 38);
+  assert.ok(movedTopic.topicName && movedTopic.topicName.length > 0);
+  assert.equal(movedTopic.topicLocked, true);
   assert.equal(movedTopic.id, orig.id);
+
+  const movedUnclassified = applyQuestionTopicMove(orig, { bloque: 'TEORIA', tema: 0 });
+  assert.equal(movedUnclassified.tema, 0);
+  assert.equal(movedUnclassified.topicNumber, 0);
+  assert.equal(movedUnclassified.topicLocked, true);
+  assert.equal(formatQuestionDestinationLabel('TEORIA', 0), 'Sin clasificar / Revisar');
 
   const movedEnglish = applyQuestionTopicMove(orig, { bloque: 'INGLES', tema: 38 });
   assert.equal(movedEnglish.bloque, 'INGLES');
   assert.equal(movedEnglish.tema, null);
+  assert.equal(movedEnglish.topicNumber, 0);
+  assert.equal(movedEnglish.topicLocked, true);
 
   assert.match(formatQuestionDestinationLabel('TEORIA', 38), /Tema 38.*Bloque C/);
   assert.equal(formatQuestionDestinationLabel('INGLES', null), 'Inglés');

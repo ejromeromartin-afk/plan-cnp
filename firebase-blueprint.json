@@ -542,7 +542,20 @@
         },
         "tema": {
           "type": "number",
-          "description": "Topic number 1..45 when bloque == TEORIA; null for INGLES and PSICOTECNICOS."
+          "description": "Topic number 1..45 (or 0 for unclassified) when bloque == TEORIA; null for INGLES and PSICOTECNICOS."
+        },
+        "topicNumber": {
+          "type": "integer",
+          "description": "Strict canonical integer topic number 1..45, or 0 when unclassified / non-TEORIA."
+        },
+        "topicName": {
+          "type": "string",
+          "maxLength": 180,
+          "description": "Canonical topic name from the 45-topic CNP catalog or 'Sin clasificar / Revisar'."
+        },
+        "topicLocked": {
+          "type": "boolean",
+          "description": "When true, the user manually locked the topic assignment and automated audits must skip it."
         },
         "enunciado": {
           "type": "string",
@@ -573,6 +586,13 @@
           "maxLength": 32,
           "pattern": "^[a-zA-Z0-9._\\-]+$",
           "description": "Optional version stamp (e.g. 2026-v2) indicating the question passed the full bank re-audit."
+        },
+        "topicVerifiedVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9._\\-]+$",
+          "description": "Optional version stamp indicating strict topic verification/locking."
         },
         "origen": {
           "type": "string",
@@ -657,6 +677,13 @@
         "blockStats": {
           "type": "object",
           "description": "Accuracy counters grouped by block A, B, C."
+        },
+        "reportId": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional link to coachSimulacroReports/{reportId} for paper simulacros."
         },
         "createdAt": {
           "type": "string",
@@ -941,6 +968,25 @@
           "type": "array",
           "description": "Bounded native list (max 150) of flat question review maps {n, tema, bloque, enunciado, optA, optB, optC, correctIdx, selectedIdx, isDuda, retro}."
         },
+        "answerSheetImage": {
+          "type": "string",
+          "maxLength": 320000,
+          "description": "Optional client-compressed JPEG data URL of the uploaded Hoja A9 answer sheet."
+        },
+        "errorsByTopic": {
+          "type": "array",
+          "description": "Optional bounded list (max 45) of failed-topic summary maps {tema, label, count, questionNumbers}."
+        },
+        "reportId": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -1040,6 +1086,23 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "answerSheetImage": {
+          "type": "string",
+          "maxLength": 320000,
+          "description": "Optional client-compressed JPEG data URL of the uploaded Hoja A9 answer sheet."
+        },
+        "failedQuestions": {
+          "type": "array",
+          "description": "Optional bounded list (max 100) of failed question maps {number, tema, bloque, stem, options, userAnswer, correctAnswer}."
+        },
+        "blankQuestions": {
+          "type": "array",
+          "description": "Optional bounded list (max 100) of blank question maps {number, tema, bloque, stem, correctAnswer}."
+        },
+        "errorsByTopic": {
+          "type": "array",
+          "description": "Optional bounded list (max 45) of failed-topic summary maps {tema, label, count, questionNumbers}."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -1111,6 +1174,23 @@
         "photos": {
           "type": "array",
           "description": "Bounded list (max 6) of client-compressed JPEG data URLs (max 1000px side, quality 0.65)."
+        },
+        "answerSheetImage": {
+          "type": "string",
+          "maxLength": 320000,
+          "description": "Optional client-compressed JPEG data URL of the uploaded Hoja A9 answer sheet (max 1000px side, quality 0.62)."
+        },
+        "failedQuestions": {
+          "type": "array",
+          "description": "Optional bounded list (max 100) of failed question maps {number, tema, bloque, stem, options, userAnswer, correctAnswer}."
+        },
+        "blankQuestions": {
+          "type": "array",
+          "description": "Optional bounded list (max 100) of blank question maps {number, tema, bloque, stem, correctAnswer}."
+        },
+        "errorsByTopic": {
+          "type": "array",
+          "description": "Optional bounded list (max 45) of failed-topic summary maps {tema, label, count, questionNumbers}."
         },
         "createdAt": {
           "type": "string",

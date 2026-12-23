@@ -30,6 +30,9 @@ export interface StudyQuestion {
   id: string;
   bloque: StudyQuestionBlock;
   tema: number | null;
+  topicNumber?: number;
+  topicName?: string;
+  topicLocked?: boolean;
   enunciado: string;
   opciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption];
   permitirBarajado: boolean;
@@ -78,6 +81,7 @@ export interface StudyHistoryRecord {
   dudaWrong: number;
   timeSpent: number;
   blockStats: Record<StudyBlockId, BlockStatEntry>;
+  reportId?: string;
 }
 
 export interface DriveTemarioTopicEntry {

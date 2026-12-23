@@ -1,10 +1,17 @@
 import type { WeeklyScheduleData } from '../types/schedule';
 import type {
+  BlockStatEntry,
   StudyBlockId,
   StudyHistoryRecord,
   StudyQuestionOption,
 } from '../types/study';
 import type { DayKey } from '../types/training';
+import {
+  sanitizeA9StoredDetails,
+  type BlankQuestionDetail,
+  type FailedQuestionDetail,
+  type TopicErrorSummary,
+} from './answerSheetA9';
 import {
   OFFICIAL_TOTAL_TOPICS,
   summarizeTopicDistribution,
@@ -68,6 +75,11 @@ export interface OfficialPdfSimulacroRecord {
   sentToCoachAt?: string;
   reportId?: string;
   historyRecordId?: string;
+  // Hoja A9 & per-question failure detail (0 €, compressed client-side)
+  answerSheetImage?: string;
+  failedQuestions?: FailedQuestionDetail[];
+  blankQuestions?: BlankQuestionDetail[];
+  errorsByTopic?: TopicErrorSummary[];
 }
 
 export interface CoachSimulacroReportDoc {
@@ -84,6 +96,10 @@ export interface CoachSimulacroReportDoc {
   nota: number;
   notes: string;
   photos: string[]; // compressed JPEG data URLs (max 6)
+  answerSheetImage?: string; // compressed Hoja A9 JPEG (~70-110 KB)
+  failedQuestions?: FailedQuestionDetail[];
+  blankQuestions?: BlankQuestionDetail[];
+  errorsByTopic?: TopicErrorSummary[];
 }
 
 interface CompactSimQuestion {
@@ -463,6 +479,7 @@ export function formatOfficialSimulacroRaulMessage(params: {
   blancas: number;
   nota: number;
   notes?: string;
+  errorsByTopic?: TopicErrorSummary[];
   reportUrl: string;
 }): string {
   const dateLabel = formatShortSpanishDate(params.date);
@@ -471,11 +488,18 @@ export function formatOfficialSimulacroRaulMessage(params: {
     `✅ Aciertos: ${params.aciertos} | ❌ Fallos: ${params.fallos} | ⬜ Blancas: ${params.blancas}`,
     `🎯 Nota: ${params.nota.toFixed(2)} / 10`,
   ];
+  if (Array.isArray(params.errorsByTopic) && params.errorsByTopic.length > 0) {
+    const topTopics = params.errorsByTopic
+      .slice(0, 4)
+      .map((t) => `${t.tema !== null ? `T${t.tema}` : 'Sin tema'} (${t.count})`)
+      .join(', ');
+    lines.push(`📌 Temas con más fallos: ${topTopics}`);
+  }
   const trimmedNotes = String(params.notes || '').trim();
   if (trimmedNotes) {
     lines.push(`📝 Observaciones: ${trimmedNotes}`);
   }
-  lines.push(`📸 Fotos y detalle del examen: ${params.reportUrl}`);
+  lines.push(`📸 Hoja A9 y detalle de fallos: ${params.reportUrl}`);
   return lines.join('\n');
 }
 
@@ -507,6 +531,8 @@ export function buildStudyHistoryRecordFromPaperCorrection(params: {
   fallos: number;
   blancas: number;
   nota: number;
+  reportId?: string;
+  blockStats?: Record<StudyBlockId, BlockStatEntry>;
 }): StudyHistoryRecord {
   const id = sanitizeFirestoreDocId(
     params.recordId || `sh_pdfsim_${Date.now()}`,
@@ -528,11 +554,12 @@ export function buildStudyHistoryRecordFromPaperCorrection(params: {
     dudaRight: 0,
     dudaWrong: 0,
     timeSpent: 0,
-    blockStats: {
+    blockStats: params.blockStats ?? {
       A: { c: 0, w: 0, b: 0, t: 0 },
       B: { c: 0, w: 0, b: 0, t: 0 },
       C: { c: 0, w: 0, b: 0, t: 0 },
     },
+    ...(params.reportId ? { reportId: params.reportId } : {}),
   };
 }
 
@@ -592,6 +619,12 @@ export function loadLocalSimulacroReport(reportId: string): CoachSimulacroReport
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CoachSimulacroReportDoc>;
     if (!parsed || typeof parsed !== 'object' || typeof parsed.reportId !== 'string') return null;
+    const a9Details = sanitizeA9StoredDetails({
+      answerSheetImage: typeof parsed.answerSheetImage === 'string' ? parsed.answerSheetImage : undefined,
+      failedQuestions: parsed.failedQuestions,
+      blankQuestions: parsed.blankQuestions,
+      errorsByTopic: parsed.errorsByTopic,
+    });
     return {
       reportId: parsed.reportId,
       ownerId: String(parsed.ownerId || 'local_preview'),
@@ -608,6 +641,10 @@ export function loadLocalSimulacroReport(reportId: string): CoachSimulacroReport
       photos: Array.isArray(parsed.photos)
         ? parsed.photos.filter((p): p is string => typeof p === 'string').slice(0, MAX_SIMULACRO_REPORT_PHOTOS)
         : [],
+      ...(a9Details.answerSheetImage ? { answerSheetImage: a9Details.answerSheetImage } : {}),
+      ...(a9Details.failedQuestions.length > 0 ? { failedQuestions: a9Details.failedQuestions } : {}),
+      ...(a9Details.blankQuestions.length > 0 ? { blankQuestions: a9Details.blankQuestions } : {}),
+      ...(a9Details.errorsByTopic.length > 0 ? { errorsByTopic: a9Details.errorsByTopic } : {}),
     };
   } catch {
     return null;

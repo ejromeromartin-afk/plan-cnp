@@ -365,8 +365,15 @@ service cloud.firestore {
         && data.userId == request.auth.uid
         && isValidId(data.userId)
         && data.bloque in ['TEORIA', 'INGLES', 'PSICOTECNICOS']
-        && ((data.bloque == 'TEORIA' && data.tema is int && data.tema >= 1 && data.tema <= 45)
+        && ((data.bloque == 'TEORIA' && data.tema is int && data.tema >= 0 && data.tema <= 45)
           || (data.bloque != 'TEORIA' && data.tema == null))
+        && (!('topicNumber' in data)
+          || (data.topicNumber is int && data.topicNumber >= 0 && data.topicNumber <= 45
+            && ((data.bloque == 'TEORIA' && data.topicNumber == data.tema)
+              || (data.bloque != 'TEORIA' && data.topicNumber == 0))))
+        && (!('topicName' in data)
+          || (data.topicName is string && data.topicName.size() <= 180))
+        && (!('topicLocked' in data) || data.topicLocked is bool)
         && data.enunciado is string
         && data.enunciado.size() >= 5 && data.enunciado.size() <= 1000
         && data.opciones is list
@@ -385,6 +392,8 @@ service cloud.firestore {
           || (data.notaActualizacion is string && data.notaActualizacion.size() <= 500))
         && (!('auditVersion' in data)
           || (data.auditVersion is string && data.auditVersion.size() >= 1 && data.auditVersion.size() <= 32 && data.auditVersion.matches('^[a-zA-Z0-9._\\-]+$')))
+        && (!('topicVerifiedVersion' in data)
+          || (data.topicVerifiedVersion is string && data.topicVerifiedVersion.size() >= 1 && data.topicVerifiedVersion.size() <= 32 && data.topicVerifiedVersion.matches('^[a-zA-Z0-9._\\-]+$')))
         && data.origen is string
         && data.origen.size() >= 1 && data.origen.size() <= 160
         && data.ts is number
@@ -425,6 +434,10 @@ service cloud.firestore {
         && data.timeSpent >= 0 && data.timeSpent <= 36000
         && data.blockStats is map
         && data.blockStats.size() <= 5
+        && (!('reportId' in data)
+          || (data.reportId is string
+            && data.reportId.size() >= 16 && data.reportId.size() <= 64
+            && isValidId(data.reportId)))
         && data.createdAt is timestamp;
     }
 
@@ -533,6 +546,33 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Validation Helpers: Hoja A9 answer sheet details (bounded for 1 MB doc safety)
+    function isValidA9FailedItem(item) {
+      return item is map
+        && item.number is number && item.number >= 1 && item.number <= 150
+        && item.stem is string && item.stem.size() <= 420
+        && item.options is list && item.options.size() == 3
+        && item.options[0] is string && item.options[0].size() <= 220
+        && item.options[1] is string && item.options[1].size() <= 220
+        && item.options[2] is string && item.options[2].size() <= 220
+        && item.userAnswer in ['A', 'B', 'C']
+        && item.correctAnswer in ['A', 'B', 'C'];
+    }
+
+    function isValidA9BlankItem(item) {
+      return item is map
+        && item.number is number && item.number >= 1 && item.number <= 150
+        && item.stem is string && item.stem.size() <= 320
+        && item.correctAnswer in ['A', 'B', 'C'];
+    }
+
+    function isValidA9TopicErrorItem(item) {
+      return item is map
+        && item.label is string && item.label.size() >= 1 && item.label.size() <= 80
+        && item.count is number && item.count >= 1 && item.count <= 150
+        && item.questionNumbers is list && item.questionNumbers.size() <= 100;
+    }
+
     // Validation Blueprint: CoachExamReview (on-demand full exam inspection for trainer)
     function isValidCoachExamReview(data, shareCode, examId) {
       return data.examId is string
@@ -573,6 +613,17 @@ service cloud.firestore {
             && data.items[0].selectedIdx is number
             && data.items[0].isDuda is bool
             && data.items[0].retro is string && data.items[0].retro.size() <= 400))
+        && (!('answerSheetImage' in data)
+          || (data.answerSheetImage is string && data.answerSheetImage.size() <= 320000))
+        && (!('errorsByTopic' in data)
+          || (data.errorsByTopic is list && data.errorsByTopic.size() <= 45
+            && (data.errorsByTopic.size() == 0 || isValidA9TopicErrorItem(data.errorsByTopic[0]))))
+        && (!('reportId' in data)
+          || (data.reportId is string
+            && data.reportId.size() >= 16 && data.reportId.size() <= 64
+            && isValidId(data.reportId)))
+        && (!('notes' in data)
+          || (data.notes is string && data.notes.size() <= 1000))
         && data.updatedAt is timestamp;
     }
 
@@ -616,6 +667,17 @@ service cloud.firestore {
           || (data.historyRecordId is string
             && data.historyRecordId.size() >= 1 && data.historyRecordId.size() <= 128
             && isValidId(data.historyRecordId)))
+        && (!('answerSheetImage' in data)
+          || (data.answerSheetImage is string && data.answerSheetImage.size() <= 320000))
+        && (!('failedQuestions' in data)
+          || (data.failedQuestions is list && data.failedQuestions.size() <= 100
+            && (data.failedQuestions.size() == 0 || isValidA9FailedItem(data.failedQuestions[0]))))
+        && (!('blankQuestions' in data)
+          || (data.blankQuestions is list && data.blankQuestions.size() <= 100
+            && (data.blankQuestions.size() == 0 || isValidA9BlankItem(data.blankQuestions[0]))))
+        && (!('errorsByTopic' in data)
+          || (data.errorsByTopic is list && data.errorsByTopic.size() <= 45
+            && (data.errorsByTopic.size() == 0 || isValidA9TopicErrorItem(data.errorsByTopic[0]))))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -643,6 +705,17 @@ service cloud.firestore {
         && data.photos is list && data.photos.size() <= 6
         && (data.photos.size() == 0
           || (data.photos[0] is string && data.photos[0].size() <= 240000))
+        && (!('answerSheetImage' in data)
+          || (data.answerSheetImage is string && data.answerSheetImage.size() <= 320000))
+        && (!('failedQuestions' in data)
+          || (data.failedQuestions is list && data.failedQuestions.size() <= 100
+            && (data.failedQuestions.size() == 0 || isValidA9FailedItem(data.failedQuestions[0]))))
+        && (!('blankQuestions' in data)
+          || (data.blankQuestions is list && data.blankQuestions.size() <= 100
+            && (data.blankQuestions.size() == 0 || isValidA9BlankItem(data.blankQuestions[0]))))
+        && (!('errorsByTopic' in data)
+          || (data.errorsByTopic is list && data.errorsByTopic.size() <= 45
+            && (data.errorsByTopic.size() == 0 || isValidA9TopicErrorItem(data.errorsByTopic[0]))))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -848,7 +921,7 @@ service cloud.firestore {
         && isValidId(userId)
         && isValidId(questionId)
         && incoming().keys().hasAll(['userId', 'bloque', 'tema', 'enunciado', 'opciones', 'permitirBarajado', 'retroalimentacion', 'actualizadaBOE', 'origen', 'ts', 'updatedAt'])
-        && incoming().keys().hasOnly(['userId', 'bloque', 'tema', 'enunciado', 'opciones', 'permitirBarajado', 'retroalimentacion', 'actualizadaBOE', 'notaActualizacion', 'auditVersion', 'origen', 'ts', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'bloque', 'tema', 'topicNumber', 'topicName', 'topicLocked', 'enunciado', 'opciones', 'permitirBarajado', 'retroalimentacion', 'actualizadaBOE', 'notaActualizacion', 'auditVersion', 'topicVerifiedVersion', 'origen', 'ts', 'updatedAt'])
         && incoming().updatedAt == request.time
         && isValidStudyQuestion(incoming(), userId);
       allow update: if isVerifiedOwner(userId)
@@ -857,7 +930,7 @@ service cloud.firestore {
         && isValidStudyQuestion(incoming(), userId)
         && incoming().userId == existing().userId
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['bloque', 'tema', 'enunciado', 'opciones', 'permitirBarajado', 'retroalimentacion', 'actualizadaBOE', 'notaActualizacion', 'auditVersion', 'origen', 'ts', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['bloque', 'tema', 'topicNumber', 'topicName', 'topicLocked', 'enunciado', 'opciones', 'permitirBarajado', 'retroalimentacion', 'actualizadaBOE', 'notaActualizacion', 'auditVersion', 'topicVerifiedVersion', 'origen', 'ts', 'updatedAt']);
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(questionId);
     }
 
@@ -889,10 +962,16 @@ service cloud.firestore {
         && isValidId(userId)
         && isValidId(recordId)
         && incoming().keys().hasAll(['userId', 'date', 'label', 'mode', 'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas', 'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'blockStats', 'createdAt'])
-        && incoming().keys().hasOnly(['userId', 'date', 'label', 'mode', 'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas', 'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'blockStats', 'createdAt'])
+        && incoming().keys().hasOnly(['userId', 'date', 'label', 'mode', 'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas', 'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'blockStats', 'reportId', 'createdAt'])
         && incoming().createdAt == request.time
         && isValidStudyHistoryRecord(incoming(), userId);
-      allow update: if false;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(recordId)
+        && isValidStudyHistoryRecord(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'label', 'mode', 'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas', 'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'blockStats', 'reportId']);
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(recordId);
     }
 
@@ -911,7 +990,9 @@ service cloud.firestore {
           'userId', 'number', 'title', 'examCode', 'model', 'scopeLabel',
           'totalQuestions', 'status', 'questionIds', 'questionsJson',
           'aciertos', 'fallos', 'blancas', 'nota', 'correctedAt', 'notes',
-          'sentToCoachAt', 'reportId', 'historyRecordId', 'createdAt', 'updatedAt'
+          'sentToCoachAt', 'reportId', 'historyRecordId',
+          'answerSheetImage', 'failedQuestions', 'blankQuestions', 'errorsByTopic',
+          'createdAt', 'updatedAt'
         ])
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -926,6 +1007,7 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'status', 'aciertos', 'fallos', 'blancas', 'nota', 'correctedAt',
           'notes', 'sentToCoachAt', 'reportId', 'historyRecordId',
+          'answerSheetImage', 'failedQuestions', 'blankQuestions', 'errorsByTopic',
           'questionsJson', 'questionIds', 'totalQuestions', 'updatedAt'
         ]);
       allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(simId);
@@ -1058,7 +1140,8 @@ service cloud.firestore {
           && incoming().keys().hasOnly([
             'examId', 'ownerId', 'shareCode', 'date', 'label', 'examType',
             'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas',
-            'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'items', 'updatedAt'
+            'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'items',
+            'answerSheetImage', 'errorsByTopic', 'reportId', 'notes', 'updatedAt'
           ])
           && incoming().updatedAt == request.time
           && isValidCoachExamReview(incoming(), shareCode, examId)
@@ -1076,7 +1159,8 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'date', 'label', 'examType',
             'total', 'correct', 'wrong', 'blank', 'score', 'scoreNoDudas',
-            'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'items', 'updatedAt'
+            'dudaCount', 'dudaRight', 'dudaWrong', 'timeSpent', 'items',
+            'answerSheetImage', 'errorsByTopic', 'reportId', 'notes', 'updatedAt'
           ])
           && exists(/databases/$(database)/documents/coachSnapshots/$(shareCode))
           && get(/databases/$(database)/documents/coachSnapshots/$(shareCode)).data.ownerId == request.auth.uid;
@@ -1104,7 +1188,8 @@ service cloud.firestore {
         && incoming().keys().hasOnly([
           'reportId', 'ownerId', 'athleteName', 'title', 'date', 'model',
           'totalQuestions', 'aciertos', 'fallos', 'blancas', 'nota', 'notes',
-          'photos', 'createdAt', 'updatedAt'
+          'photos', 'answerSheetImage', 'failedQuestions', 'blankQuestions', 'errorsByTopic',
+          'createdAt', 'updatedAt'
         ])
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -1119,7 +1204,9 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'athleteName', 'title', 'date', 'model', 'totalQuestions',
-          'aciertos', 'fallos', 'blancas', 'nota', 'notes', 'photos', 'updatedAt'
+          'aciertos', 'fallos', 'blancas', 'nota', 'notes', 'photos',
+          'answerSheetImage', 'failedQuestions', 'blankQuestions', 'errorsByTopic',
+          'updatedAt'
         ]);
       allow delete: if isVerifiedOwner(existing().ownerId)
         && isValidId(reportId)

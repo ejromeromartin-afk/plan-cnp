@@ -1,10 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import { Loader2, Pencil, Save, X } from 'lucide-react';
-import { TEMARIO } from '../data/studyData';
-import type { StudyQuestion, StudyQuestionBlock } from '../types/study';
+import {
+  getCanonicalTopicName,
+  TEMARIO,
+  UNCLASSIFIED_TOPIC_NAME,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData';
+import {
+  CURRENT_TOPIC_AUDIT_VERSION,
+  type StudyQuestion,
+  type StudyQuestionBlock,
+} from '../types/study';
 import {
   getCorrectOptionIndex,
   hasDependentOptionPhrase,
+  resolveQuestionTopicNumber,
 } from '../utils/studyQuestionV2';
 
 interface StudyQuestionEditModalProps {
@@ -20,8 +30,12 @@ export const StudyQuestionEditModal: React.FC<StudyQuestionEditModalProps> = ({
   onSave,
   onClose,
 }) => {
+  const initialTopicNum =
+    question.bloque === 'TEORIA'
+      ? Math.max(0, resolveQuestionTopicNumber(question))
+      : UNCLASSIFIED_TOPIC_NUMBER;
   const [bloque, setBloque] = useState<StudyQuestionBlock>(question.bloque);
-  const [tema, setTema] = useState<number>(question.tema ?? 1);
+  const [tema, setTema] = useState<number>(initialTopicNum);
   const [enunciado, setEnunciado] = useState<string>(question.enunciado);
   const [optA, setOptA] = useState<string>(question.opciones[0]?.texto ?? '');
   const [optB, setOptB] = useState<string>(question.opciones[1]?.texto ?? '');
@@ -67,10 +81,28 @@ export const StudyQuestionEditModal: React.FC<StudyQuestionEditModalProps> = ({
       hasDependentOptionPhrase(cleanB) ||
       hasDependentOptionPhrase(cleanC);
 
+    const nextTema = bloque === 'TEORIA' ? Math.max(0, Math.min(45, Math.round(tema))) : null;
+    const nextTopicNumber = bloque === 'TEORIA' ? (nextTema ?? 0) : 0;
+    const nextTopicName =
+      bloque === 'INGLES'
+        ? 'Inglés'
+        : bloque === 'PSICOTECNICOS'
+          ? 'Psicotécnicos'
+          : getCanonicalTopicName(nextTopicNumber);
+    const topicChanged =
+      bloque !== question.bloque ||
+      (bloque === 'TEORIA' && nextTopicNumber !== initialTopicNum);
+
     const updated: StudyQuestion = {
       ...question,
       bloque,
-      tema: bloque === 'TEORIA' ? Math.max(1, Math.min(45, tema)) : null,
+      tema: nextTema,
+      topicNumber: nextTopicNumber,
+      topicName: nextTopicName,
+      topicLocked: topicChanged ? true : Boolean(question.topicLocked),
+      topicVerifiedVersion: topicChanged
+        ? CURRENT_TOPIC_AUDIT_VERSION
+        : question.topicVerifiedVersion,
       enunciado: cleanEnun.slice(0, 1000),
       opciones: [
         { texto: cleanA.slice(0, 400), esCorrecta: correcta === 0 },
@@ -171,6 +203,9 @@ export const StudyQuestionEditModal: React.FC<StudyQuestionEditModalProps> = ({
                   onChange={(e) => setTema(Number(e.target.value))}
                   className="w-full min-h-[40px] rounded-xl bg-[#090e17] border border-[#223047] px-3 text-xs font-semibold text-white outline-none focus:border-sky-400"
                 >
+                  <option value={UNCLASSIFIED_TOPIC_NUMBER}>
+                    0 · {UNCLASSIFIED_TOPIC_NAME}
+                  </option>
                   {TEMARIO.map((t) => (
                     <option key={t.num} value={t.num}>
                       T{t.num} · {t.titulo}

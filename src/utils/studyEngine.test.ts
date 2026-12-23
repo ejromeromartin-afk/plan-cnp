@@ -1,9 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildStudyQuizQuestions } from './studyEngine';
-import { shouldLockOptionsOrder, shuffleQuestionOptionsSafe } from './studyQuestionV2';
+import { buildStudyQuizQuestions, parseUniversalStudyImport } from './studyEngine';
+import {
+  extractExactTopicNumber,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData';
+import {
+  isValidStudyQuestionV2,
+  normalizeStudyQuestionV2,
+  resolveQuestionTopicNumber,
+  shouldLockOptionsOrder,
+  shuffleQuestionOptionsSafe,
+} from './studyQuestionV2';
 import { isDriveSourceQuestion } from './driveAppsScriptBank';
-import { isValidStudyQuestionV2 } from './studyQuestionV2';
 import type { StudyQuestion, StudyQuizConfig, StudyStateData } from '../types/study';
 
 const EMPTY_STATE: StudyStateData = {
@@ -143,7 +152,7 @@ test('buildStudyQuizQuestions general 100 respects 60/20/20 block quotas and cap
     assert.ok(q.tema !== null);
     perTopic.set(q.tema, (perTopic.get(q.tema) ?? 0) + 1);
     if (q.tema <= 26) countA++;
-    else if (q.tema <= 37) countB++;
+    else if (q.tema <= 35) countB++;
     else countC++;
   }
 
@@ -301,3 +310,98 @@ test('isDriveSourceQuestion classifies real Apps Script academy sources accurate
   assert.equal(isDriveSourceQuestion(mk({ origen: 'Importación IA' })), false);
   assert.equal(isDriveSourceQuestion(mk({ origen: 'Academia' })), false);
 });
+
+test('strict numeric topic filtering never bleeds Tema 1 into 10-19 or Tema 2 into 20-29 and excludes topicNumber 0', () => {
+  const bank = makeTopicBank();
+  bank.push({
+    id: 'q_unclassified_0',
+    bloque: 'TEORIA',
+    tema: 0,
+    topicNumber: 0,
+    topicName: 'Sin clasificar / Revisar',
+    enunciado: 'Pregunta ambigua sin clasificar todavía en ningún tema concreto.',
+    opciones: [
+      { texto: 'Opción A', esCorrecta: true },
+      { texto: 'Opción B', esCorrecta: false },
+      { texto: 'Opción C', esCorrecta: false },
+    ],
+    permitirBarajado: true,
+    retroalimentacion: '',
+    actualizadaBOE: true,
+    origen: 'Manual',
+  });
+
+  const t1Quiz = buildStudyQuizQuestions(
+    bank,
+    { ...BASE_CONFIG, scope: 'temas', temas: [1], count: 50, mode: 'estudio' },
+    EMPTY_STATE
+  );
+  assert.equal(t1Quiz.questions.length, 8);
+  assert.ok(t1Quiz.questions.every((q) => resolveQuestionTopicNumber(q) === 1));
+
+  const t2Quiz = buildStudyQuizQuestions(
+    bank,
+    { ...BASE_CONFIG, scope: 'temas', temas: [2], count: 50, mode: 'estudio' },
+    EMPTY_STATE
+  );
+  assert.equal(t2Quiz.questions.length, 8);
+  assert.ok(t2Quiz.questions.every((q) => resolveQuestionTopicNumber(q) === 2));
+
+  const multiQuiz = buildStudyQuizQuestions(
+    bank,
+    { ...BASE_CONFIG, scope: 'temas', temas: [1, 22], count: 50, mode: 'estudio' },
+    EMPTY_STATE
+  );
+  assert.equal(multiQuiz.questions.length, 16);
+  assert.ok(
+    multiQuiz.questions.every((q) => [1, 22].includes(resolveQuestionTopicNumber(q)))
+  );
+  assert.equal(
+    multiQuiz.questions.some((q) => q.id === 'q_unclassified_0'),
+    false
+  );
+});
+
+test('legacy topic string extraction uses word-boundary regex and never defaults invalid values to Tema 1', () => {
+  assert.equal(extractExactTopicNumber('Tema 4: La Unión Europea'), 4);
+  assert.equal(extractExactTopicNumber('T14'), 14);
+  assert.equal(extractExactTopicNumber('Tema 1: El Derecho'), 1);
+  assert.equal(extractExactTopicNumber('Tema 45'), 45);
+  assert.equal(extractExactTopicNumber('Tema 99: Inexistente'), null);
+  assert.equal(extractExactTopicNumber('Sin tema claro'), null);
+
+  const normalizedMissing = normalizeStudyQuestionV2(
+    {
+      bloque: 'TEORIA',
+      enunciado: 'Pregunta importada sin número de tema en el JSON original.',
+      opciones: ['Opción A', 'Opción B', 'Opción C'],
+      correcta: 0,
+    },
+    { defaultOrigen: 'Legacy' }
+  );
+  assert.ok(normalizedMissing);
+  assert.equal(normalizedMissing.tema, UNCLASSIFIED_TOPIC_NUMBER);
+  assert.equal(normalizedMissing.topicNumber, UNCLASSIFIED_TOPIC_NUMBER);
+
+  const parsedLegacy = parseUniversalStudyImport(
+    JSON.stringify([
+      {
+        topic: 'Tema 4: La Unión Europea',
+        enunciado: '¿Cuál es el órgano legislativo colegislador junto al Consejo en la UE?',
+        opciones: ['Parlamento Europeo', 'Tribunal de Cuentas', 'Comité de las Regiones'],
+        correcta: 0,
+      },
+      {
+        topic: 'T14',
+        enunciado: 'Según la LO 4/2015, ¿cuál es el plazo máximo de identificación policial?',
+        opciones: ['Seis horas', 'Doce horas', 'Veinticuatro horas'],
+        correcta: 0,
+      },
+    ]),
+    'Legacy JSON'
+  );
+  assert.equal(parsedLegacy.questions.length, 2);
+  assert.equal(parsedLegacy.questions[0].topicNumber, 4);
+  assert.equal(parsedLegacy.questions[1].topicNumber, 14);
+});
+

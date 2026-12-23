@@ -1,4 +1,10 @@
-import { TEMARIO } from '../data/studyData';
+import {
+  extractExactTopicNumber,
+  extractExplicitTopicTagFromText,
+  TEMARIO,
+  UNCLASSIFIED_TOPIC_NAME,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData';
 import type {
   BlockStatEntry,
   StudyBlockId,
@@ -26,21 +32,31 @@ import {
   getBoeBlockForQuestion,
   getCorrectOptionIndex,
   normalizeStudyQuestionV2,
+  resolveQuestionTopicNumber,
   shuffleQuestionOptionsSafe,
 } from './studyQuestionV2';
 import {
   classifyQuestionTopicLocally,
+  classifyQuestionWithStrictHierarchy,
   isTopicVerified,
 } from './topicClassifier';
 
 export function getBlockForTema(tema: number): StudyBlockId {
   const n = Math.max(1, Math.min(45, Math.round(tema) || 1));
   if (n <= 26) return 'A';
-  if (n <= 37) return 'B';
+  if (n <= 35) return 'B';
   return 'C';
 }
 
 export function getTemaInfo(tema: number) {
+  if (tema === UNCLASSIFIED_TOPIC_NUMBER) {
+    return {
+      num: UNCLASSIFIED_TOPIC_NUMBER,
+      bloque: 'A' as StudyBlockId,
+      titulo: UNCLASSIFIED_TOPIC_NAME,
+      norm: 'Pendiente de clasificar',
+    };
+  }
   return TEMARIO.find((t) => t.num === tema) || TEMARIO[0];
 }
 
@@ -178,15 +194,22 @@ export function buildStudyQuizQuestions(
     pool = eligibleBase.filter((q) => getBoeBlockForQuestion(q) === config.bloque);
     label = `Bloque ${config.bloque}${driveSuffix}`;
   } else if (config.scope === 'temas') {
-    const selectedSet = new Set(config.temas);
-    pool = eligibleBase.filter((q) => q.tema !== null && selectedSet.has(q.tema));
+    const selectedTopicNumbers = config.temas
+      .map((n) => Number(n))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 45);
+    const selectedSet = new Set<number>(selectedTopicNumbers);
+    pool = eligibleBase.filter((q) => {
+      if (q.bloque !== 'TEORIA') return false;
+      const exactTopicNum = resolveQuestionTopicNumber(q);
+      return exactTopicNum >= 1 && exactTopicNum <= 45 && selectedSet.has(exactTopicNum);
+    });
     label =
-      config.temas.length === 1
-        ? `Tema ${config.temas[0]}${driveSuffix}`
-        : `${config.temas.length} temas (${config.temas
+      selectedTopicNumbers.length === 1
+        ? `Tema ${selectedTopicNumbers[0]}${driveSuffix}`
+        : `${selectedTopicNumbers.length} temas (${selectedTopicNumbers
             .slice(0, 3)
             .map((t) => `T${t}`)
-            .join(', ')}${config.temas.length > 3 ? '...' : ''})${driveSuffix}`;
+            .join(', ')}${selectedTopicNumbers.length > 3 ? '...' : ''})${driveSuffix}`;
   } else if (config.scope === 'fallos') {
     pool = eligibleBase.filter((q) => Boolean(state.wrongMap[q.id]));
     label = `Repaso de Fallos${driveSuffix}`;
@@ -368,34 +391,76 @@ function normalizeRawQuestion(
       ? raw.id
       : `imp_${Date.now()}_${indexOffset}_${Math.random().toString(36).slice(2, 6)}`;
 
-  return normalizeStudyQuestionV2(
+  const rawBloque = typeof raw.bloque === 'string' ? raw.bloque : 'TEORIA';
+  const rawRef = String(raw.ref ?? raw.referencia ?? '').trim();
+  const rawExp = String(raw.exp ?? raw.explicacion ?? '').trim();
+  const rawRetro =
+    typeof raw.retroalimentacion === 'string' ? raw.retroalimentacion : undefined;
+  const rawOrigen = String(raw.origen ?? raw.fuente ?? defaultSource).trim() || defaultSource;
+
+  // Priority 1: Explicit topic tag from raw.topicNumber / raw.tema / raw.topic / document header
+  const explicitRawTopic =
+    extractExactTopicNumber(raw.topicNumber) ??
+    extractExactTopicNumber(raw.tema) ??
+    extractExactTopicNumber(raw.topic) ??
+    extractExplicitTopicTagFromText(`${rawRef} ${rawOrigen}`);
+
+  const initialNormalized = normalizeStudyQuestionV2(
     {
       id: rawId,
-      bloque: typeof raw.bloque === 'string' ? raw.bloque : 'TEORIA',
+      bloque: rawBloque,
       tema:
-        raw.tema === null
+        raw.tema === null && rawBloque !== 'TEORIA'
           ? null
-          : raw.tema !== undefined
-          ? parseInt(String(raw.tema), 10)
-          : 1,
+          : explicitRawTopic !== null && explicitRawTopic >= 1
+            ? explicitRawTopic
+            : UNCLASSIFIED_TOPIC_NUMBER,
+      topicNumber:
+        explicitRawTopic !== null && explicitRawTopic >= 1
+          ? explicitRawTopic
+          : UNCLASSIFIED_TOPIC_NUMBER,
+      topicLocked: typeof raw.topicLocked === 'boolean' ? raw.topicLocked : undefined,
       enunciado,
       opciones: opcionesInput,
       correcta,
       permitirBarajado:
         typeof raw.permitirBarajado === 'boolean' ? raw.permitirBarajado : true,
-      retroalimentacion:
-        typeof raw.retroalimentacion === 'string' ? raw.retroalimentacion : undefined,
-      ref: String(raw.ref ?? raw.referencia ?? '').trim(),
-      exp: String(raw.exp ?? raw.explicacion ?? '').trim(),
+      retroalimentacion: rawRetro,
+      ref: rawRef,
+      exp: rawExp,
       actualizadaBOE:
         typeof raw.actualizadaBOE === 'boolean' ? raw.actualizadaBOE : true,
       notaActualizacion:
         typeof raw.notaActualizacion === 'string' ? raw.notaActualizacion : undefined,
-      origen: String(raw.origen ?? raw.fuente ?? defaultSource).trim() || defaultSource,
+      origen: rawOrigen,
       ts: typeof raw.ts === 'number' && raw.ts > 0 ? raw.ts : Date.now() + indexOffset,
     },
     { defaultOrigen: defaultSource }
   );
+
+  if (!initialNormalized) return null;
+
+  // If no explicit valid topic tag (1..45) was provided, run Priority 2 deterministic disambiguation
+  // (never defaulting to Tema 1 on uncertainty).
+  if (
+    initialNormalized.bloque === 'TEORIA' &&
+    initialNormalized.topicLocked !== true &&
+    resolveQuestionTopicNumber(initialNormalized) === UNCLASSIFIED_TOPIC_NUMBER
+  ) {
+    const strict = classifyQuestionWithStrictHierarchy({
+      explicitTopicHint: null,
+      question: initialNormalized,
+    });
+    return {
+      ...initialNormalized,
+      bloque: strict.bloque,
+      tema: strict.bloque === 'TEORIA' ? strict.topicNumber : null,
+      topicNumber: strict.topicNumber,
+      topicName: strict.topicName,
+    };
+  }
+
+  return initialNormalized;
 }
 
 /**

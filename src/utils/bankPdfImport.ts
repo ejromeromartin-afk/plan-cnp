@@ -1,12 +1,19 @@
+import {
+  extractExactTopicNumber,
+  UNCLASSIFIED_TOPIC_NUMBER,
+} from '../data/studyData';
 import type { StudyQuestionBlock, StudyQuestionOption } from '../types/study';
 import { matchFilenameToTema } from './driveTopicMatcher';
 import { normalizeStudyQuestionV2 } from './studyQuestionV2';
+import { classifyQuestionWithStrictHierarchy } from './topicClassifier';
 
 export type BankPdfImportMode = 'extract' | 'generate';
 
 export interface RawBankPdfQuestion {
   bloque?: StudyQuestionBlock | string;
   tema?: number | string | null;
+  topicNumber?: number | string | null;
+  topic?: string | null;
   enunciado?: string;
   opcionA?: string;
   opcionB?: string;
@@ -24,6 +31,8 @@ export interface RawBankPdfQuestion {
 export interface SanitizedBankQuestion {
   bloque: StudyQuestionBlock;
   tema: number | null;
+  topicNumber?: number;
+  topicName?: string;
   enunciado: string;
   opciones: [StudyQuestionOption, StudyQuestionOption, StudyQuestionOption];
   permitirBarajado: boolean;
@@ -33,6 +42,10 @@ export interface SanitizedBankQuestion {
   origen: string;
 }
 
+/**
+ * Resolves explicit topic from request or filename (1..45).
+ * Returns 0 (UNCLASSIFIED_TOPIC_NUMBER) when no explicit topic exists — NEVER defaults to Tema 1.
+ */
 export function resolveFallbackTema(
   requestedTema: number | null | undefined,
   fileName: string
@@ -46,7 +59,7 @@ export function resolveFallbackTema(
     return Math.round(requestedTema);
   }
   const detected = matchFilenameToTema(fileName);
-  return detected ?? 1;
+  return detected ?? UNCLASSIFIED_TOPIC_NUMBER;
 }
 
 export function parseCorrectOptionIndex(raw: number | string | undefined): 0 | 1 | 2 {
@@ -70,7 +83,10 @@ export function sanitizeImportedBankQuestions(params: {
   sourceLabel: string;
 }): SanitizedBankQuestion[] {
   const { rawQuestions, fallbackTema, sourceLabel } = params;
-  const safeFallback = Math.max(1, Math.min(45, Math.round(fallbackTema || 1)));
+  const safeFallback =
+    Number.isFinite(fallbackTema) && fallbackTema >= 1 && fallbackTema <= 45
+      ? Math.round(fallbackTema)
+      : UNCLASSIFIED_TOPIC_NUMBER;
   const cleanSource = sourceLabel.trim().slice(0, 160) || 'PDF Banco';
   const results: SanitizedBankQuestion[] = [];
 
@@ -92,16 +108,23 @@ export function sanitizeImportedBankQuestions(params: {
     }
     if (!opcionesInput) continue;
 
-    const rawTemaNum = Number(item.tema);
-    const resolvedTema =
-      Number.isFinite(rawTemaNum) && rawTemaNum >= 1 && rawTemaNum <= 45
-        ? Math.round(rawTemaNum)
-        : safeFallback;
+    // Priority 1: Explicit topic tag on the item or document fallback
+    const explicitItemTema =
+      extractExactTopicNumber(item.topicNumber) ??
+      extractExactTopicNumber(item.tema) ??
+      extractExactTopicNumber(item.topic);
+    const priority1Tema =
+      explicitItemTema !== null && explicitItemTema >= 1
+        ? explicitItemTema
+        : safeFallback >= 1
+          ? safeFallback
+          : UNCLASSIFIED_TOPIC_NUMBER;
 
     const normalized = normalizeStudyQuestionV2(
       {
         bloque: item.bloque || 'TEORIA',
-        tema: resolvedTema,
+        tema: priority1Tema,
+        topicNumber: priority1Tema,
         enunciado: enunciado.slice(0, 950),
         opciones: opcionesInput,
         correcta: parseCorrectOptionIndex(item.correcta),
@@ -118,18 +141,36 @@ export function sanitizeImportedBankQuestions(params: {
 
     if (!normalized) continue;
 
+    // Priority 2: If no explicit document/item topic existed, run deterministic disambiguation (still never defaulting to 1)
+    let finalQ = normalized;
+    if (normalized.bloque === 'TEORIA' && priority1Tema === UNCLASSIFIED_TOPIC_NUMBER) {
+      const strict = classifyQuestionWithStrictHierarchy({
+        explicitTopicHint: null,
+        question: normalized,
+      });
+      finalQ = {
+        ...normalized,
+        bloque: strict.bloque,
+        tema: strict.bloque === 'TEORIA' ? strict.topicNumber : null,
+        topicNumber: strict.topicNumber,
+        topicName: strict.topicName,
+      };
+    }
+
     results.push({
-      bloque: normalized.bloque,
-      tema: normalized.tema,
-      enunciado: normalized.enunciado,
-      opciones: normalized.opciones,
-      permitirBarajado: normalized.permitirBarajado,
-      retroalimentacion: normalized.retroalimentacion,
-      actualizadaBOE: normalized.actualizadaBOE,
-      ...(normalized.notaActualizacion
-        ? { notaActualizacion: normalized.notaActualizacion }
+      bloque: finalQ.bloque,
+      tema: finalQ.tema,
+      topicNumber: finalQ.topicNumber,
+      topicName: finalQ.topicName,
+      enunciado: finalQ.enunciado,
+      opciones: finalQ.opciones,
+      permitirBarajado: finalQ.permitirBarajado,
+      retroalimentacion: finalQ.retroalimentacion,
+      actualizadaBOE: finalQ.actualizadaBOE,
+      ...(finalQ.notaActualizacion
+        ? { notaActualizacion: finalQ.notaActualizacion }
         : {}),
-      origen: normalized.origen,
+      origen: finalQ.origen,
     });
   }
 

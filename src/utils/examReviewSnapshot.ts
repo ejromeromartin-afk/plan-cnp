@@ -54,6 +54,13 @@ export interface CoachExamReviewItem {
   retro: string;
 }
 
+export interface CoachExamReviewTopicError {
+  tema: number | null;
+  label: string;
+  count: number;
+  questionNumbers: number[];
+}
+
 export interface CoachExamReviewDoc {
   examId: string;
   ownerId: string;
@@ -72,6 +79,10 @@ export interface CoachExamReviewDoc {
   dudaWrong: number;
   timeSpent: number;
   items: CoachExamReviewItem[];
+  answerSheetImage?: string;
+  errorsByTopic?: CoachExamReviewTopicError[];
+  reportId?: string;
+  notes?: string;
 }
 
 export interface ExamReviewCounts {
@@ -323,6 +334,43 @@ export function sanitizeCoachExamReviewDoc(raw: unknown): CoachExamReviewDoc | n
     });
   }
 
+  const cleanAnswerSheetImage =
+    typeof obj.answerSheetImage === 'string' &&
+    obj.answerSheetImage.startsWith('data:image/') &&
+    obj.answerSheetImage.length <= 320_000
+      ? obj.answerSheetImage
+      : undefined;
+
+  const cleanErrorsByTopic: CoachExamReviewTopicError[] | undefined = Array.isArray(obj.errorsByTopic)
+    ? obj.errorsByTopic
+        .filter((t): t is CoachExamReviewTopicError => Boolean(t) && typeof t === 'object')
+        .slice(0, 45)
+        .map((t) => ({
+          tema:
+            typeof t.tema === 'number' && Number.isInteger(t.tema) && t.tema >= 1 && t.tema <= 45
+              ? t.tema
+              : null,
+          label: String(t.label || (t.tema ? `Tema ${t.tema}` : 'Sin tema')).slice(0, 80),
+          count: clampInt(Number(t.count) || 1, 1, 150),
+          questionNumbers: Array.isArray(t.questionNumbers)
+            ? t.questionNumbers
+                .map((n) => Math.round(Number(n)))
+                .filter((n) => Number.isInteger(n) && n >= 1 && n <= 150)
+                .slice(0, 100)
+            : [],
+        }))
+    : undefined;
+
+  const cleanReportId =
+    typeof obj.reportId === 'string' && obj.reportId.trim().length > 0
+      ? obj.reportId.trim().slice(0, 80)
+      : undefined;
+
+  const cleanNotes =
+    typeof obj.notes === 'string' && obj.notes.trim().length > 0
+      ? obj.notes.trim().slice(0, 1000)
+      : undefined;
+
   return {
     examId: obj.examId,
     ownerId: String(obj.ownerId || 'local_preview'),
@@ -341,6 +389,10 @@ export function sanitizeCoachExamReviewDoc(raw: unknown): CoachExamReviewDoc | n
     dudaWrong: clampInt(Number(obj.dudaWrong) || 0, 0, 500),
     timeSpent: clampInt(Number(obj.timeSpent) || 0, 0, 36000),
     items,
+    ...(cleanAnswerSheetImage ? { answerSheetImage: cleanAnswerSheetImage } : {}),
+    ...(cleanErrorsByTopic && cleanErrorsByTopic.length > 0 ? { errorsByTopic: cleanErrorsByTopic } : {}),
+    ...(cleanReportId ? { reportId: cleanReportId } : {}),
+    ...(cleanNotes ? { notes: cleanNotes } : {}),
   };
 }
 

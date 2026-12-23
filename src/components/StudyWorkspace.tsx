@@ -187,7 +187,7 @@ interface StudyWorkspaceProps {
     simId: string,
     updatedPack: PaperSimulacroPack
   ) => Promise<OfficialPdfSimulacroRecord | null> | void;
-  onOpenCorrectionModal?: (simId?: string | null) => void;
+  onOpenCorrectionModal?: (simId?: string | null, options?: { startWithA9?: boolean }) => void;
   onToggleCorrectionAlarm?: (enabled: boolean) => Promise<void> | void;
   onUpdateSimulacroCoachPrefs?: (patch: Partial<SimulacroCoachPrefs>) => void;
   onToggleFav: (id: string) => void;

@@ -6,8 +6,12 @@ import {
   type StudyStateData,
 } from '../types/study';
 import {
+  applySelectedTopicAuditProposals,
   applyTopicVerificationVerdicts,
+  buildPhase1DeterministicAuditProposals,
+  buildPhase2AiAuditProposals,
   classifyQuestionTopicLocally,
+  classifyQuestionWithStrictHierarchy,
   countPendingTopicVerification,
   isTopicVerified,
   pickPendingTopicVerificationBatch,
@@ -167,14 +171,14 @@ test('classifies misassigned Tema 10 questions into their true CNP 45-topic syll
       expectedTema: 21,
     },
     {
-      label: 'PRL RD 39/1997 -> Tema 24',
+      label: 'PRL normativa de desarrollo RD 39/1997 -> Tema 25',
       question: makeQ(
-        'c24',
+        'c25',
         10,
-        'Según el Real Decreto 39/1997 por el que se aprueba el Reglamento de los Servicios de Prevención de Riesgos Laborales, ¿qué especialidad preventiva estudia la ergonomía?',
-        'Ley 31/1995 de Prevención de Riesgos Laborales y RD 39/1997.'
+        'Según el Real Decreto 39/1997 por el que se aprueba el Reglamento de los Servicios de Prevención, ¿qué modalidad organizativa exige un servicio de prevención propio?',
+        'RD 39/1997 Reglamento de los Servicios de Prevención.'
       ),
-      expectedTema: 24,
+      expectedTema: 25,
     },
     {
       label: 'Protección de Datos LO 3/2018 -> Tema 26',
@@ -387,3 +391,215 @@ test('serializeStrokesOnlyForCloud strips all base64 images and enforces 64 KiB 
   assert.ok(tinyCap.length <= 2000, `Expected tinyCap <= 2000, got ${tinyCap.length}`);
   assert.doesNotThrow(() => JSON.parse(tinyCap));
 });
+
+test('Priority 2 deterministic disambiguation rules separate every classic confusing law pair', () => {
+  const cases: Array<{ label: string; wrongTema: number; enunciado: string; retro?: string; expected: number }> = [
+    {
+      label: 'LO 4/2015 Seguridad Ciudadana -> T14',
+      wrongTema: 22,
+      enunciado: 'Según la LO 4/2015 de Protección de la Seguridad Ciudadana, ¿cuál es el plazo máximo de identificación en dependencias policiales?',
+      expected: 14,
+    },
+    {
+      label: 'Ley 4/2015 Estatuto de la Víctima -> T22',
+      wrongTema: 14,
+      enunciado: 'Conforme a la Ley 4/2015 del Estatuto de la Víctima del delito, ¿qué derecho tiene la víctima a recibir información desde el primer contacto?',
+      expected: 22,
+    },
+    {
+      label: 'LO 7/2021 Protección de Datos Penal -> T26',
+      wrongTema: 35,
+      enunciado: 'Según la LO 7/2021 de protección de datos personales tratados para fines de prevención e investigación penal, ¿quién designa al DPD?',
+      expected: 26,
+    },
+    {
+      label: 'Ley 7/2021 Cambio Climático / Agenda 2030 / ODS -> T35',
+      wrongTema: 26,
+      enunciado: 'La Ley 7/2021 de cambio climático y transición energética se alinea con la Agenda 2030 y los ODS sobre desarrollo sostenible.',
+      expected: 35,
+    },
+    {
+      label: 'RD 207/2024 Ministerio del Interior / DGCE / DGRIE -> T7',
+      wrongTema: 8,
+      enunciado: 'Según el RD 207/2024 de estructura orgánica básica del Ministerio del Interior, ¿de quién depende la Dirección General de Relaciones Internacionales y Extranjería (DGRIE)?',
+      expected: 7,
+    },
+    {
+      label: 'Orden INT/859/2023 / LO 9/2015 / LO 4/2010 -> T8',
+      wrongTema: 7,
+      enunciado: 'Conforme a la Orden INT/859/2023 y la LO 9/2015 de Régimen de Personal de la Policía Nacional, ¿qué comisaría general asume extranjería y fronteras?',
+      expected: 8,
+    },
+    {
+      label: 'RD 2/2006 PRL Policía Nacional -> T25 (NEVER T8!)',
+      wrongTema: 8,
+      enunciado: 'Según el RD 2/2006 sobre prevención de riesgos laborales en la actividad de los funcionarios del Cuerpo Nacional de Policía, ¿qué órgano asesora en seguridad y salud?',
+      expected: 25,
+    },
+    {
+      label: 'Ley 31/1995 PRL marco general -> T24',
+      wrongTema: 25,
+      enunciado: 'Según el artículo 14 de la Ley 31/1995 de Prevención de Riesgos Laborales, ¿qué derecho corresponde a los trabajadores frente a los riesgos laborales?',
+      expected: 24,
+    },
+    {
+      label: 'RD 67/2010 adaptación PRL en AGE -> T25',
+      wrongTema: 24,
+      enunciado: 'El RD 67/2010 regula la adaptación de la legislación de Prevención de Riesgos Laborales a la Administración General del Estado.',
+      expected: 25,
+    },
+    {
+      label: 'Apátridas RD 865/2001 -> T12',
+      wrongTema: 10,
+      enunciado: 'Conforme al RD 865/2001 por el que se aprueba el Reglamento de reconocimiento del estatuto de apátrida, ¿qué órgano instruye la solicitud?',
+      expected: 12,
+    },
+    {
+      label: 'Ley 5/2014 Seguridad Privada -> T13',
+      wrongTema: 15,
+      enunciado: 'Según la Ley 5/2014 de Seguridad Privada, ¿qué personal habilitado realiza servicios de vigilancia y protección de bienes?',
+      expected: 13,
+    },
+    {
+      label: 'Ley 8/2011 PIC / RDL 12/2018 NIS -> T15',
+      wrongTema: 13,
+      enunciado: 'Según la Ley 8/2011 de Protección de Infraestructuras Críticas y el RDL 12/2018 de seguridad de redes, ¿qué organismo coordina el sistema PIC?',
+      expected: 15,
+    },
+    {
+      label: 'Delitos contra la intimidad arts. 197-201 CP / art. 588 LECrim -> T20',
+      wrongTema: 17,
+      enunciado: 'En los delitos informáticos y descubrimiento de secretos del artículo 197 CP y las medidas tecnológicas del art. 588 LECrim, ¿qué se exige para la interceptación?',
+      expected: 20,
+    },
+    {
+      label: 'Ministerio Fiscal / Tribunal del Jurado / LO 1/2025 -> T21',
+      wrongTema: 16,
+      enunciado: 'Conforme a la LO 1/2025 de eficiencia del Servicio Público de Justicia y la Ley Orgánica del Tribunal del Jurado, ¿qué principio rige al Ministerio Fiscal?',
+      expected: 21,
+    },
+    {
+      label: 'Ley 39/2006 Dependencia -> T23',
+      wrongTema: 22,
+      enunciado: 'Según la Ley 39/2006 de Promoción de la Autonomía Personal y Atención a las personas en situación de dependencia, ¿cuántos grados de dependencia existen?',
+      expected: 23,
+    },
+    {
+      label: 'Vehículo prioritario / Señal V-1 / carril de emergencia -> T43',
+      wrongTema: 44,
+      enunciado: 'Según el RD 1428/2003, en conducción de vehículos prioritarios en servicio urgente con señal V-1, ¿cómo deben abrir el carril de emergencia los demás conductores?',
+      expected: 43,
+    },
+    {
+      label: 'Seguridad activa, pasiva, ADAS y tiempo de reacción -> T44',
+      wrongTema: 43,
+      enunciado: 'En la seguridad activa y pasiva del vehículo con sistemas ABS, ESP y ADAS, ¿cómo influye el tiempo de reacción en la distancia de detención?',
+      expected: 44,
+    },
+    {
+      label: 'PRL en Seguridad Vial, mantenimiento preventivo e in itinere -> T45',
+      wrongTema: 43,
+      enunciado: 'En materia de PRL en Seguridad Vial, ¿qué medidas incluye el mantenimiento preventivo del vehículo para evitar accidentes in itinere por fatiga al volante?',
+      expected: 45,
+    },
+  ];
+
+  for (const c of cases) {
+    const q = makeQ(`dis_${c.expected}`, c.wrongTema, c.enunciado, c.retro ?? '');
+    const res = classifyQuestionTopicLocally(q);
+    assert.equal(
+      res.bestTema,
+      c.expected,
+      `${c.label}: expected Tema ${c.expected}, got ${res.bestTema} (score=${res.bestScore}, current=${res.currentScore})`
+    );
+    assert.equal(res.shouldReassign, true, `${c.label}: expected shouldReassign=true`);
+  }
+});
+
+test('Priority 1 explicit document tag overrides heuristics, and AI low confidence maps to 0 (never Tema 1)', () => {
+  const qExplicit = makeQ(
+    'p1_explicit',
+    22,
+    'Pregunta de texto breve sin norma explícita en el enunciado.',
+    ''
+  );
+  const resP1 = classifyQuestionWithStrictHierarchy({
+    explicitTopicHint: 'Tema 22: Estatuto de la víctima',
+    question: qExplicit,
+  });
+  assert.equal(resP1.topicNumber, 22);
+  assert.equal(resP1.source, 'explicit');
+
+  const qUnclassified = makeQ('q_low_ai', 14, 'Pregunta confusa sin pistas claras.');
+  const appliedLow = applyTopicVerificationVerdicts([qUnclassified], [
+    { id: 'q_low_ai', bloque: 'TEORIA', topicNumber: 1, confidence: 'low', reason: 'Ambigua' },
+  ]);
+  assert.equal(appliedLow.updates[0].tema, 0);
+  assert.equal(appliedLow.updates[0].topicNumber, 0);
+
+  const aiProposals = buildPhase2AiAuditProposals([qUnclassified], [
+    { id: 'q_low_ai', bloque: 'TEORIA', topicNumber: 99, confidence: 'low', reason: 'Sin certeza' },
+  ]);
+  assert.equal(aiProposals.length, 1);
+  assert.equal(aiProposals[0].proposedTopicNumber, 0);
+});
+
+test('topicLocked=true is strictly respected by Phase 1 audit, Phase 2 AI, local reclassifier, and applySelectedTopicAuditProposals', () => {
+  const lockedRd2 = makeQ(
+    'q_locked',
+    8,
+    'Según el RD 2/2006 de prevención de riesgos laborales en la Policía Nacional, ¿qué órgano existe?',
+    '',
+    ['A', 'B', 'C'],
+    { topicNumber: 8, topicLocked: true }
+  );
+  const unlockedRd2 = makeQ(
+    'q_unlocked_rd2',
+    8,
+    'Conforme al RD 2/2006 de prevención de riesgos laborales en la actividad de los funcionarios del CNP, ¿cuál es su ámbito?',
+    '',
+    ['A', 'B', 'C'],
+    { topicNumber: 8, topicLocked: false }
+  );
+  const unlockedLey4 = makeQ(
+    'q_unlocked_ley4',
+    14,
+    'Conforme a la Ley 4/2015 del Estatuto de la Víctima del delito, ¿qué derecho asiste a la víctima?',
+    '',
+    ['A', 'B', 'C'],
+    { topicNumber: 14 }
+  );
+
+  // Local reclassifier must skip lockedRd2
+  const reclass = reclassifyQuestionBankLocally([lockedRd2, unlockedRd2]);
+  assert.equal(reclass.nextQuestions.find((q) => q.id === 'q_locked')?.tema, 8);
+  assert.equal(reclass.nextQuestions.find((q) => q.id === 'q_unlocked_rd2')?.tema, 25);
+
+  // Phase 1 audit skips lockedRd2 and proposes fixes for unlockedRd2 (8 -> 25) and unlockedLey4 (14 -> 22)
+  const phase1 = buildPhase1DeterministicAuditProposals([lockedRd2, unlockedRd2, unlockedLey4], 'all');
+  assert.equal(phase1.skippedLockedCount, 1);
+  assert.equal(phase1.proposals.length, 2);
+  assert.equal(
+    phase1.proposals.some((p) => p.questionId === 'q_locked'),
+    false
+  );
+  assert.equal(
+    phase1.proposals.find((p) => p.questionId === 'q_unlocked_rd2')?.proposedTopicNumber,
+    25
+  );
+  assert.equal(
+    phase1.proposals.find((p) => p.questionId === 'q_unlocked_ley4')?.proposedTopicNumber,
+    22
+  );
+
+  // Apply only selected proposals and preserve original question IDs (stats/history intact)
+  const { updatedQuestions, nextBank } = applySelectedTopicAuditProposals(
+    [lockedRd2, unlockedRd2, unlockedLey4],
+    phase1.proposals
+  );
+  assert.equal(updatedQuestions.length, 2);
+  assert.equal(nextBank.find((q) => q.id === 'q_locked')?.tema, 8);
+  assert.equal(nextBank.find((q) => q.id === 'q_unlocked_rd2')?.topicNumber, 25);
+  assert.equal(nextBank.find((q) => q.id === 'q_unlocked_ley4')?.topicNumber, 22);
+});
+
