@@ -27,6 +27,8 @@ import type {
   WorkoutLog,
 } from '../types/training';
 import { playBeep, unlockAudio, vibratePulse } from '../utils/audioAndWakeLock';
+import { TrainingLockScreenController } from '../utils/lockScreenTimer';
+import { buildLockScreenTimerSnapshot } from '../utils/seriesTimerClock';
 import {
   buildWorkoutSummaryText,
   estimateWorkoutKcal,
@@ -155,8 +157,19 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
   const voiceRef = useRef(voiceEnabled);
   voiceRef.current = voiceEnabled;
 
+  const strengthLockCtrlRef = useRef<TrainingLockScreenController | null>(null);
+  const restTotalRef = useRef<number>(90);
+  const restEndsAtRef = useRef<number | null>(null);
+  const workEndsAtRef = useRef<number | null>(null);
+
   useEffect(() => {
-    return () => stopCoachSpeech();
+    const ctrl = new TrainingLockScreenController();
+    strengthLockCtrlRef.current = ctrl;
+    return () => {
+      stopCoachSpeech();
+      ctrl.dispose();
+      strengthLockCtrlRef.current = null;
+    };
   }, []);
 
   // Sync work timer & rep pacer when step changes
@@ -205,91 +218,178 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
     return () => window.clearInterval(timer);
   }, [repPacerRunning, repCadenceSec, repPacerTarget]);
 
-  // Rest countdown interval
+  // Rest countdown interval (drift-free across screen lock + keeps screen awake & lock-screen counter active)
   useEffect(() => {
-    if (restRemaining <= 0) return;
-    const timer = window.setInterval(() => {
-      setRestRemaining((prev) => {
-        const next = prev - 1;
-        if (next <= 3 && next > 0) {
-          playBeep(soundRef.current, 700, 0.09);
-        }
-        const restCue = buildRestCountdownCue(next, restHint);
+    if (restRemaining <= 0) {
+      restEndsAtRef.current = null;
+      if (!workRunning) {
+        void strengthLockCtrlRef.current?.stopAll({ releaseWakeLock: true });
+      }
+      return;
+    }
+
+    if (restEndsAtRef.current === null) {
+      restTotalRef.current = Math.max(restRemaining, 1);
+      restEndsAtRef.current = Date.now() + restRemaining * 1000;
+    }
+    strengthLockCtrlRef.current?.activateFromUserGesture({
+      keepAwake: true,
+      lockScreen: true,
+    });
+
+    let lastSec = -1;
+    const syncRest = (forceNotif = false) => {
+      const endsAt = restEndsAtRef.current;
+      if (endsAt === null) return;
+      const remainingMs = endsAt - Date.now();
+      const next = Math.max(0, Math.ceil(remainingMs / 1000));
+      if (remainingMs <= 0) {
+        restEndsAtRef.current = null;
+        setRestRemaining(0);
+        playBeep(soundRef.current, 1046, 0.25, 0.24);
+        vibratePulse([120, 80, 120]);
+        const restCue = buildRestCountdownCue(0, restHint);
         if (restCue) {
-          speakCoachES(restCue, voiceRef.current, { interrupt: next <= 3 });
+          speakCoachES(restCue, voiceRef.current, { interrupt: true });
         }
-        if (next <= 0) {
-          playBeep(soundRef.current, 1046, 0.25, 0.24);
-          vibratePulse([120, 80, 120]);
-          onToast('Descanso terminado · A por la siguiente serie');
-          return 0;
-        }
-        return next;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [restRemaining > 0, restHint, onToast]);
-
-  // Work countdown interval (Warm-up / Isometric / Plank seconds in Spanish audio)
-  useEffect(() => {
-    if (!workRunning) return;
-    const timer = window.setInterval(() => {
-      setWorkRemaining((prev) => {
-        const next = prev - 1;
-        if (next <= 3 && next > 0) {
-          playBeep(soundRef.current, 740, 0.08);
-        }
-        const secCue = buildWarmupCountdownCue(next);
-        if (secCue && next > 0) {
-          speakCoachES(secCue, voiceRef.current, { interrupt: next <= 5, rate: 1.08 });
-        }
-        if (next <= 0) {
-          setWorkRunning(false);
-          playBeep(soundRef.current, 1046, 0.28, 0.24);
-          vibratePulse([120, 70, 120]);
-
-          if (step.type === 'timed_sides') {
-            onUpdateSession(selectedDay, (curr) => {
-              const prevSides = curr.sideLogs[step.id] || {};
-              const nextSides = { ...prevSides, [activeSide]: true };
-              const bothDone = Boolean(nextSides.izq && nextSides.der);
-              return {
-                ...curr,
-                sideLogs: { ...curr.sideLogs, [step.id]: nextSides },
-                completedSteps: bothDone
-                  ? { ...curr.completedSteps, [step.id]: true }
-                  : curr.completedSteps,
-              };
-            });
-            if (activeSide === 'izq') {
-              speakCoachES('Tiempo. Lado izquierdo listo, cambia al lado derecho.', voiceRef.current);
-              onToast('Lado izquierdo listo · Cambia al derecho');
-              setActiveSide('der');
-              const dur = step.duration || 30;
-              setWorkTotal(dur);
-              return dur;
-            } else {
-              speakCoachES('Tiempo. Ejercicio completado en ambos lados.', voiceRef.current);
-              onToast('Ejercicio completado en ambos lados');
-            }
-          } else if (step.type === 'timed') {
-            speakCoachES('Tiempo cumplido. Buen trabajo.', voiceRef.current);
-            onUpdateSession(selectedDay, (curr) => ({
-              ...curr,
-              completedSteps: { ...curr.completedSteps, [step.id]: true },
-            }));
-            onToast('Tiempo cumplido');
-          } else {
-            speakCoachES('Tiempo de plancha completado.', voiceRef.current);
-            onToast('Bloque de tiempo completado');
+        onToast('Descanso terminado · A por la siguiente serie');
+        return;
+      }
+      if (next !== lastSec || forceNotif) {
+        if (next !== lastSec) {
+          lastSec = next;
+          setRestRemaining(next);
+          if (next <= 3 && next > 0) {
+            playBeep(soundRef.current, 700, 0.09);
           }
-          return 0;
+          const restCue = buildRestCountdownCue(next, restHint);
+          if (restCue) {
+            speakCoachES(restCue, voiceRef.current, { interrupt: next <= 3 });
+          }
         }
-        return next;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [workRunning, step.id, step.type, step.duration, activeSide, selectedDay, onUpdateSession, onToast]);
+        strengthLockCtrlRef.current?.syncLivePayload(
+          buildLockScreenTimerSnapshot({
+            mode: 'strength_rest',
+            secondsValue: next,
+            totalSeconds: restTotalRef.current,
+            label: restHint,
+          }),
+          { forceNotification: forceNotif, notificationsEnabled: true }
+        );
+      }
+    };
+
+    syncRest(true);
+    const timer = window.setInterval(() => syncRest(false), 250);
+    const onVis = () => syncRest(document.visibilityState === 'hidden');
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [restRemaining > 0, workRunning, restHint, onToast]);
+
+  // Work countdown interval (Warm-up / Isometric / Plank seconds in Spanish audio, drift-free)
+  useEffect(() => {
+    if (!workRunning) {
+      workEndsAtRef.current = null;
+      if (restRemaining <= 0) {
+        void strengthLockCtrlRef.current?.stopAll({ releaseWakeLock: true });
+      }
+      return;
+    }
+
+    workEndsAtRef.current = Date.now() + Math.max(1, workRemaining) * 1000;
+    strengthLockCtrlRef.current?.activateFromUserGesture({
+      keepAwake: true,
+      lockScreen: true,
+    });
+
+    let lastSec = -1;
+    const syncWork = (forceNotif = false) => {
+      const endsAt = workEndsAtRef.current;
+      if (endsAt === null) return;
+      const remainingMs = endsAt - Date.now();
+      const next = Math.max(0, Math.ceil(remainingMs / 1000));
+      if (remainingMs <= 0) {
+        workEndsAtRef.current = null;
+        setWorkRunning(false);
+        playBeep(soundRef.current, 1046, 0.28, 0.24);
+        vibratePulse([120, 70, 120]);
+
+        if (step.type === 'timed_sides') {
+          onUpdateSession(selectedDay, (curr) => {
+            const prevSides = curr.sideLogs[step.id] || {};
+            const nextSides = { ...prevSides, [activeSide]: true };
+            const bothDone = Boolean(nextSides.izq && nextSides.der);
+            return {
+              ...curr,
+              sideLogs: { ...curr.sideLogs, [step.id]: nextSides },
+              completedSteps: bothDone
+                ? { ...curr.completedSteps, [step.id]: true }
+                : curr.completedSteps,
+            };
+          });
+          if (activeSide === 'izq') {
+            speakCoachES('Tiempo. Lado izquierdo listo, cambia al lado derecho.', voiceRef.current);
+            onToast('Lado izquierdo listo · Cambia al derecho');
+            setActiveSide('der');
+            const dur = step.duration || 30;
+            setWorkTotal(dur);
+            setWorkRemaining(dur);
+            return;
+          } else {
+            speakCoachES('Tiempo. Ejercicio completado en ambos lados.', voiceRef.current);
+            onToast('Ejercicio completado en ambos lados');
+          }
+        } else if (step.type === 'timed') {
+          speakCoachES('Tiempo cumplido. Buen trabajo.', voiceRef.current);
+          onUpdateSession(selectedDay, (curr) => ({
+            ...curr,
+            completedSteps: { ...curr.completedSteps, [step.id]: true },
+          }));
+          onToast('Tiempo cumplido');
+        } else {
+          speakCoachES('Tiempo de plancha completado.', voiceRef.current);
+          onToast('Bloque de tiempo completado');
+        }
+        setWorkRemaining(0);
+        return;
+      }
+
+      if (next !== lastSec || forceNotif) {
+        if (next !== lastSec) {
+          lastSec = next;
+          setWorkRemaining(next);
+          if (next <= 3 && next > 0) {
+            playBeep(soundRef.current, 740, 0.08);
+          }
+          const secCue = buildWarmupCountdownCue(next);
+          if (secCue && next > 0) {
+            speakCoachES(secCue, voiceRef.current, { interrupt: next <= 5, rate: 1.08 });
+          }
+        }
+        strengthLockCtrlRef.current?.syncLivePayload(
+          buildLockScreenTimerSnapshot({
+            mode: 'strength_work',
+            secondsValue: next,
+            totalSeconds: Math.max(workTotal, 1),
+            label: step.title,
+          }),
+          { forceNotification: forceNotif, notificationsEnabled: true }
+        );
+      }
+    };
+
+    syncWork(true);
+    const timer = window.setInterval(() => syncWork(false), 250);
+    const onVis = () => syncWork(document.visibilityState === 'hidden');
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [workRunning, restRemaining <= 0, step.id, step.title, step.type, step.duration, workTotal, activeSide, selectedDay, onUpdateSession, onToast]);
 
   const getSetRows = (targetStep: StrengthStep): SetLogRow[] => {
     const existing = session.logs[targetStep.id];
@@ -456,9 +556,17 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
     if (nowDone) {
       playBeep(soundEnabled, 880, 0.09);
       if (!allDone) {
+        const restSec = targetStep.rest || 90;
+        restTotalRef.current = restSec;
+        restEndsAtRef.current = Date.now() + restSec * 1000;
+        strengthLockCtrlRef.current?.activateFromUserGesture({
+          keepAwake: true,
+          lockScreen: true,
+        });
         setRestHint(`Siguiente: Serie ${rowIdx + 2}/${nextRows.length}`);
-        setRestRemaining(targetStep.rest || 90);
+        setRestRemaining(restSec);
       } else {
+        restEndsAtRef.current = null;
         setRestRemaining(0);
         onToast('Todas las series completadas');
       }
@@ -487,10 +595,18 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
 
     if (nextVal) playBeep(soundEnabled, 820, 0.08);
     if (roundDone && !allDone && roundIdx < rounds - 1) {
+      const restSec = targetStep.rest || 90;
+      restTotalRef.current = restSec;
+      restEndsAtRef.current = Date.now() + restSec * 1000;
+      strengthLockCtrlRef.current?.activateFromUserGesture({
+        keepAwake: true,
+        lockScreen: true,
+      });
       setRestHint(`Descanso tras Vuelta ${roundIdx + 1}/${rounds}`);
-      setRestRemaining(targetStep.rest || 90);
+      setRestRemaining(restSec);
       setActiveRound(roundIdx + 1);
     } else if (allDone) {
+      restEndsAtRef.current = null;
       setRestRemaining(0);
       onToast('Circuito de 3 vueltas completado');
     }
@@ -1619,21 +1735,37 @@ export const StrengthWorkspace: React.FC<StrengthWorkspaceProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setRestRemaining((r) => Math.max(5, r - 15))}
+              onClick={() =>
+                setRestRemaining((r) => {
+                  const next = Math.max(5, r - 15);
+                  restEndsAtRef.current = Date.now() + next * 1000;
+                  return next;
+                })
+              }
               className="min-h-[38px] px-2.5 rounded-lg bg-white/10 text-xs font-semibold text-white cursor-pointer"
             >
               -15s
             </button>
             <button
               type="button"
-              onClick={() => setRestRemaining((r) => r + 15)}
+              onClick={() =>
+                setRestRemaining((r) => {
+                  const next = r + 15;
+                  restTotalRef.current = Math.max(restTotalRef.current, next);
+                  restEndsAtRef.current = Date.now() + next * 1000;
+                  return next;
+                })
+              }
               className="min-h-[38px] px-2.5 rounded-lg bg-white/10 text-xs font-semibold text-white cursor-pointer"
             >
               +15s
             </button>
             <button
               type="button"
-              onClick={() => setRestRemaining(0)}
+              onClick={() => {
+                restEndsAtRef.current = null;
+                setRestRemaining(0);
+              }}
               className="min-h-[38px] px-3 rounded-lg bg-sky-400 text-slate-950 text-xs font-bold cursor-pointer"
             >
               Listo

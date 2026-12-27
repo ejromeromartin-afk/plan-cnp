@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Bell,
   Camera,
   Check,
   ChevronRight,
@@ -8,6 +9,7 @@ import {
   Flag,
   Gauge,
   Loader2,
+  Lock,
   MapPin,
   Maximize2,
   Minimize2,
@@ -40,6 +42,17 @@ import {
   type WakeLockController,
 } from '../utils/audioAndWakeLock';
 import { parseApiJsonSafely } from '../utils/workoutScreenshotParser';
+import {
+  ACTIVE_SERIES_TIMER_STORAGE_KEY,
+  buildLockScreenTimerSnapshot,
+  computeIntervalClockState,
+  parseActiveSeriesSession,
+  serializeActiveSeriesSession,
+} from '../utils/seriesTimerClock';
+import {
+  TrainingLockScreenController,
+  type LockScreenSessionStatus,
+} from '../utils/lockScreenTimer';
 import { formatShortRest } from '../utils/planUtils';
 import {
   buildRunGuidedSteps,
@@ -173,37 +186,261 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
   const [intervalSplitsSec, setIntervalSplitsSec] = useState<number[]>([]);
   const [savingIntervals, setSavingIntervals] = useState(false);
 
+  // Automatic Screen Wake Lock + Lock-Screen live counter (Media Session + Notification)
+  const [keepScreenAwakeOnSeries, setKeepScreenAwakeOnSeries] = useState(true);
+  const [lockScreenCounterEnabled, setLockScreenCounterEnabled] = useState(true);
+  const [seriesLockStatus, setSeriesLockStatus] = useState<LockScreenSessionStatus>(() => ({
+    wakeLockActive: false,
+    wakeLockSupported: typeof navigator !== 'undefined' && 'wakeLock' in navigator,
+    mediaSessionActive: false,
+    notificationPermission:
+      typeof window !== 'undefined' && 'Notification' in window
+        ? Notification.permission
+        : 'unsupported',
+  }));
+
+  const seriesLockCtrlRef = useRef<TrainingLockScreenController | null>(null);
+  const intervalPhaseStartedAtRef = useRef<number | null>(null);
+  const intervalRestEndsAtRef = useRef<number | null>(null);
+  const lastRestCueSecRef = useRef<number | null>(null);
+  const lastSyncedSecondRef = useRef<number>(-1);
+  const intervalNextActionRef = useRef<() => void>(() => {});
+
   useEffect(() => {
-    if (intervalPhase === 'running') {
-      const id = window.setInterval(() => {
-        setIntervalElapsedSec((s) => s + 1);
-      }, 1000);
-      return () => window.clearInterval(id);
+    const ctrl = new TrainingLockScreenController((status) => {
+      setSeriesLockStatus(status);
+    });
+    ctrl.setActionHandlers({
+      onNextAction: () => {
+        intervalNextActionRef.current();
+      },
+    });
+    seriesLockCtrlRef.current = ctrl;
+    setSeriesLockStatus(ctrl.getStatus());
+
+    return () => {
+      ctrl.dispose();
+      seriesLockCtrlRef.current = null;
+    };
+  }, []);
+
+  const persistActiveSeriesState = (
+    phase: 'running' | 'rest',
+    repIdx: number,
+    splits: number[],
+    phaseStartedAtMs: number,
+    restEndsAtMs: number | null
+  ) => {
+    try {
+      window.localStorage.setItem(
+        ACTIVE_SERIES_TIMER_STORAGE_KEY,
+        serializeActiveSeriesSession({
+          version: 1,
+          dayKey: selectedRunDay,
+          phase,
+          repIdx,
+          totalReps,
+          intervalDistM,
+          targetMinSec,
+          targetMaxSec,
+          targetRestSec: targetRest,
+          splitsSec: splits,
+          phaseStartedAtMs,
+          restEndsAtMs,
+          savedAtMs: Date.now(),
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
     }
-    if (intervalPhase === 'rest') {
-      const id = window.setInterval(() => {
-        setIntervalRestLeft((prev) => {
-          const next = prev - 1;
-          if (next <= 3 && next > 0) playBeep(soundRef.current, 720, 0.09);
-          const restCue = buildRestCountdownCue(next, `Salida Serie ${intervalRepIdx + 1}`);
-          if (restCue) {
-            speakCoachES(restCue, voiceRef.current, { interrupt: next <= 3 });
+  };
+
+  const clearPersistedActiveSeriesState = () => {
+    try {
+      window.localStorage.removeItem(ACTIVE_SERIES_TIMER_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  // Restore any active series timer if the mobile browser suspended/reloaded while locked
+  useEffect(() => {
+    if (intervalPhase !== 'idle' || intervalSplitsSec.length > 0) return;
+    try {
+      const raw = window.localStorage.getItem(ACTIVE_SERIES_TIMER_STORAGE_KEY);
+      const restored = parseActiveSeriesSession(raw, selectedRunDay, Date.now());
+      if (!restored) return;
+
+      const clock = computeIntervalClockState({
+        phase: restored.phase,
+        phaseStartedAtMs: restored.phaseStartedAtMs,
+        restEndsAtMs: restored.restEndsAtMs,
+        nowMs: Date.now(),
+        fallbackElapsedSec: 0,
+        fallbackRestLeftSec: restored.targetRestSec,
+      });
+
+      setIntervalSplitsSec(restored.splitsSec);
+      setIntervalRepIdx(restored.repIdx);
+
+      if (restored.phase === 'rest' && clock.restFinished) {
+        intervalPhaseStartedAtRef.current = null;
+        intervalRestEndsAtRef.current = null;
+        setIntervalRestLeft(0);
+        setIntervalElapsedSec(0);
+        setIntervalPhase('idle');
+        clearPersistedActiveSeriesState();
+      } else {
+        intervalPhaseStartedAtRef.current = restored.phaseStartedAtMs;
+        intervalRestEndsAtRef.current = restored.restEndsAtMs;
+        setIntervalElapsedSec(clock.elapsedSec);
+        setIntervalRestLeft(clock.restLeftSec);
+        setIntervalPhase(restored.phase);
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }, [selectedRunDay]);
+
+  // Drift-free wall-clock ticker + lock-screen counter sync (Media Session + Notification)
+  useEffect(() => {
+    if (intervalPhase !== 'running' && intervalPhase !== 'rest') {
+      lastSyncedSecondRef.current = -1;
+      lastRestCueSecRef.current = null;
+      return undefined;
+    }
+
+    const syncClock = (forceNotification = false) => {
+      const nowMs = Date.now();
+      const clock = computeIntervalClockState({
+        phase: intervalPhase,
+        phaseStartedAtMs: intervalPhaseStartedAtRef.current,
+        restEndsAtMs: intervalRestEndsAtRef.current,
+        nowMs,
+        fallbackElapsedSec: intervalElapsedSec,
+        fallbackRestLeftSec: intervalRestLeft,
+      });
+
+      if (intervalPhase === 'running') {
+        if (clock.elapsedSec !== lastSyncedSecondRef.current || forceNotification) {
+          lastSyncedSecondRef.current = clock.elapsedSec;
+          setIntervalElapsedSec(clock.elapsedSec);
+          if (lockScreenCounterEnabled) {
+            const payload = buildLockScreenTimerSnapshot({
+              mode: 'series_running',
+              secondsValue: clock.elapsedSec,
+              totalSeconds: targetMaxSec,
+              repNumber: intervalRepIdx + 1,
+              totalReps,
+              distanceM: intervalDistM,
+              targetMinSec,
+              targetMaxSec,
+            });
+            seriesLockCtrlRef.current?.syncLivePayload(payload, {
+              forceNotification,
+              notificationsEnabled: lockScreenCounterEnabled,
+            });
           }
-          if (next <= 0) {
+        }
+        return;
+      }
+
+      if (intervalPhase === 'rest') {
+        if (clock.restFinished) {
+          if (lastRestCueSecRef.current !== 0) {
+            lastRestCueSecRef.current = 0;
             playBeep(soundRef.current, 1046, 0.25, 0.24);
             vibratePulse([150, 80, 150]);
-            setIntervalPhase('idle');
-            setIntervalElapsedSec(0);
+            const cue = buildRestCountdownCue(0, `Salida Serie ${intervalRepIdx + 1}`);
+            if (cue) {
+              speakCoachES(cue, voiceRef.current, { interrupt: true });
+            }
             onToast(`Recuperación lista · Salida Serie ${intervalRepIdx + 1}/${totalReps}`);
-            return 0;
           }
-          return next;
-        });
-      }, 1000);
-      return () => window.clearInterval(id);
-    }
-    return undefined;
-  }, [intervalPhase, intervalRepIdx, totalReps, onToast]);
+          intervalRestEndsAtRef.current = null;
+          intervalPhaseStartedAtRef.current = null;
+          clearPersistedActiveSeriesState();
+          setIntervalRestLeft(0);
+          setIntervalElapsedSec(0);
+          setIntervalPhase('idle');
+          // Keep Wake Lock active briefly so screen stays ready for next rep start
+          void seriesLockCtrlRef.current?.stopAll({
+            releaseWakeLock: !keepScreenAwakeOnSeries,
+          });
+          return;
+        }
+
+        if (clock.restLeftSec !== lastSyncedSecondRef.current || forceNotification) {
+          lastSyncedSecondRef.current = clock.restLeftSec;
+          setIntervalRestLeft(clock.restLeftSec);
+
+          if (clock.restLeftSec !== lastRestCueSecRef.current) {
+            lastRestCueSecRef.current = clock.restLeftSec;
+            if (clock.restLeftSec <= 3 && clock.restLeftSec > 0) {
+              playBeep(soundRef.current, 720, 0.09);
+            }
+            const restCue = buildRestCountdownCue(
+              clock.restLeftSec,
+              `Salida Serie ${intervalRepIdx + 1}`
+            );
+            if (restCue) {
+              speakCoachES(restCue, voiceRef.current, {
+                interrupt: clock.restLeftSec <= 3,
+              });
+            }
+          }
+
+          if (lockScreenCounterEnabled) {
+            const payload = buildLockScreenTimerSnapshot({
+              mode: 'series_rest',
+              secondsValue: clock.restLeftSec,
+              totalSeconds: targetRest,
+              repNumber: intervalRepIdx + 1,
+              totalReps,
+            });
+            seriesLockCtrlRef.current?.syncLivePayload(payload, {
+              forceNotification,
+              notificationsEnabled: lockScreenCounterEnabled,
+            });
+          }
+        }
+      }
+    };
+
+    syncClock(true);
+    const id = window.setInterval(() => syncClock(false), 250);
+    const onWakeVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncClock(false);
+      } else {
+        // Screen just locked / app moved to background: push immediate fresh lock-screen update
+        syncClock(true);
+      }
+    };
+    const onFocusSync = () => syncClock(false);
+
+    document.addEventListener('visibilitychange', onWakeVisibility);
+    window.addEventListener('focus', onFocusSync);
+    window.addEventListener('pageshow', onFocusSync);
+
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onWakeVisibility);
+      window.removeEventListener('focus', onFocusSync);
+      window.removeEventListener('pageshow', onFocusSync);
+    };
+  }, [
+    intervalPhase,
+    intervalRepIdx,
+    totalReps,
+    intervalDistM,
+    targetMinSec,
+    targetMaxSec,
+    targetRest,
+    keepScreenAwakeOnSeries,
+    lockScreenCounterEnabled,
+    onToast,
+  ]);
 
   const [pendingCountdown, setPendingCountdown] = useState<
     | { kind: 'guided'; title: string; subtitle: string; stepIdx?: number }
@@ -231,13 +468,29 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
 
   const launchIntervalRep = () => {
     unlockAudio(soundEnabled);
+    const now = Date.now();
+    intervalPhaseStartedAtRef.current = now;
+    intervalRestEndsAtRef.current = null;
+    lastSyncedSecondRef.current = -1;
+    lastRestCueSecRef.current = null;
     setIntervalElapsedSec(0);
     setIntervalPhase('running');
+    seriesLockCtrlRef.current?.activateFromUserGesture({
+      keepAwake: keepScreenAwakeOnSeries,
+      lockScreen: lockScreenCounterEnabled,
+    });
+    persistActiveSeriesState('running', intervalRepIdx, intervalSplitsSec, now, null);
     announceVoice(`Serie ${intervalRepIdx + 1} de ${totalReps}. ¡Salida!`, 'steady');
   };
 
   const handleStartIntervalRep = () => {
     unlockAudio(soundEnabled);
+    // Activate Wake Lock + silent background audio synchronously inside the user tap
+    // so iOS Safari and Android Chrome keep the screen awake and unlock the lock-screen counter.
+    seriesLockCtrlRef.current?.activateFromUserGesture({
+      keepAwake: keepScreenAwakeOnSeries,
+      lockScreen: lockScreenCounterEnabled,
+    });
     setPendingCountdown({
       kind: 'interval',
       title: `Serie ${intervalRepIdx + 1} de ${totalReps} · ${intervalDistM} m`,
@@ -245,9 +498,65 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     });
   };
 
+  const handleToggleSeriesWakeLock = async () => {
+    const next = !keepScreenAwakeOnSeries;
+    setKeepScreenAwakeOnSeries(next);
+    if (next) {
+      const ok = await seriesLockCtrlRef.current?.setKeepAwake(true);
+      onToast(
+        ok
+          ? 'Pantalla fija activada para tus series'
+          : 'Pantalla fija preparada (se activará al iniciar)'
+      );
+    } else {
+      await seriesLockCtrlRef.current?.setKeepAwake(false);
+      onToast('Pantalla fija desactivada');
+    }
+  };
+
+  const handleToggleLockScreenCounter = async () => {
+    if (
+      seriesLockStatus.notificationPermission === 'default' &&
+      lockScreenCounterEnabled
+    ) {
+      const perm = await seriesLockCtrlRef.current?.requestLockScreenNotifications();
+      if (perm === 'granted') {
+        onToast('Contador en pantalla de bloqueo + notificación en vivo activados');
+      } else {
+        onToast('Widget multimedia en pantalla de bloqueo activo');
+      }
+      return;
+    }
+
+    const next = !lockScreenCounterEnabled;
+    setLockScreenCounterEnabled(next);
+    if (next) {
+      if (seriesLockStatus.notificationPermission === 'default') {
+        await seriesLockCtrlRef.current?.requestLockScreenNotifications();
+      }
+      if (intervalPhase === 'running' || intervalPhase === 'rest') {
+        seriesLockCtrlRef.current?.activateFromUserGesture({
+          keepAwake: keepScreenAwakeOnSeries,
+          lockScreen: true,
+        });
+      }
+      onToast('Contador en pantalla de bloqueo activado');
+    } else {
+      await seriesLockCtrlRef.current?.stopAll({
+        releaseWakeLock: false,
+      });
+      onToast('Contador en pantalla de bloqueo desactivado');
+    }
+  };
+
   const handleCompleteIntervalRep = () => {
     unlockAudio(soundEnabled);
-    const repTime = Math.max(1, intervalElapsedSec);
+    const now = Date.now();
+    const wallElapsed =
+      intervalPhaseStartedAtRef.current !== null
+        ? Math.floor((now - intervalPhaseStartedAtRef.current) / 1000)
+        : intervalElapsedSec;
+    const repTime = Math.max(1, wallElapsed);
     const nextSplits = [...intervalSplitsSec, repTime];
     setIntervalSplitsSec(nextSplits);
     playBeep(soundEnabled, 980, 0.14);
@@ -264,21 +573,56 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     announceVoice(feedback, trend);
 
     if (nextSplits.length >= totalReps) {
+      intervalPhaseStartedAtRef.current = null;
+      intervalRestEndsAtRef.current = null;
+      clearPersistedActiveSeriesState();
       setIntervalPhase('done');
+      void seriesLockCtrlRef.current?.stopAll({ releaseWakeLock: true });
       onToast(`${totalReps} × ${intervalDistM} m completadas`);
     } else {
+      const restEndsAt = now + targetRest * 1000;
+      intervalPhaseStartedAtRef.current = now;
+      intervalRestEndsAtRef.current = restEndsAt;
+      lastSyncedSecondRef.current = -1;
+      lastRestCueSecRef.current = null;
       setIntervalRepIdx(nextSplits.length);
       setIntervalRestLeft(targetRest);
       setIntervalPhase('rest');
+      persistActiveSeriesState('rest', nextSplits.length, nextSplits, now, restEndsAt);
+    }
+  };
+
+  const handleSkipIntervalRest = () => {
+    intervalRestEndsAtRef.current = null;
+    intervalPhaseStartedAtRef.current = null;
+    clearPersistedActiveSeriesState();
+    setIntervalPhase('idle');
+    setIntervalElapsedSec(0);
+    void seriesLockCtrlRef.current?.stopAll({
+      releaseWakeLock: !keepScreenAwakeOnSeries,
+    });
+  };
+
+  intervalNextActionRef.current = () => {
+    if (intervalPhase === 'running') {
+      handleCompleteIntervalRep();
+    } else if (intervalPhase === 'rest') {
+      handleSkipIntervalRest();
     }
   };
 
   const handleResetIntervals = () => {
+    intervalPhaseStartedAtRef.current = null;
+    intervalRestEndsAtRef.current = null;
+    lastSyncedSecondRef.current = -1;
+    lastRestCueSecRef.current = null;
+    clearPersistedActiveSeriesState();
     setIntervalPhase('idle');
     setIntervalRepIdx(0);
     setIntervalElapsedSec(0);
     setIntervalRestLeft(targetRest);
     setIntervalSplitsSec([]);
+    void seriesLockCtrlRef.current?.stopAll({ releaseWakeLock: true });
   };
 
   const [pendingCheckIn, setPendingCheckIn] = useState<{
@@ -1328,9 +1672,9 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
 
           {/* TOOL 2: INTERVALS INTERACTIVE STOPWATCH */}
           {toolMode === 'intervals' && (
-            <div className="space-y-5">
-              <div className="flex items-start justify-between gap-3">
-                <div>
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
                   <h3 className="font-display text-xl font-bold text-white">
                     Cronómetro de Series · {totalReps} × {intervalDistM} m
                   </h3>
@@ -1338,13 +1682,72 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                     Objetivo {formatShortRest(targetMinSec)}–{formatShortRest(targetMaxSec)} por serie · Recuperación automática {formatShortRest(targetRest)} con avisos sonoros.
                   </p>
                 </div>
-                <span className="font-mono-num text-sm font-bold text-emerald-400">
+                <span className="font-mono-num text-sm font-bold text-emerald-400 shrink-0">
                   {intervalSplitsSec.length}/{totalReps}
                 </span>
               </div>
 
+              {/* Screen Wake Lock & Lock-Screen Counter Controls */}
+              <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="series-wakelock-toggle"
+                  data-active={keepScreenAwakeOnSeries ? 'true' : 'false'}
+                  data-locked-awake={seriesLockStatus.wakeLockActive ? 'true' : 'false'}
+                  onClick={() => void handleToggleSeriesWakeLock()}
+                  className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center justify-center sm:justify-start gap-1.5 cursor-pointer transition-colors ${
+                    keepScreenAwakeOnSeries
+                      ? seriesLockStatus.wakeLockActive
+                        ? 'bg-amber-500/15 border-amber-400 text-amber-300'
+                        : 'bg-emerald-500/10 border-emerald-400/50 text-emerald-300'
+                      : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Sun className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {keepScreenAwakeOnSeries
+                      ? seriesLockStatus.wakeLockActive
+                        ? 'Pantalla fija ON'
+                        : 'Pantalla fija: Auto'
+                      : 'Pantalla fija: OFF'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="series-lockscreen-toggle"
+                  data-active={lockScreenCounterEnabled ? 'true' : 'false'}
+                  onClick={() => void handleToggleLockScreenCounter()}
+                  className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center justify-center sm:justify-start gap-1.5 cursor-pointer transition-colors ${
+                    lockScreenCounterEnabled
+                      ? 'bg-sky-500/15 border-sky-400/60 text-sky-300'
+                      : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {seriesLockStatus.notificationPermission === 'default' &&
+                  lockScreenCounterEnabled ? (
+                    <Bell className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {!lockScreenCounterEnabled
+                      ? 'En bloqueo: OFF'
+                      : seriesLockStatus.notificationPermission === 'granted'
+                      ? 'En bloqueo: ON'
+                      : seriesLockStatus.notificationPermission === 'default'
+                      ? 'Aviso en bloqueo'
+                      : 'En bloqueo: ON'}
+                  </span>
+                </button>
+              </div>
+
               {/* Big Readout */}
-              <div className="rounded-2xl bg-[#090e17] border border-[#223047] p-6 text-center space-y-2">
+              <div
+                data-testid="series-timer-readout"
+                data-phase={intervalPhase}
+                className="rounded-2xl bg-[#090e17] border border-[#223047] p-6 text-center space-y-2"
+              >
                 <p className="text-xs font-semibold text-slate-400">
                   {intervalPhase === 'rest'
                     ? `Recuperación tras Serie ${intervalSplitsSec.length} · Siguiente: Serie ${intervalRepIdx + 1}`
@@ -1353,6 +1756,7 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                     : `Serie ${Math.min(intervalRepIdx + 1, totalReps)} de ${totalReps} · ${intervalDistM} m`}
                 </p>
                 <div
+                  data-testid="series-timer-clock"
                   className={`font-mono-num text-5xl sm:text-6xl font-bold tracking-tight ${
                     intervalPhase === 'rest'
                       ? 'text-sky-400'
@@ -1372,6 +1776,12 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                     ? 'Camina o trota muy suave y suelta piernas'
                     : `Pulsa Iniciar en la salida del tramo de ${intervalDistM} m`}
                 </p>
+                {(intervalPhase === 'running' || intervalPhase === 'rest') && (
+                  <p className="text-[11px] text-slate-400 pt-1">
+                    {keepScreenAwakeOnSeries ? 'Pantalla protegida contra apagado' : 'Sin bloqueo de pantalla'}
+                    {lockScreenCounterEnabled ? ' · Contador activo en pantalla bloqueada' : ''}
+                  </p>
+                )}
               </div>
 
               {/* Interval Action Buttons */}
@@ -1380,9 +1790,9 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={handleStartIntervalRep}
-                    className="flex-1 min-h-[48px] rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                    className="w-full sm:w-auto sm:flex-1 min-h-[48px] px-4 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <Play className="w-4 h-4" /> Iniciar Serie {intervalRepIdx + 1}
+                    <Play className="w-4 h-4 shrink-0" /> Iniciar Serie {intervalRepIdx + 1}
                   </button>
                 )}
 
@@ -1390,34 +1800,31 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={handleCompleteIntervalRep}
-                    className="flex-1 min-h-[48px] rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                    className="w-full sm:w-auto sm:flex-1 min-h-[48px] px-4 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <Flag className="w-4 h-4" /> Registrar Serie {intervalRepIdx + 1} ({intervalDistM} m)
+                    <Flag className="w-4 h-4 shrink-0" /> Registrar Serie {intervalRepIdx + 1} ({intervalDistM} m)
                   </button>
                 )}
 
                 {intervalPhase === 'rest' && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setIntervalPhase('idle');
-                      setIntervalElapsedSec(0);
-                    }}
-                    className="flex-1 min-h-[48px] rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                    onClick={handleSkipIntervalRest}
+                    className="w-full sm:w-auto sm:flex-1 min-h-[48px] px-4 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <Timer className="w-4 h-4" /> Saltar descanso y preparar Serie {intervalRepIdx + 1}
+                    <Timer className="w-4 h-4 shrink-0" /> Saltar descanso y preparar Serie {intervalRepIdx + 1}
                   </button>
                 )}
 
                 {intervalSplitsSec.length > 0 && (
-                  <>
+                  <div className="flex items-center gap-2.5 w-full sm:w-auto">
                     <button
                       type="button"
                       onClick={handleSaveIntervalSession}
                       disabled={savingIntervals}
-                      className="min-h-[48px] px-5 rounded-xl bg-emerald-500/20 border border-emerald-400 text-emerald-300 hover:bg-emerald-500/30 font-semibold text-sm inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="flex-1 sm:flex-none min-h-[48px] px-5 rounded-xl bg-emerald-500/20 border border-emerald-400 text-emerald-300 hover:bg-emerald-500/30 font-semibold text-sm inline-flex items-center justify-center gap-1.5 cursor-pointer"
                     >
-                      <Check className="w-4 h-4" /> Guardar ({intervalSplitsSec.length})
+                      <Check className="w-4 h-4 shrink-0" /> Guardar ({intervalSplitsSec.length})
                     </button>
                     <button
                       type="button"
@@ -1427,7 +1834,7 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                     >
                       <RotateCcw className="w-4 h-4" />
                     </button>
-                  </>
+                  </div>
                 )}
               </div>
 
