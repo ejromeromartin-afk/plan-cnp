@@ -13,9 +13,12 @@ import {
   MapPin,
   Maximize2,
   Minimize2,
+  Minus,
+  Navigation,
   Pause,
   Pencil,
   Play,
+  Plus,
   RotateCcw,
   Sun,
   Timer,
@@ -53,6 +56,19 @@ import {
   TrainingLockScreenController,
   type LockScreenSessionStatus,
 } from '../utils/lockScreenTimer';
+import {
+  acceptGpsPositionDelta,
+  buildSeriesTargetPaceBand,
+  evaluate100mSplit,
+  evaluatePaceZone,
+  formatSecPerKmShort,
+  formatTargetPaceBandLabel,
+  GPS_TARGET_PRESETS,
+  parseTargetPaceBandSecPerKm,
+  shiftTargetPaceBand,
+  type Gps100mSplitEntry,
+  type TargetPaceBand,
+} from '../utils/gpsPace100m';
 import { formatShortRest } from '../utils/planUtils';
 import {
   buildRunGuidedSteps,
@@ -189,6 +205,10 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
   // Automatic Screen Wake Lock + Lock-Screen live counter (Media Session + Notification)
   const [keepScreenAwakeOnSeries, setKeepScreenAwakeOnSeries] = useState(true);
   const [lockScreenCounterEnabled, setLockScreenCounterEnabled] = useState(true);
+  const [seriesGpsEnabled, setSeriesGpsEnabled] = useState(false);
+  const [seriesGpsMeters, setSeriesGpsMeters] = useState(0);
+  const [seriesGpsLastSplit, setSeriesGpsLastSplit] = useState<Gps100mSplitEntry | null>(null);
+  const [seriesGpsError, setSeriesGpsError] = useState<string | null>(null);
   const [seriesLockStatus, setSeriesLockStatus] = useState<LockScreenSessionStatus>(() => ({
     wakeLockActive: false,
     wakeLockSupported: typeof navigator !== 'undefined' && 'wakeLock' in navigator,
@@ -200,6 +220,14 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
   }));
 
   const seriesLockCtrlRef = useRef<TrainingLockScreenController | null>(null);
+  const seriesWatchIdRef = useRef<number | null>(null);
+  const seriesLastCoordRef = useRef<{ lat: number; lon: number; ts: number } | null>(null);
+  const seriesDistMetersRef = useRef<number>(0);
+  const seriesLast100mMarkRef = useRef<{ mark: number; distM: number; elapsedMs: number }>({
+    mark: 0,
+    distM: 0,
+    elapsedMs: 0,
+  });
   const intervalPhaseStartedAtRef = useRef<number | null>(null);
   const intervalRestEndsAtRef = useRef<number | null>(null);
   const lastRestCueSecRef = useRef<number | null>(null);
@@ -441,6 +469,106 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     lockScreenCounterEnabled,
     onToast,
   ]);
+
+  // Optional live GPS 100m pace coach during active series rep
+  useEffect(() => {
+    const clearSeriesGps = () => {
+      if (seriesWatchIdRef.current !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(seriesWatchIdRef.current);
+        seriesWatchIdRef.current = null;
+      }
+      seriesLastCoordRef.current = null;
+    };
+
+    if (!seriesGpsEnabled || intervalPhase !== 'running') {
+      clearSeriesGps();
+      if (intervalPhase !== 'running') {
+        setSeriesGpsMeters(0);
+        setSeriesGpsLastSplit(null);
+      }
+      return undefined;
+    }
+
+    if (!navigator.geolocation) {
+      setSeriesGpsError('Tu navegador no soporta GPS en vivo para series.');
+      return undefined;
+    }
+
+    setSeriesGpsError(null);
+    seriesDistMetersRef.current = 0;
+    seriesLastCoordRef.current = null;
+    seriesLast100mMarkRef.current = { mark: 0, distM: 0, elapsedMs: 0 };
+    setSeriesGpsMeters(0);
+    setSeriesGpsLastSplit(null);
+
+    const seriesTargetBand = buildSeriesTargetPaceBand(
+      targetMinSec,
+      targetMaxSec,
+      intervalDistM
+    );
+
+    seriesWatchIdRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        const { latitude, longitude, accuracy } = pos.coords;
+        const nowTs = pos.timestamp || Date.now();
+        if (seriesLastCoordRef.current) {
+          const deltaMeters =
+            haversineDistanceKm(
+              seriesLastCoordRef.current.lat,
+              seriesLastCoordRef.current.lon,
+              latitude,
+              longitude
+            ) * 1000;
+          const deltaSec = Math.max(0.25, (nowTs - seriesLastCoordRef.current.ts) / 1000);
+          if (acceptGpsPositionDelta({ accuracyM: accuracy, deltaMeters, deltaSec })) {
+            const nextDistM = seriesDistMetersRef.current + deltaMeters;
+            seriesDistMetersRef.current = nextDistM;
+            setSeriesGpsMeters(Math.round(nextDistM));
+
+            const nextMark = Math.floor(nextDistM / 100);
+            if (nextMark > seriesLast100mMarkRef.current.mark) {
+              const startedAt = intervalPhaseStartedAtRef.current ?? Date.now();
+              const elapsedMs = Math.max(5000, Date.now() - startedAt);
+              const splitDistM = nextDistM - seriesLast100mMarkRef.current.distM;
+              const splitSec = Math.max(
+                5,
+                (elapsedMs - seriesLast100mMarkRef.current.elapsedMs) / 1000
+              );
+              const splitEntry = evaluate100mSplit({
+                markNumber: nextMark,
+                deltaMeters: splitDistM,
+                deltaSec: splitSec,
+                cumulativeSec: elapsedMs / 1000,
+                target: seriesTargetBand,
+                seriesLabel: `Serie ${intervalRepIdx + 1}`,
+              });
+              seriesLast100mMarkRef.current = {
+                mark: nextMark,
+                distM: nextDistM,
+                elapsedMs,
+              };
+              setSeriesGpsLastSplit(splitEntry);
+              playBeep(
+                soundRef.current,
+                splitEntry.status === 'below' ? 660 : splitEntry.status === 'above' ? 1046 : 880,
+                0.14
+              );
+              announceVoice(splitEntry.spokenText, splitEntry.trend, true);
+            }
+          }
+        }
+        seriesLastCoordRef.current = { lat: latitude, lon: longitude, ts: nowTs };
+      },
+      (err) => {
+        setSeriesGpsError(`GPS series no disponible (${err.message}).`);
+      },
+      { enableHighAccuracy: true, maximumAge: 1500, timeout: 10000 }
+    );
+
+    return () => {
+      clearSeriesGps();
+    };
+  }, [seriesGpsEnabled, intervalPhase, intervalRepIdx, targetMinSec, targetMaxSec, intervalDistM]);
 
   const [pendingCountdown, setPendingCountdown] = useState<
     | { kind: 'guided'; title: string; subtitle: string; stepIdx?: number }
@@ -703,7 +831,14 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
     });
   };
 
-  // -------------------- 2. GPS ARMBAND LIVE MODE --------------------
+  // -------------------- 2. GPS ARMBAND LIVE MODE (WITH 100M PACE COACH) --------------------
+  const defaultGpsTargetBand = useMemo<TargetPaceBand>(() => {
+    if (plan.isInterval) {
+      return buildSeriesTargetPaceBand(targetMinSec, targetMaxSec, intervalDistM);
+    }
+    return parseTargetPaceBandSecPerKm(plan.targetPaceLabel);
+  }, [plan.isInterval, plan.targetPaceLabel, targetMinSec, targetMaxSec, intervalDistM]);
+
   const [gpsActive, setGpsActive] = useState(false);
   const [gpsElapsedSec, setGpsElapsedSec] = useState(0);
   const [gpsDistanceKm, setGpsDistanceKm] = useState(0);
@@ -711,39 +846,97 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [gpsSplits, setGpsSplits] = useState<string[]>([]);
   const [gpsSplitEntries, setGpsSplitEntries] = useState<GpsSplitEntry[]>([]);
+  const [gps100mSplits, setGps100mSplits] = useState<Gps100mSplitEntry[]>([]);
+  const [gpsTargetBand, setGpsTargetBand] = useState<TargetPaceBand>(defaultGpsTargetBand);
+  const [announceEvery100m, setAnnounceEvery100m] = useState(true);
   const [gpsRollingPaceSec, setGpsRollingPaceSec] = useState<number>(0);
   const [armbandFullscreen, setArmbandFullscreen] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
 
+  // Sync default target pace band when switching training day while idle
+  useEffect(() => {
+    if (!gpsActive && gpsElapsedSec === 0) {
+      setGpsTargetBand(defaultGpsTargetBand);
+    }
+  }, [defaultGpsTargetBand, gpsActive, gpsElapsedSec]);
+
   const watchIdRef = useRef<number | null>(null);
-  const lastCoordsRef = useRef<{ lat: number; lon: number } | null>(null);
+  const lastCoordsRef = useRef<{ lat: number; lon: number; ts: number } | null>(null);
   const lastKmMarkRef = useRef<{ km: number; sec: number }>({ km: 0, sec: 0 });
+  const last100mMarkRef = useRef<{ mark: number; distM: number; elapsedMs: number }>({
+    mark: 0,
+    distM: 0,
+    elapsedMs: 0,
+  });
   const prevKmSplitSecRef = useRef<number | null>(null);
+  const gpsStartedAtMsRef = useRef<number | null>(null);
+  const gpsAccumulatedMsRef = useRef<number>(0);
   const gpsElapsedRef = useRef(0);
   const gpsDistRef = useRef(0);
+  const gpsRollingPaceRef = useRef(0);
+  const gpsTargetBandRef = useRef<TargetPaceBand>(gpsTargetBand);
+  const announceEvery100mRef = useRef<boolean>(announceEvery100m);
   const rollingAnchorRef = useRef<{ km: number; sec: number }>({ km: 0, sec: 0 });
-  const wakeLockRef = useRef<WakeLockController | null>(null);
+  const gpsLockCtrlRef = useRef<TrainingLockScreenController | null>(null);
 
   gpsElapsedRef.current = gpsElapsedSec;
   gpsDistRef.current = gpsDistanceKm;
+  gpsRollingPaceRef.current = gpsRollingPaceSec;
+  gpsTargetBandRef.current = gpsTargetBand;
+  announceEvery100mRef.current = announceEvery100m;
+
+  const getCurrentGpsElapsedMs = () => {
+    if (gpsStartedAtMsRef.current !== null) {
+      return gpsAccumulatedMsRef.current + Math.max(0, Date.now() - gpsStartedAtMsRef.current);
+    }
+    return gpsAccumulatedMsRef.current;
+  };
+
+  useEffect(() => {
+    const ctrl = new TrainingLockScreenController((st) => {
+      setWakeLockActive(st.wakeLockActive);
+    });
+    gpsLockCtrlRef.current = ctrl;
+    return () => {
+      if (watchIdRef.current !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+      }
+      ctrl.dispose();
+      gpsLockCtrlRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!gpsActive) return;
-    const id = window.setInterval(() => {
-      setGpsElapsedSec((s) => {
-        const nextSec = s + 1;
-        // Update live rolling pace every 10s once moving
-        if (nextSec > 0 && nextSec % 10 === 0 && gpsDistRef.current >= 0.05) {
+
+    let lastSec = -1;
+    let lastRollingCheckSec = 0;
+
+    const syncGpsClock = (forceNotif = false) => {
+      const totalMs = getCurrentGpsElapsedMs();
+      const nextSec = Math.floor(totalMs / 1000);
+      if (nextSec !== lastSec || forceNotif) {
+        lastSec = nextSec;
+        setGpsElapsedSec(nextSec);
+
+        // Update live rolling pace every 5s once moving
+        if (nextSec > 0 && nextSec % 5 === 0 && gpsDistRef.current >= 0.03) {
           const deltaKm = gpsDistRef.current - rollingAnchorRef.current.km;
           const deltaSec = nextSec - rollingAnchorRef.current.sec;
-          if (deltaKm >= 0.03 && deltaSec >= 10) {
+          if (deltaKm >= 0.025 && deltaSec >= 5) {
             setGpsRollingPaceSec(calculatePaceSecPerKm(deltaKm, deltaSec));
           } else {
             setGpsRollingPaceSec(calculatePaceSecPerKm(gpsDistRef.current, nextSec));
           }
         }
-        // Every 60s mid-run, check rolling pace vs average pace if runner has covered >= 250m
-        if (nextSec > 0 && nextSec % 60 === 0 && gpsDistRef.current >= 0.25) {
+
+        // Only run legacy 60s rolling voice check if 100m coach is OFF
+        if (
+          !announceEvery100mRef.current &&
+          nextSec >= lastRollingCheckSec + 60 &&
+          gpsDistRef.current >= 0.25
+        ) {
+          lastRollingCheckSec = nextSec;
           const deltaKm = gpsDistRef.current - rollingAnchorRef.current.km;
           const deltaSec = nextSec - rollingAnchorRef.current.sec;
           rollingAnchorRef.current = { km: gpsDistRef.current, sec: nextSec };
@@ -755,37 +948,52 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
             announceVoice(res.text, res.trend, false);
           }
         }
-        return nextSec;
-      });
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [gpsActive]);
 
-  useEffect(() => {
-    return () => {
-      if (watchIdRef.current !== null && navigator.geolocation) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-      }
-      if (wakeLockRef.current) {
-        void wakeLockRef.current.release();
+        // Sync live GPS telemetry to lock-screen Media Session + notification
+        const livePace =
+          gpsRollingPaceRef.current > 0
+            ? gpsRollingPaceRef.current
+            : gpsDistRef.current >= 0.03 && nextSec >= 5
+            ? calculatePaceSecPerKm(gpsDistRef.current, nextSec)
+            : 0;
+        const zone =
+          livePace > 0 ? evaluatePaceZone(livePace, gpsTargetBandRef.current) : null;
+
+        gpsLockCtrlRef.current?.syncLivePayload(
+          buildLockScreenTimerSnapshot({
+            mode: 'gps_run',
+            secondsValue: nextSec,
+            totalSeconds: Math.max(600, Math.round(plan.targetDistanceKm * 330)),
+            distanceM: Math.round(gpsDistRef.current * 1000),
+            paceLabel: livePace > 0 ? formatPace(livePace) : '—/km',
+            zoneLabel: zone ? zone.badgeLabel : undefined,
+          }),
+          { forceNotification: forceNotif, notificationsEnabled: true }
+        );
       }
     };
-  }, []);
+
+    syncGpsClock(true);
+    const id = window.setInterval(() => syncGpsClock(false), 250);
+    const onVis = () => syncGpsClock(document.visibilityState === 'hidden');
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [gpsActive, plan.targetDistanceKm]);
 
   const handleToggleWakeLock = async () => {
-    if (wakeLockActive && wakeLockRef.current) {
-      await wakeLockRef.current.release();
-      wakeLockRef.current = null;
-      setWakeLockActive(false);
-      return;
-    }
-    const ctrl = await requestScreenWakeLock();
-    if (ctrl) {
-      wakeLockRef.current = ctrl;
-      setWakeLockActive(true);
-      onToast('Pantalla activa para brazalete');
+    const next = !wakeLockActive;
+    const ok = await gpsLockCtrlRef.current?.setKeepAwake(next);
+    if (next) {
+      onToast(
+        ok
+          ? 'Pantalla fija activada para brazalete'
+          : 'Tu navegador no permite mantener la pantalla fija automáticamente'
+      );
     } else {
-      onToast('Tu navegador no permite bloqueo de pantalla automático');
+      onToast('Pantalla fija desactivada');
     }
   };
 
@@ -796,25 +1004,30 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
       setGpsError('Este navegador no soporta GPS. Usa tu Apple Watch e importa la captura.');
       return;
     }
+    gpsStartedAtMsRef.current = Date.now();
     setGpsActive(true);
+    gpsLockCtrlRef.current?.activateFromUserGesture({
+      keepAwake: true,
+      lockScreen: true,
+    });
+
+    const targetLabel = formatTargetPaceBandLabel(gpsTargetBandRef.current);
     announceVoice(
       gpsElapsedSec > 0
-        ? 'Carrera reanudada. Coach de ritmo activo.'
-        : `Inicio de carrera, ${plan.title}. Te avisaré de tu ritmo por kilómetro y cambios de ritmo.`,
+        ? 'Carrera reanudada. Coach de ritmo cada 100 metros activo.'
+        : announceEvery100mRef.current
+        ? `Inicio de carrera. Objetivo ${targetLabel.replace('/km', ' por kilómetro')}. Te cantaré el ritmo cada cien metros.`
+        : `Inicio de carrera, ${plan.title}. Te avisaré de tu ritmo por kilómetro.`,
       'steady'
     );
-    void requestScreenWakeLock().then((ctrl) => {
-      if (ctrl) {
-        wakeLockRef.current = ctrl;
-        setWakeLockActive(true);
-      }
-    });
 
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
-        const { latitude, longitude, accuracy } = pos.coords;
+        const { latitude, longitude, accuracy, speed } = pos.coords;
+        const nowTs = pos.timestamp || Date.now();
         setGpsAccuracyM(Math.round(accuracy));
-        if (accuracy > 45) return; // Filter noisy jumps
+        if (accuracy > 35) return; // Filter noisy jumps
+
         if (lastCoordsRef.current) {
           const deltaKm = haversineDistanceKm(
             lastCoordsRef.current.lat,
@@ -822,34 +1035,91 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
             latitude,
             longitude
           );
-          if (deltaKm >= 0.004 && deltaKm <= 0.25) {
-            setGpsDistanceKm((prev) => {
-              const next = prev + deltaKm;
-              const nextWholeKm = Math.floor(next);
-              if (nextWholeKm > lastKmMarkRef.current.km) {
-                const nowSec = gpsElapsedRef.current;
-                const splitSec = Math.max(60, nowSec - lastKmMarkRef.current.sec);
-                const avgPaceSec = calculatePaceSecPerKm(next, nowSec);
-                const prevSplit = prevKmSplitSecRef.current;
+          const deltaMeters = deltaKm * 1000;
+          const deltaSec = Math.max(0.25, (nowTs - lastCoordsRef.current.ts) / 1000);
 
-                lastKmMarkRef.current = { km: nextWholeKm, sec: nowSec };
-                prevKmSplitSecRef.current = splitSec;
-                rollingAnchorRef.current = { km: next, sec: nowSec };
+          if (acceptGpsPositionDelta({ accuracyM: accuracy, deltaMeters, deltaSec })) {
+            const nowElapsedMs = getCurrentGpsElapsedMs();
+            const nowSec = Math.max(1, Math.floor(nowElapsedMs / 1000));
 
-                const splitTxt = formatSplitSeconds(splitSec);
-                setGpsSplits((s) => [...s, splitTxt]);
-                setGpsSplitEntries((entries) => [
-                  ...entries,
-                  {
-                    kmNumber: nextWholeKm,
-                    splitSec,
-                    label: splitTxt,
-                    cumulativeKm: Number(next.toFixed(2)),
-                    status: evaluateSplitStatus(splitSec, prevSplit ?? avgPaceSec),
-                  },
-                ]);
+            if (typeof speed === 'number' && Number.isFinite(speed) && speed >= 1.2 && speed <= 9.8) {
+              setGpsRollingPaceSec(Math.round(1000 / speed));
+            } else if (deltaMeters >= 8 && deltaSec >= 2) {
+              setGpsRollingPaceSec(Math.round((deltaSec / deltaMeters) * 1000));
+            }
+
+            const nextKm = gpsDistRef.current + deltaKm;
+            const nextMeters = nextKm * 1000;
+            gpsDistRef.current = nextKm;
+            setGpsDistanceKm(nextKm);
+
+            // 1) Every 100 m pace coach (tells pace + above/on_target/below!)
+            const nextMark100 = Math.floor(nextMeters / 100);
+            let announcedAtThisMark = false;
+            if (nextMark100 > last100mMarkRef.current.mark) {
+              const splitDistM = nextMeters - last100mMarkRef.current.distM;
+              const splitDeltaSec = Math.max(
+                5,
+                (nowElapsedMs - last100mMarkRef.current.elapsedMs) / 1000
+              );
+              const splitEntry = evaluate100mSplit({
+                markNumber: nextMark100,
+                deltaMeters: splitDistM,
+                deltaSec: splitDeltaSec,
+                cumulativeSec: nowElapsedMs / 1000,
+                target: gpsTargetBandRef.current,
+              });
+
+              last100mMarkRef.current = {
+                mark: nextMark100,
+                distM: nextMeters,
+                elapsedMs: nowElapsedMs,
+              };
+              setGpsRollingPaceSec(splitEntry.paceSecPerKm);
+              setGps100mSplits((prev) => [splitEntry, ...prev].slice(0, 30));
+
+              if (announceEvery100mRef.current) {
+                playBeep(
+                  soundRef.current,
+                  splitEntry.status === 'below'
+                    ? 660
+                    : splitEntry.status === 'above'
+                    ? 1046
+                    : 880,
+                  0.14
+                );
+                vibratePulse(splitEntry.status === 'below' ? [90, 50, 90] : [70]);
+                announceVoice(splitEntry.spokenText, splitEntry.trend, true);
+                announcedAtThisMark = true;
+              }
+            }
+
+            // 2) Full kilometer milestone split recording
+            const nextWholeKm = Math.floor(nextKm);
+            if (nextWholeKm > lastKmMarkRef.current.km) {
+              const splitSec = Math.max(60, nowSec - lastKmMarkRef.current.sec);
+              const avgPaceSec = calculatePaceSecPerKm(nextKm, nowSec);
+              const prevSplit = prevKmSplitSecRef.current;
+
+              lastKmMarkRef.current = { km: nextWholeKm, sec: nowSec };
+              prevKmSplitSecRef.current = splitSec;
+              rollingAnchorRef.current = { km: nextKm, sec: nowSec };
+
+              const splitTxt = formatSplitSeconds(splitSec);
+              setGpsSplits((s) => [...s, splitTxt]);
+              setGpsSplitEntries((entries) => [
+                ...entries,
+                {
+                  kmNumber: nextWholeKm,
+                  splitSec,
+                  label: splitTxt,
+                  cumulativeKm: Number(nextKm.toFixed(2)),
+                  status: evaluateSplitStatus(splitSec, prevSplit ?? avgPaceSec),
+                },
+              ]);
+
+              if (!announcedAtThisMark) {
                 playBeep(soundRef.current, 1000, 0.16);
-
                 const msg = buildPaceTrendAnnouncement({
                   kmNumber: nextWholeKm,
                   splitSec,
@@ -858,26 +1128,30 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                 });
                 announceVoice(msg.text, msg.trend);
               }
-              return next;
-            });
+            }
           }
         }
-        lastCoordsRef.current = { lat: latitude, lon: longitude };
+        lastCoordsRef.current = { lat: latitude, lon: longitude, ts: nowTs };
       },
       (err) => {
         setGpsError(`GPS no disponible (${err.message}). Puedes seguir con cronómetro o usar tu Apple Watch.`);
       },
-      { enableHighAccuracy: true, maximumAge: 2000, timeout: 10000 }
+      { enableHighAccuracy: true, maximumAge: 1500, timeout: 10000 }
     );
   };
 
   const handleStartGps = () => {
     unlockAudio(soundEnabled);
+    // Unlock Wake Lock + lock-screen audio synchronously inside the user tap
+    gpsLockCtrlRef.current?.activateFromUserGesture({
+      keepAwake: true,
+      lockScreen: true,
+    });
     if (gpsElapsedSec === 0) {
       setPendingCountdown({
         kind: 'gps',
         title: plan.title,
-        subtitle: `${plan.location} · Objetivo ${plan.targetDistanceKm} km (${plan.targetPaceLabel})`,
+        subtitle: `${plan.location} · Objetivo ${formatTargetPaceBandLabel(gpsTargetBand)}`,
       });
       return;
     }
@@ -899,6 +1173,10 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
   };
 
   const handlePauseGps = () => {
+    if (gpsStartedAtMsRef.current !== null) {
+      gpsAccumulatedMsRef.current += Math.max(0, Date.now() - gpsStartedAtMsRef.current);
+      gpsStartedAtMsRef.current = null;
+    }
     setGpsActive(false);
     announceVoice('Carrera en pausa.', 'steady');
     if (watchIdRef.current !== null && navigator.geolocation) {
@@ -906,19 +1184,26 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
       watchIdRef.current = null;
     }
     lastCoordsRef.current = null;
+    void gpsLockCtrlRef.current?.stopAll({ releaseWakeLock: false });
   };
 
   const handleResetGps = () => {
     handlePauseGps();
+    gpsAccumulatedMsRef.current = 0;
+    gpsStartedAtMsRef.current = null;
+    gpsDistRef.current = 0;
     setGpsElapsedSec(0);
     setGpsDistanceKm(0);
     setGpsSplits([]);
     setGpsSplitEntries([]);
+    setGps100mSplits([]);
     setGpsRollingPaceSec(0);
     setGpsError(null);
     lastKmMarkRef.current = { km: 0, sec: 0 };
+    last100mMarkRef.current = { mark: 0, distM: 0, elapsedMs: 0 };
     prevKmSplitSecRef.current = null;
     rollingAnchorRef.current = { km: 0, sec: 0 };
+    void gpsLockCtrlRef.current?.stopAll({ releaseWakeLock: true });
     onToast('Sesión GPS reiniciada');
   };
 
@@ -959,29 +1244,29 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
   const handleSpeakCurrentPaceNow = () => {
     if (gpsDistanceKm < 0.05 || gpsElapsedSec < 5) {
       announceVoice(
-        'Coach de voz activo. Te avisaré de tu ritmo por kilómetro, tu ritmo medio y si subes o bajas el ritmo.',
+        `Coach de voz activo. Objetivo ${formatTargetPaceBandLabel(gpsTargetBand).replace('/km', ' por kilómetro')}. Te avisaré cada cien metros si vas por encima o por debajo.`,
         'steady'
       );
       return;
     }
     const avgPaceSec = calculatePaceSecPerKm(gpsDistanceKm, gpsElapsedSec);
-    const deltaKm = gpsDistanceKm - rollingAnchorRef.current.km;
-    const deltaSec = gpsElapsedSec - rollingAnchorRef.current.sec;
-    const currentPaceSec =
-      deltaKm >= 0.05 && deltaSec >= 10
-        ? calculatePaceSecPerKm(deltaKm, deltaSec)
-        : avgPaceSec;
-    const res = buildRollingPaceCheckAnnouncement({ currentPaceSec, avgPaceSec });
-    announceVoice(res.text, res.trend);
+    const currentPaceSec = gpsRollingPaceSec > 0 ? gpsRollingPaceSec : avgPaceSec;
+    const zone = evaluatePaceZone(currentPaceSec, gpsTargetBand);
+    const verdict =
+      zone.status === 'above'
+        ? `Vas por encima del objetivo, ${Math.abs(zone.deltaSecPerKm)} segundos más rápido.`
+        : zone.status === 'below'
+        ? `Vas por debajo del objetivo, ${Math.abs(zone.deltaSecPerKm)} segundos más lento.`
+        : 'Vas clavado en objetivo.';
+    announceVoice(
+      `Ritmo actual ${formatPace(currentPaceSec).replace('/km', ' por kilómetro')}. ${verdict}`,
+      zone.trend
+    );
   };
 
   const handleFinishGpsRun = async () => {
     handlePauseGps();
-    if (wakeLockRef.current) {
-      await wakeLockRef.current.release();
-      wakeLockRef.current = null;
-      setWakeLockActive(false);
-    }
+    await gpsLockCtrlRef.current?.stopAll({ releaseWakeLock: true });
     const dist = Number(gpsDistanceKm.toFixed(2));
     const durMin = Math.max(1, Math.round(gpsElapsedSec / 60));
     const pace = dist > 0.05 ? calculatePaceSecPerKm(dist, gpsElapsedSec) : 0;
@@ -1012,18 +1297,26 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
         shoulderStatus: 'ok',
         lumbarStatus: 'ok',
         sensations: ['Brazalete GPS'],
-        notes: 'Medido en vivo desde el iPhone en brazalete.',
+        notes:
+          gps100mSplits.length > 0
+            ? `Medido en vivo por GPS (objetivo ${formatTargetPaceBandLabel(gpsTargetBand)} · ${gps100mSplits.length} parciales de 100 m).`
+            : 'Medido en vivo desde el móvil por GPS.',
         source: 'gps',
       },
       subtitle: `${dist.toFixed(2)} km · ${durMin} min · GPS en vivo`,
       toastMsg: 'Carrera GPS guardada y reporte para Raúl listo',
       onAfterSave: () => {
+        gpsAccumulatedMsRef.current = 0;
+        gpsStartedAtMsRef.current = null;
+        gpsDistRef.current = 0;
         setGpsElapsedSec(0);
         setGpsDistanceKm(0);
         setGpsSplits([]);
         setGpsSplitEntries([]);
+        setGps100mSplits([]);
         setGpsRollingPaceSec(0);
         lastKmMarkRef.current = { km: 0, sec: 0 };
+        last100mMarkRef.current = { mark: 0, distM: 0, elapsedMs: 0 };
         prevKmSplitSecRef.current = null;
         rollingAnchorRef.current = { km: 0, sec: 0 };
       },
@@ -1262,6 +1555,11 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
 
   const gpsLivePace = gpsDistanceKm > 0.05 ? calculatePaceSecPerKm(gpsDistanceKm, gpsElapsedSec) : 0;
   const gpsInstantPace = gpsRollingPaceSec > 0 ? gpsRollingPaceSec : gpsLivePace;
+  const gpsLiveZone = useMemo(
+    () => (gpsInstantPace > 0 ? evaluatePaceZone(gpsInstantPace, gpsTargetBand) : null),
+    [gpsInstantPace, gpsTargetBand]
+  );
+  const latest100mSplit = gps100mSplits[0] ?? null;
   const gpsSpeedKmh = computeSpeedKmh(gpsDistanceKm, gpsElapsedSec);
   const gpsTargetPct = computeTargetProgressPct(gpsDistanceKm, plan.targetDistanceKm);
   const gpsRemainingKm = Math.max(0, Number((plan.targetDistanceKm - gpsDistanceKm).toFixed(2)));
@@ -1687,7 +1985,7 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                 </span>
               </div>
 
-              {/* Screen Wake Lock & Lock-Screen Counter Controls */}
+              {/* Screen Wake Lock, Lock-Screen Counter & Optional Series GPS Controls */}
               <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -1740,6 +2038,32 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                       : 'En bloqueo: ON'}
                   </span>
                 </button>
+
+                <button
+                  type="button"
+                  data-testid="series-gps-toggle"
+                  data-active={seriesGpsEnabled ? 'true' : 'false'}
+                  onClick={() => {
+                    const next = !seriesGpsEnabled;
+                    setSeriesGpsEnabled(next);
+                    setSeriesGpsError(null);
+                    onToast(
+                      next
+                        ? 'GPS ritmo cada 100 m activado para tus series'
+                        : 'GPS en series desactivado'
+                    );
+                  }}
+                  className={`col-span-2 sm:col-span-1 min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center justify-center sm:justify-start gap-1.5 cursor-pointer transition-colors ${
+                    seriesGpsEnabled
+                      ? 'bg-emerald-500/15 border-emerald-400 text-emerald-300'
+                      : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Navigation className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {seriesGpsEnabled ? 'GPS ritmo 100 m: ON' : 'GPS ritmo 100 m: OFF'}
+                  </span>
+                </button>
               </div>
 
               {/* Big Readout */}
@@ -1776,6 +2100,32 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                     ? 'Camina o trota muy suave y suelta piernas'
                     : `Pulsa Iniciar en la salida del tramo de ${intervalDistM} m`}
                 </p>
+                {seriesGpsEnabled && intervalPhase === 'running' && (
+                  <div
+                    data-testid="series-gps-live-strip"
+                    className="pt-2 flex flex-wrap items-center justify-center gap-2 text-xs"
+                  >
+                    <span className="px-2.5 py-1 rounded-lg bg-[#111927] border border-[#223047] font-mono-num text-slate-200">
+                      GPS: <strong className="text-emerald-400">{seriesGpsMeters} m</strong> / {intervalDistM} m
+                    </span>
+                    {seriesGpsLastSplit && (
+                      <span
+                        className={`px-2.5 py-1 rounded-lg border font-semibold ${
+                          seriesGpsLastSplit.status === 'on_target'
+                            ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
+                            : seriesGpsLastSplit.status === 'above'
+                            ? 'bg-sky-500/15 border-sky-400/50 text-sky-300'
+                            : 'bg-amber-500/15 border-amber-400/50 text-amber-300'
+                        }`}
+                      >
+                        {seriesGpsLastSplit.metersMark} m · {formatSecPerKmShort(seriesGpsLastSplit.paceSecPerKm)}/km · {seriesGpsLastSplit.badgeLabel}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {seriesGpsError && (
+                  <p className="text-xs text-amber-300 pt-1">{seriesGpsError}</p>
+                )}
                 {(intervalPhase === 'running' || intervalPhase === 'rest') && (
                   <p className="text-[11px] text-slate-400 pt-1">
                     {keepScreenAwakeOnSeries ? 'Pantalla protegida contra apagado' : 'Sin bloqueo de pantalla'}
@@ -1931,6 +2281,93 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                 </div>
               </div>
 
+              {/* Target Pace Band & 100m Voice Coach Config */}
+              <div
+                data-testid="gps-target-pace-bar"
+                className="rounded-2xl bg-[#0b1220] border border-[#223047] p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[11px] uppercase tracking-wider font-semibold text-slate-400">
+                      Ritmo objetivo (aviso por encima / debajo)
+                    </div>
+                    <div
+                      data-testid="gps-target-pace-value"
+                      className="font-mono-num text-lg font-bold text-white mt-0.5"
+                    >
+                      {formatTargetPaceBandLabel(gpsTargetBand)}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-label="Hacer ritmo objetivo 5 segundos más rápido"
+                      onClick={() => setGpsTargetBand((b) => shiftTargetPaceBand(b, -5))}
+                      className="min-h-[36px] px-2.5 rounded-lg bg-[#142034] border border-[#243550] hover:border-sky-400/60 text-xs font-semibold text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Minus className="w-3 h-3" /> 5s
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Hacer ritmo objetivo 5 segundos más lento"
+                      onClick={() => setGpsTargetBand((b) => shiftTargetPaceBand(b, 5))}
+                      className="min-h-[36px] px-2.5 rounded-lg bg-[#142034] border border-[#243550] hover:border-sky-400/60 text-xs font-semibold text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" /> 5s
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="gps-100m-voice-toggle"
+                      data-active={announceEvery100m ? 'true' : 'false'}
+                      onClick={() => {
+                        const next = !announceEvery100m;
+                        setAnnounceEvery100m(next);
+                        onToast(
+                          next
+                            ? 'Coach de voz cada 100 m activado'
+                            : 'Avisos cada 100 m silenciados (solo por km)'
+                        );
+                      }}
+                      className={`min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        announceEvery100m
+                          ? 'bg-emerald-500/15 border-emerald-400/70 text-emerald-300'
+                          : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {announceEvery100m ? (
+                        <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <VolumeX className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>Cantar cada 100 m</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick CNP Pace Presets */}
+                <div className="flex flex-wrap gap-1.5">
+                  {GPS_TARGET_PRESETS.map((preset) => {
+                    const selected =
+                      Math.abs(gpsTargetBand.minSecPerKm - preset.band.minSecPerKm) <= 2 &&
+                      Math.abs(gpsTargetBand.maxSecPerKm - preset.band.maxSecPerKm) <= 2;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setGpsTargetBand(preset.band)}
+                        className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-semibold cursor-pointer transition-colors ${
+                          selected
+                            ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                            : 'bg-[#090e17] border-[#223047] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {preset.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Hero Telemetry Cockpit */}
               <div className="rounded-2xl bg-[#080d16] border border-[#223047] p-5 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
@@ -1942,11 +2379,18 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                         }`}
                       />
                       <span>
-                        {gpsActive ? 'Registrando GPS en vivo' : gpsElapsedSec > 0 ? 'Carrera en pausa' : `Objetivo · ${plan.targetPaceLabel}`}
+                        {gpsActive
+                          ? 'Registrando GPS en vivo · Avisos cada 100 m'
+                          : gpsElapsedSec > 0
+                          ? 'Carrera en pausa'
+                          : `Objetivo · ${formatTargetPaceBandLabel(gpsTargetBand)}`}
                       </span>
                     </div>
                     <div className="flex items-baseline gap-2 mt-1">
-                      <span className="font-mono-num text-5xl sm:text-6xl font-bold tracking-tight text-emerald-400 leading-none">
+                      <span
+                        data-testid="gps-distance-readout"
+                        className="font-mono-num text-5xl sm:text-6xl font-bold tracking-tight text-emerald-400 leading-none"
+                      >
                         {gpsDistanceKm.toFixed(2)}
                       </span>
                       <span className="text-lg font-semibold text-slate-400">
@@ -1963,6 +2407,32 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* Live Over / On Target / Below Zone Banner */}
+                {(gpsLiveZone || latest100mSplit) && (
+                  <div
+                    data-testid="gps-zone-banner"
+                    data-zone={(latest100mSplit ?? gpsLiveZone)?.status}
+                    className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                      (latest100mSplit?.status ?? gpsLiveZone?.status) === 'on_target'
+                        ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200'
+                        : (latest100mSplit?.status ?? gpsLiveZone?.status) === 'above'
+                        ? 'bg-sky-500/15 border-sky-400/50 text-sky-200'
+                        : 'bg-amber-500/15 border-amber-400/50 text-amber-200'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 text-xs font-bold">
+                      <span>
+                        {(latest100mSplit ?? gpsLiveZone)?.badgeLabel}
+                      </span>
+                    </div>
+                    {latest100mSplit && (
+                      <span className="font-mono-num text-xs opacity-90">
+                        Últimos 100 m ({latest100mSplit.metersMark} m): {formatSecPerKmShort(latest100mSplit.paceSecPerKm)}/km · {latest100mSplit.splitSec.toFixed(1)}s
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {/* Progress bar toward target distance */}
                 <div className="space-y-1.5">
@@ -2086,6 +2556,48 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                   </>
                 )}
               </div>
+
+              {/* Live 100m Split Feed */}
+              {gps100mSplits.length > 0 && (
+                <div data-testid="gps-100m-splits" className="space-y-2 pt-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-300">
+                      Parciales cada 100 m ({gps100mSplits.length})
+                    </span>
+                    <span className="text-slate-400 font-mono-num">
+                      Objetivo {formatTargetPaceBandLabel(gpsTargetBand)}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-0.5">
+                    {gps100mSplits.map((entry) => (
+                      <div
+                        key={entry.markNumber}
+                        className="rounded-xl bg-[#090e17] border border-[#223047] px-3 py-2.5 flex items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div className="text-[11px] text-slate-400 font-mono-num">
+                            {entry.metersMark} m · {entry.splitSec.toFixed(1)}s
+                          </div>
+                          <div className="font-mono-num text-sm font-bold text-white">
+                            {formatSecPerKmShort(entry.paceSecPerKm)}/km
+                          </div>
+                        </div>
+                        <span
+                          className={`text-[11px] font-semibold px-2 py-0.5 rounded-md whitespace-nowrap ${
+                            entry.status === 'on_target'
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : entry.status === 'above'
+                              ? 'bg-sky-500/15 text-sky-300'
+                              : 'bg-amber-500/15 text-amber-300'
+                          }`}
+                        >
+                          {entry.badgeLabel}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Structured Split Cards */}
               {gpsSplitEntries.length > 0 && (
@@ -2385,6 +2897,25 @@ export const RunningWorkspace: React.FC<RunningWorkspaceProps> = ({
                 </div>
               </div>
             </div>
+
+            {(latest100mSplit || gpsLiveZone) && (
+              <div
+                className={`rounded-2xl border px-4 py-3 text-sm font-bold ${
+                  (latest100mSplit?.status ?? gpsLiveZone?.status) === 'on_target'
+                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                    : (latest100mSplit?.status ?? gpsLiveZone?.status) === 'above'
+                    ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                    : 'bg-amber-500/20 border-amber-400 text-amber-200'
+                }`}
+              >
+                {(latest100mSplit ?? gpsLiveZone)?.badgeLabel}
+                {latest100mSplit && (
+                  <span className="font-mono-num font-normal opacity-90 ml-2">
+                    ({latest100mSplit.metersMark} m · {formatSecPerKmShort(latest100mSplit.paceSecPerKm)}/km)
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="max-w-xl w-full mx-auto grid grid-cols-2 gap-3">

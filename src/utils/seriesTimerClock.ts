@@ -109,8 +109,8 @@ export interface LockScreenTimerPayload {
 }
 
 export interface LockScreenSeriesInput {
-  mode: 'series_running' | 'series_rest' | 'strength_rest' | 'strength_work';
-  secondsValue: number; // elapsed for series_running; remaining for countdown modes
+  mode: 'series_running' | 'series_rest' | 'strength_rest' | 'strength_work' | 'gps_run';
+  secondsValue: number; // elapsed for series_running/gps_run; remaining for countdown modes
   totalSeconds: number; // targetMaxSec or targetRestSec or workTotal
   repNumber?: number;
   totalReps?: number;
@@ -118,6 +118,8 @@ export interface LockScreenSeriesInput {
   targetMinSec?: number;
   targetMaxSec?: number;
   label?: string;
+  paceLabel?: string;
+  zoneLabel?: string;
 }
 
 /**
@@ -129,6 +131,30 @@ export function buildLockScreenTimerSnapshot(
   input: LockScreenSeriesInput
 ): LockScreenTimerPayload {
   const clock = formatTimerMMSS(input.secondsValue);
+
+  if (input.mode === 'gps_run') {
+    const distKm = ((input.distanceM ?? 0) / 1000).toFixed(2);
+    const paceStr = input.paceLabel || '—/km';
+    const zoneStr = input.zoneLabel ? ` · ${input.zoneLabel}` : '';
+    const elapsed = Math.max(0, Math.floor(input.secondsValue));
+    const safeDuration = Math.max(60, Math.floor(input.totalSeconds || 1800), elapsed + 1);
+
+    return {
+      active: true,
+      documentTitle: `${distKm} km · ${paceStr} · ${clock} · Plan CNP`,
+      mediaTitle: `${distKm} km · ${paceStr}${zoneStr}`,
+      mediaArtist: `Tiempo ${clock} · GPS Plan CNP`,
+      mediaAlbum: 'Carrera GPS en vivo',
+      notificationTitle: `🏃 ${distKm} km · ${paceStr}${zoneStr}`,
+      notificationBody: `Tiempo ${clock} · Avisos de ritmo cada 100 m activos`,
+      notificationTag: 'plan-cnp-gps-run',
+      positionState: {
+        duration: safeDuration,
+        playbackRate: 1,
+        position: Math.min(safeDuration, elapsed),
+      },
+    };
+  }
 
   if (input.mode === 'series_running') {
     const rep = Math.max(1, input.repNumber ?? 1);
