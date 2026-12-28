@@ -31,6 +31,7 @@ export interface NormalizedColumnScheduleResult {
   totalBlocks: number;
   activeDays: DayKey[];
   dailyTopics: Partial<Record<DayKey, number>>;
+  allTopicsByDay: Partial<Record<DayKey, number[]>>;
 }
 
 const VALID_STRICT_CATEGORIES: StrictScheduleCategoryEs[] = [
@@ -63,7 +64,7 @@ function normalizeFallbackCategory(raw?: string): StrictScheduleCategoryEs | nul
  * Deterministic cell-title-only category classifier.
  * Never depends on adjacent cells or cross-day context.
  * Priority checks Trayecto / arrow before Estudio so "Trayecto Casa → Biblioteca"
- * is always classified as Trayecto.
+ * is always classified as Trayecto, and explicit "Descanso deportivo" stays Descanso.
  */
 export function classifyScheduleBlockCategory(
   titulo: string,
@@ -77,24 +78,35 @@ export function classifyScheduleBlockCategory(
     return 'Trayecto';
   }
 
-  // 2. Entreno
-  if (/\b(correr|turia|gym|gimnasio|pistas?|sauna|piscina)\b/.test(norm)) {
+  // 2. Explicit rest days ("Descanso deportivo", "Descanso total", "Sin entreno") must stay Descanso
+  if (/\b(descanso\s+(?:deportivo|total|activo|absoluto)|sin\s+entreno)\b/.test(norm)) {
+    return 'Descanso';
+  }
+
+  // 3. Entreno (checked before Comida/Descanso so "PATERNA · 4,5–5 km + ducha/merienda" stays Entreno)
+  if (
+    /\b(correr|carrera|rodaje|tirada|series|turia|paterna|gym|gimnasio|fuerza|pistas?|sauna|piscina|entren[oa]|entrenamiento)\b/.test(
+      norm
+    ) ||
+    /\b\d+(?:[.,]\d+)?\s*km\b/.test(norm) ||
+    /\b\d+\s*[x×]\s*\d{2,4}\s*m\b/.test(norm)
+  ) {
     return 'Entreno';
   }
 
-  // 3. Comida
+  // 4. Comida
   if (/\b(desayuno|comida|merienda|cena|cafe)\b/.test(norm)) {
     return 'Comida';
   }
 
-  // 4. Descanso
+  // 5. Descanso
   if (/\b(descanso|ducha|pausa|tiempo\s+libre|ocio|desconexion)\b/.test(norm)) {
     return 'Descanso';
   }
 
-  // 5. Estudio
+  // 6. Estudio
   if (
-    /\b(biblioteca|tema|temas|test|tests|simulacro|simulacros|corregir|psico|psicos|repaso|revision|organizacion)\b/.test(
+    /\b(biblioteca|tema|temas|test|tests|simulacro|simulacros|corregir|correccion|psico|psicos|repaso|repasar|fallos|revision|organizacion|tutoria|estudiar|asentamiento)\b/.test(
       norm
     )
   ) {
@@ -129,7 +141,25 @@ export function cleanCellTitle(rawTitle: string): string {
     .replace(/\s*→\s*/g, ' → ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 100);
+    .slice(0, 120);
+}
+
+/**
+ * Extracts an explicit time range embedded inside a cell title, e.g.
+ * "TUTORÍA RAÚL (17:00 – 21:00)" or "Simulacro (18:30-19:30)".
+ */
+export function extractExplicitTimeRangeFromTitle(
+  titulo: string
+): { inicio: string; fin: string } | null {
+  const m = String(titulo || '').match(
+    /\(\s*(\d{1,2}[:.]\d{2})\s*(?:[-–—]|a)\s*(\d{1,2}[:.]\d{2})\s*\)/i
+  );
+  if (!m) return null;
+  const inicio = normalizeTimeHHMM(m[1].replace('.', ':'), '');
+  const fin = normalizeTimeHHMM(m[2].replace('.', ':'), '');
+  if (!inicio || !fin) return null;
+  if (timeToMinutes(fin) <= timeToMinutes(inicio)) return null;
+  return { inicio, fin };
 }
 
 function resolveDayKeyFromRaw(rawKey: string): DayKey | null {
@@ -144,12 +174,17 @@ function resolveDayKeyFromRaw(rawKey: string): DayKey | null {
   return null;
 }
 
-function extractTopicNumberFromTitle(title: string): number | null {
-  const m = title.match(/\b(?:tema|t)\s*\.?\s*(\d{1,2})\b/i);
-  if (!m) return null;
-  const num = parseInt(m[1], 10);
-  if (!Number.isFinite(num) || num < 1 || num > 45) return null;
-  return num;
+function extractTopicNumbersFromTitle(title: string): number[] {
+  const out: number[] = [];
+  const re = /\b(?:tema|temas|t)\s*\.?\s*(\d{1,2})\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(title)) !== null) {
+    const num = parseInt(m[1], 10);
+    if (Number.isFinite(num) && num >= 1 && num <= 45 && !out.includes(num)) {
+      out.push(num);
+    }
+  }
+  return out;
 }
 
 interface RawBlockLike {
@@ -164,10 +199,10 @@ interface RawBlockLike {
 }
 
 /**
- * Normalizes Gemini's strict 7-column JSON response into:
+ * Normalizes Gemini's or 2D grid extractor's strict 7-column schedule into:
  * 1) StrictWeeklyColumnSchedule ({ lunes..domingo } with { inicio, fin, titulo, categoria })
  * 2) Complete 7-day ScheduleBlock map sorted strictly by start time (replacing all 7 days cleanly)
- * 3) Detected daily study topics (Tema 1..45)
+ * 3) Detected daily study topics (Tema 1..45) in chronological order
  */
 export function normalizeParsedColumnSchedule(raw: unknown): NormalizedColumnScheduleResult {
   const emptyStrict: StrictWeeklyColumnSchedule = {
@@ -197,6 +232,7 @@ export function normalizeParsedColumnSchedule(raw: unknown): NormalizedColumnSch
       totalBlocks: 0,
       activeDays: [],
       dailyTopics: {},
+      allTopicsByDay: {},
     };
   }
 
@@ -212,16 +248,16 @@ export function normalizeParsedColumnSchedule(raw: unknown): NormalizedColumnSch
 
   const stamp = Date.now().toString(36);
   const dailyTopics: Partial<Record<DayKey, number>> = {};
+  const allTopicsByDay: Partial<Record<DayKey, number[]>> = {};
   const activeDays: DayKey[] = [];
   let totalBlocks = 0;
 
   for (const dk of ORDERED_DAY_KEYS) {
     const rawList = Array.isArray(dayRawMap[dk]) ? dayRawMap[dk]! : [];
     const seenKeys = new Set<string>();
-    const dayBlocks: ScheduleBlock[] = [];
-    const strictBlocks: StrictColumnScheduleBlock[] = [];
+    const candidates: Array<StrictColumnScheduleBlock & { hasExplicitTitleRange: boolean }> = [];
 
-    for (let i = 0; i < rawList.length && strictBlocks.length < 24; i += 1) {
+    for (let i = 0; i < rawList.length && candidates.length < 28; i += 1) {
       const item = rawList[i] as RawBlockLike | null;
       if (!item || typeof item !== 'object') continue;
 
@@ -230,7 +266,9 @@ export function normalizeParsedColumnSchedule(raw: unknown): NormalizedColumnSch
 
       const rawStart = String(item.inicio ?? item.start ?? '').trim();
       const rawEnd = String(item.fin ?? item.end ?? '').trim();
-      const inicio = normalizeTimeHHMM(rawStart, '');
+      const explicitRange = extractExplicitTimeRangeFromTitle(titulo);
+
+      const inicio = explicitRange?.inicio || normalizeTimeHHMM(rawStart, '');
       if (!inicio) continue;
 
       const rawCat = String(item.categoria ?? item.category ?? '').trim();
@@ -241,7 +279,7 @@ export function normalizeParsedColumnSchedule(raw: unknown): NormalizedColumnSch
       const internalCat = strictCategoryToScheduleCategory(categoria);
 
       const defaultDur = DEFAULT_CATEGORY_DURATION_MIN[internalCat] || 60;
-      let fin = normalizeTimeHHMM(rawEnd, '');
+      let fin = explicitRange?.fin || normalizeTimeHHMM(rawEnd, '');
       if (!fin || timeToMinutes(fin) <= timeToMinutes(inicio)) {
         fin = addMinutesToHHMM(inicio, defaultDur);
       }
@@ -250,33 +288,62 @@ export function normalizeParsedColumnSchedule(raw: unknown): NormalizedColumnSch
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
 
-      strictBlocks.push({ inicio, fin, titulo, categoria });
-      dayBlocks.push({
-        id: `pdf_${dk}_${strictBlocks.length}_${stamp}`,
-        start: inicio,
-        end: fin,
-        title: titulo,
-        category: internalCat,
-        note: '',
-        done: false,
-        status: 'pending',
+      candidates.push({
+        inicio,
+        fin,
+        titulo,
+        categoria,
+        hasExplicitTitleRange: Boolean(explicitRange),
       });
-
-      if (dailyTopics[dk] === undefined) {
-        const topicNum = extractTopicNumberFromTitle(titulo);
-        if (topicNum !== null) {
-          dailyTopics[dk] = topicNum;
-        }
-      }
     }
 
-    const sortedStrict = [...strictBlocks].sort((a, b) => {
-      const diff = timeToMinutes(a.inicio) - timeToMinutes(b.inicio);
-      if (diff !== 0) return diff;
-      return timeToMinutes(a.fin) - timeToMinutes(b.fin);
+    // Remove phantom shorter blocks strictly contained inside an explicit-range merged block
+    // (e.g. a neighboring column's "17:30-18:00 Ducha" leaked inside "17:00-21:00 TUTORÍA RAÚL (17:00 – 21:00)")
+    const explicitBlocks = candidates.filter((c) => c.hasExplicitTitleRange);
+    const cleanedCandidates = candidates.filter((cand) => {
+      if (cand.hasExplicitTitleRange) return true;
+      const cStart = timeToMinutes(cand.inicio);
+      const cEnd = timeToMinutes(cand.fin);
+      const isSwallowed = explicitBlocks.some((exp) => {
+        const eStart = timeToMinutes(exp.inicio);
+        const eEnd = timeToMinutes(exp.fin);
+        return cStart >= eStart && cEnd <= eEnd && (cEnd - cStart) < (eEnd - eStart);
+      });
+      return !isSwallowed;
     });
-    const sortedBlocks = sortScheduleBlocks(dayBlocks);
 
+    const sortedStrict: StrictColumnScheduleBlock[] = cleanedCandidates
+      .sort((a, b) => {
+        const diff = timeToMinutes(a.inicio) - timeToMinutes(b.inicio);
+        if (diff !== 0) return diff;
+        return timeToMinutes(a.fin) - timeToMinutes(b.fin);
+      })
+      .slice(0, 24)
+      .map(({ inicio, fin, titulo, categoria }) => ({ inicio, fin, titulo, categoria }));
+
+    const dayBlocks: ScheduleBlock[] = sortedStrict.map((blk, idx) => ({
+      id: `pdf_${dk}_${idx + 1}_${stamp}`,
+      start: blk.inicio,
+      end: blk.fin,
+      title: blk.titulo,
+      category: strictCategoryToScheduleCategory(blk.categoria),
+      note: '',
+      done: false,
+      status: 'pending',
+    }));
+
+    const dayTopics: number[] = [];
+    for (const blk of sortedStrict) {
+      for (const n of extractTopicNumbersFromTitle(blk.titulo)) {
+        if (!dayTopics.includes(n)) dayTopics.push(n);
+      }
+    }
+    if (dayTopics.length > 0) {
+      dailyTopics[dk] = dayTopics[0];
+      allTopicsByDay[dk] = dayTopics;
+    }
+
+    const sortedBlocks = sortScheduleBlocks(dayBlocks);
     emptyStrict[dk] = sortedStrict;
     emptyDays[dk] = sortedBlocks;
 
@@ -292,5 +359,6 @@ export function normalizeParsedColumnSchedule(raw: unknown): NormalizedColumnSch
     totalBlocks,
     activeDays,
     dailyTopics,
+    allTopicsByDay,
   };
 }

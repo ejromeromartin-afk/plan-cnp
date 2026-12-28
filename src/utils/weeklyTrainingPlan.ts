@@ -83,17 +83,17 @@ export function normalizeWeeklyTrainingType(
   }
 
   const hint = stripDiacritics(hintText);
-  if (/(descanso total|dia libre|sin entreno|rest day|descanso absoluto)/.test(hint)) {
+  if (/(descanso total|descanso deportivo|dia libre|sin entreno|rest day|descanso absoluto)/.test(hint)) {
     return 'Descanso';
+  }
+  if (/(carrera|rodaje|tirada|series|fartlek|\d+(?:[.,]\d+)?\s*km|pista|turia|paterna|1000\s*m|400\s*m|200\s*m)/.test(hint)) {
+    return 'Carrera';
+  }
+  if (/(fuerza|dominad|press|remo|sentadilla|peso muerto|gimnasio|gym|hipertrofia|circuito|activacion|rack)/.test(hint)) {
+    return 'Fuerza';
   }
   if (/(sauna|piscina|contraste|recuperacion activa|movilidad|natacion suave)/.test(hint)) {
     return 'Recuperacion';
-  }
-  if (/(fuerza|dominad|press|remo|sentadilla|peso muerto|gimnasio|gym|hipertrofia|circuito|activacion)/.test(hint)) {
-    return 'Fuerza';
-  }
-  if (/(carrera|rodaje|tirada|series|fartlek|km|pista|turia|ritmo|1000m|400m|200m)/.test(hint)) {
-    return 'Carrera';
   }
   return 'Descanso';
 }
@@ -397,7 +397,9 @@ function parseIntervalMeta(text: string): {
   intervalTargetSecMax?: number;
   intervalRestSec?: number;
 } {
-  const intervalMatch = text.match(/(\d+)\s*[x×]\s*(\d{2,4})\s*m/i);
+  const allMatches = Array.from(text.matchAll(/(\d+)\s*[x×]\s*(\d{2,4})\s*m\b/gi));
+  allMatches.sort((a, b) => parseInt(b[2], 10) - parseInt(a[2], 10));
+  const intervalMatch = allMatches[0] ?? null;
   if (!intervalMatch && !/\b(series|intervalos|repeticiones|fartlek)\b/i.test(text)) {
     return { isInterval: false };
   }

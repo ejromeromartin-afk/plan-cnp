@@ -226,7 +226,7 @@ export async function handleParseSchedulePdf(
         ? (JSON.parse(rawBody) as Record<string, unknown>)
         : ((rawBody as Record<string, unknown> | null | undefined) ?? {});
 
-    const { pdfBase64, pageImages, fileName, extractedTextHint } = bodyObj;
+    const { pdfBase64, pageImages, fileName, extractedTextHint, exactGridSchedule } = bodyObj;
     const hasPdf = typeof pdfBase64 === 'string' && pdfBase64.length >= 64;
     const validImages = Array.isArray(pageImages)
       ? pageImages
@@ -287,32 +287,32 @@ export async function handleParseSchedulePdf(
       `Analiza TODAS LAS PÁGINAS del PDF adjunto ("${safeName}") y extrae en la MISMA respuesta JSON dos bloques: "horarioSemanal" y "planEntrenoSemanal".`,
       '',
       'BLOQUE 1 — horarioSemanal (página 1 / tabla semanal de 7 columnas):',
-      '1. Lee la tabla semanal COLUMNA POR COLUMNA de forma independiente (lunes, martes, miercoles, jueves, viernes, sabado, domingo). NUNCA mezcles texto de dos columnas.',
-      '2. Si una celda tiene varias líneas de texto (ej. "Trayecto\\nCasa → Biblioteca" o "Biblioteca\\nEstudio Tema 14"), únelas limpiamente en "titulo" respetando flechas (→).',
-      '3. Fija "inicio" y "fin" en formato 24h "HH:MM" según la columna de horas.',
-      '4. Ignora páginas en blanco, cabeceras repetidas y pies de página.',
+      '1. Lee la tabla semanal COLUMNA POR COLUMNA de forma estrictamente independiente (lunes, martes, miercoles, jueves, viernes, sabado, domingo). NUNCA copies ni mezcles celdas de columnas vecinas (por ejemplo, si Martes–Viernes tienen "Ducha" a las 17:30-18:00 pero Lunes tiene una celda combinada de 17:00 a 21:00, Lunes NO tiene Ducha).',
+      '2. CELDAS COMBINADAS VERTICALES (rowspan): sigue exactamente el borde superior y el borde inferior de cada celda dentro de su columna y crúzalos con la columna izquierda "Horario". Si el texto está centrado verticalmente dentro de una celda alta que abarca varias filas, "inicio" es la hora de inicio de la PRIMERA fila abarcada y "fin" es la hora de fin de la ÚLTIMA fila abarcada. Si el propio título indica el rango horario (ej. "TUTORÍA RAÚL (17:00 – 21:00)"), respeta exactamente "inicio": "17:00" y "fin": "21:00".',
+      '3. Si una celda tiene varias líneas de texto (ej. "Trayecto\\nCasa → Biblioteca" o "PATERNA · 4,5–5 km\\n6\'00\\"-6\'15\\" + ducha/merienda"), únelas limpiamente en "titulo" respetando flechas (→).',
+      '4. Fija "inicio" y "fin" en formato 24h "HH:MM" según la columna de horas. Ignora cabeceras repetidas y pies de página.',
       '5. Asigna "categoria" exclusivamente entre: "Estudio", "Entreno", "Trayecto", "Comida" o "Descanso":',
-      '   - "Trayecto": Trayecto o →',
-      '   - "Entreno": Correr, Rodaje, Tirada, Series, Turia, Gym, Fuerza, Pistas, Sauna o Piscina',
+      '   - "Trayecto": Trayecto o flecha →',
+      '   - "Descanso": Descanso, Descanso total, Descanso deportivo, Ducha, Pausa, Tiempo Libre, Ocio o Desconexión',
+      '   - "Entreno": Correr, Rodaje, Tirada, km, Series, 400 m, Turia, Paterna, Gym, Fuerza, Pistas, Sauna o Piscina (salvo "Descanso deportivo")',
       '   - "Comida": Desayuno, Comida, Merienda, Cena o Café',
-      '   - "Descanso": Descanso, Ducha, Pausa, Tiempo Libre, Ocio o Desconexión',
-      '   - "Estudio": Biblioteca, Tema, Test, Simulacro, Corregir, Psicos, Repaso, Revisión u Organización',
+      '   - "Estudio": Biblioteca, Tema, Test, Simulacro, Corregir, Corrección, Psicos, Repaso, Repasar fallos, Tutoría, Estudiar u Organización',
       '',
-      'BLOQUE 2 — planEntrenoSemanal (páginas 2–4+ "DETALLE DE ENTRENAMIENTO DIARIO" cruzado con la tabla de página 1):',
-      '1. Recorre TODAS las páginas del PDF buscando secciones de entrenamiento diario (Lunes a Domingo), tablas de ejercicios de Fuerza, detalles de Rodaje/Tirada/Series, Sauna/Piscina y Descanso.',
+      'BLOQUE 2 — planEntrenoSemanal (recuadro "Detalle lineal de entrenamientos" al pie de la página 1 Y/O páginas 2–4+ "DETALLE DE ENTRENAMIENTO DIARIO", cruzado con la tabla de página 1):',
+      '1. Revisa TANTO los recuadros/notas de detalle al pie de la página 1 (ej. "Detalle lineal de entrenamientos: Lun 28: ... Mar 29 (Fuerza A): ... Mié 30 (Pistas): ... Jue 31 (Fuerza B): ... Sáb 2: ...") COMO las páginas 2+ buscando sesiones de carrera, tablas o listas de ejercicios de Fuerza (Rack, Máquinas, Core/Agarre, Calentamiento, Descarga), Sauna/Piscina y Descanso.',
       '2. Para CADA UNO de los 7 días (lunes, martes, miercoles, jueves, viernes, sabado, domingo), rellena:',
-      '   - "tituloCorto": resumen breve y fiel para el botón del día (ej. "Rodaje 5 km", "Fuerza A", "Series 6×200m", "Fuerza B", "Tirada 7.5–8 km", "Sauna y Piscina", "Descanso total").',
-      '   - "tipo": exactamente uno de "Carrera", "Fuerza", "Recuperacion", "Descanso".',
-      '   - "horario": franja horaria del entreno cruzada con la página 1 (ej. "16:00-17:00", o "" si es descanso).',
-      '   - "ubicacion": lugar exacto (ej. "Turia", "Gym", "Pistas", "Activa Club Nou Mestalla", "Casa").',
-      '   - "subtituloRitmo": resumen de ritmo, tiempos o foco principal (ej. "5\'50\\"-6\'00\\"/km · 30 min", "50\\"-54\\" · Rec. 2\'00\\"", "Tirón + Dominadas + Core").',
-      '   - "descripcion": texto completo fiel del PDF con calentamiento, bloque principal, ritmos, recuperaciones y vuelta a la calma (usa saltos de línea \\n para separar bloques).',
-      '   - "ejercicios": array estructurado para días de Fuerza (o si hay ejercicios en tabla). Extrae TODAS las filas de las tablas del PDF (Calentamiento, Activación, Fuerza 1.º–4.º, Circuito, Descarga) sin omitir ningún ejercicio: { bloque, ejercicio, seriesReps, descanso, claveTecnica }. Para días sin tabla de ejercicios (Carrera, Recuperacion, Descanso), devuelve [].',
-      '3. NO inventes ejercicios ni sesiones antiguas que no figuren en este PDF. Si el PDF solo trae la página 1 sin detalle de páginas 2+, rellena planEntrenoSemanal fielmente solo con lo que indique la fila de entreno de la página 1.',
+      '   - "tituloCorto": resumen breve y fiel para el botón del día (ej. "Paterna · 4,5–5 km", "Fuerza A", "Pistas · 4–5×400 m", "Fuerza B", "Descanso deportivo", "Tirada 6,5–7 km", "Descanso total").',
+      '   - "tipo": exactamente uno de "Carrera", "Fuerza", "Recuperacion", "Descanso". Nota: si un día combina tirada/carrera en km + sauna/piscina, su tipo es "Carrera". Si indica "DESCANSO DEPORTIVO", su tipo es "Descanso".',
+      '   - "horario": franja horaria exacta del entreno cruzada con la página 1 (ej. "15:30-17:00", "16:00-17:00", "10:30-12:00", o "" si es descanso).',
+      '   - "ubicacion": lugar exacto (ej. "Paterna", "Turia", "Gimnasio", "Pistas", "Turia / Gym", "Casa").',
+      '   - "subtituloRitmo": resumen de distancia, ritmo, tiempos o foco principal (ej. "4,5–5 km · 6\'00\\"-6\'15\\"/km", "4–5×400 m · 1\'42\\"-1\'46\\" · Rec. 2\'30\\"", "15\' cinta + Rack + Máquinas").',
+      '   - "descripcion": texto completo fiel del PDF con calentamiento, bloque principal, ritmos, pulso, cadencia, recuperaciones y vuelta a la calma (usa saltos de línea \\n para separar bloques).',
+      '   - "ejercicios": array estructurado para días de Fuerza (tanto si vienen en tabla como en línea tipo "Rack: Dominadas 4×4–5 (2\'), Press militar barra 3×6–8 (1\'45\\") → Máquinas: Remo pecho 3×10..."). Extrae TODOS los ejercicios sin omitir ninguno: { bloque, ejercicio, seriesReps, descanso, claveTecnica }. Para días sin ejercicios de fuerza (Carrera, Recuperacion, Descanso), devuelve [].',
+      '3. NO inventes ejercicios ni sesiones antiguas que no figuren en este PDF.',
       '4. Devuelve ÚNICAMENTE un objeto JSON válido con esta estructura exacta (sin markdown ni texto extra):',
       '{"horarioSemanal":{"lunes":[{"inicio":"HH:MM","fin":"HH:MM","titulo":"...","categoria":"Estudio|Entreno|Trayecto|Comida|Descanso"}],"martes":[],"miercoles":[],"jueves":[],"viernes":[],"sabado":[],"domingo":[]},"planEntrenoSemanal":{"lunes":{"tituloCorto":"","tipo":"Carrera|Fuerza|Recuperacion|Descanso","horario":"","ubicacion":"","subtituloRitmo":"","descripcion":"","ejercicios":[{"bloque":"","ejercicio":"","seriesReps":"","descanso":"","claveTecnica":""}]},"martes":{},"miercoles":{},"jueves":{},"viernes":{},"sabado":{},"domingo":{}}}',
       safeHint
-        ? `Referencia secundaria de texto extraído de todas las páginas (úsala como apoyo ortográfico y para no perder cifras ni tablas): ${safeHint}`
+        ? `Referencia estructurada por columnas extraída del PDF (respetar estos horarios exactos por día y usar para cruzar el plan de entreno):\n${safeHint}`
         : '',
     ]
       .filter(Boolean)
@@ -355,8 +355,17 @@ export async function handleParseSchedulePdf(
     }
 
     const parsed = parseScheduleJsonSafely(raw);
+    const exactGridNormalized =
+      exactGridSchedule && typeof exactGridSchedule === 'object'
+        ? normalizeParsedColumnSchedule(exactGridSchedule)
+        : null;
     const rawSchedule = parsed.horarioSemanal ?? parsed;
-    const normalizedSchedule = normalizeParsedColumnSchedule(rawSchedule);
+    const normalizedSchedule =
+      exactGridNormalized &&
+      exactGridNormalized.activeDays.length >= 5 &&
+      exactGridNormalized.totalBlocks >= 15
+        ? exactGridNormalized
+        : normalizeParsedColumnSchedule(rawSchedule);
     const normalizedTraining = normalizeParsedWeeklyTrainingPlan(
       parsed.planEntrenoSemanal,
       normalizedSchedule.days

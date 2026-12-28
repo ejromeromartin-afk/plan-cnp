@@ -13,6 +13,7 @@ import {
   extractTextFromPdfFile,
   preparePdfForMultimodalAi,
 } from '../lib/pdfTextExtractor';
+import { extractScheduleGridFromPdfFile } from '../lib/pdfScheduleGridExtractor';
 import {
   clearTabPdf,
   loadTabPdf,
@@ -74,22 +75,70 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
     setAnalyzing(true);
     setError(null);
     setAppliedHighlights(null);
-    setLoadingStatus('Leyendo estructura del PDF...');
+    setLoadingStatus('Leyendo cuadrícula exacta y celdas combinadas del PDF...');
 
     try {
-      // 1. Attempt local pdfjs-dist extraction first (never blocks if empty or < 50 chars/page)
-      let extractedText = '';
-      let needsVisualOcr = true;
+      // 1. Attempt exact 2D geometric table extraction locally via pdfjs-dist first
+      // This reads true cell rectangles (handling merged vertical rowspans like 17:00-21:00 with 0 drift).
+      let exactGrid: Awaited<ReturnType<typeof extractScheduleGridFromPdfFile>> | null = null;
       try {
-        const localExtraction = await extractTextFromPdfFile(stored.blob, 20);
-        extractedText = localExtraction.text;
-        needsVisualOcr = localExtraction.needsVisualOcr;
+        exactGrid = await extractScheduleGridFromPdfFile(stored.blob);
       } catch {
-        needsVisualOcr = true;
+        exactGrid = null;
       }
 
-      // 2. Parse ALL pages of the weekly PDF visually with Gemini multimodal JSON (schedule + daily training detail)
-      // Keep direct PDF <= 3 MB raw (~4.0 MB base64) so it stays safely under Vercel's 4.5 MB request body limit.
+      const hasExactGrid = exactGrid?.confidence === 'exact_grid';
+
+      // Fast deterministic path: single-page vector schedule PDF with exact 7-column cell geometry
+      // (and parsed linear training footer if present) -> apply directly at 0 € with 100% exact hours!
+      if (hasExactGrid && exactGrid && exactGrid.numPages === 1) {
+        const sched = exactGrid.scheduleResult;
+        const localTraining = exactGrid.trainingResult;
+        const hasLocalTraining = Boolean(localTraining?.hasTrainingPlanDetail);
+
+        const applied = await onApplyParsedWeeklySchedule({
+          days: sched.days,
+          totalBlocks: sched.totalBlocks,
+          activeDays: sched.activeDays,
+          dailyTopics: sched.dailyTopics,
+          planEntrenoSemanal: localTraining?.plan,
+          hasTrainingPlanDetail: hasLocalTraining,
+          activeTrainingDaysCount: localTraining?.activeTrainingDaysCount,
+          totalExercisesCount: localTraining?.totalExercisesCount,
+          sourceLabel: stored.name,
+          usedVisualOcr: false,
+        });
+
+        const dayListLabel = sched.activeDays
+          .map((dk) => DAY_LABELS_ES[dk].slice(0, 3))
+          .join(', ');
+        setAppliedHighlights(
+          applied.highlights.length > 0
+            ? applied.highlights
+            : [
+                `Horario semanal exacto por cuadrícula (${sched.totalBlocks} bloques en ${dayListLabel})`,
+              ]
+        );
+        onToast(
+          hasLocalTraining
+            ? `Horario y plan de entreno sincronizados con precisión exacta (${sched.totalBlocks} bloques · 7 días)`
+            : `Horario semanal importado con precisión exacta (${sched.totalBlocks} bloques en ${sched.activeDays.length} días)`
+        );
+        return;
+      }
+
+      // 2. For multi-page PDFs (detailed training sheets on pages 2+) or scanned PDFs without vector boxes,
+      // call Gemini multimodal while preserving exactGridSchedule when available (never sending scrambled multi-column OCR).
+      let needsVisualOcr = !hasExactGrid;
+      if (!hasExactGrid) {
+        try {
+          const localExtraction = await extractTextFromPdfFile(stored.blob, 20);
+          needsVisualOcr = localExtraction.needsVisualOcr;
+        } catch {
+          needsVisualOcr = true;
+        }
+      }
+
       setLoadingStatus('Analizando todas las páginas del PDF con IA (horario + entreno)...');
       const multimodal = await preparePdfForMultimodalAi(stored.blob, {
         maxPdfBytes: 3 * 1024 * 1024,
@@ -131,7 +180,9 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
           body: JSON.stringify({
             ...payload,
             fileName: stored.name,
-            extractedTextHint: needsVisualOcr ? '' : extractedText.slice(0, 14000),
+            // Only send clean column-structured summary text (never scrambled row-merged OCR that confuses rowspans)
+            extractedTextHint: hasExactGrid && exactGrid ? exactGrid.columnSummaryText.slice(0, 14000) : '',
+            exactGridSchedule: hasExactGrid && exactGrid ? exactGrid.scheduleResult.schedule : undefined,
           }),
         });
         const json = (await resp.json().catch(() => ({}))) as ParseApiResponse;
@@ -203,6 +254,29 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
       }
 
       if (!resp.ok || !json.ok || !json.data) {
+        // Graceful offline/quota fallback: if we already extracted the exact 2D schedule locally, apply it instead of failing!
+        if (hasExactGrid && exactGrid) {
+          const sched = exactGrid.scheduleResult;
+          const localTraining = exactGrid.trainingResult;
+          const applied = await onApplyParsedWeeklySchedule({
+            days: sched.days,
+            totalBlocks: sched.totalBlocks,
+            activeDays: sched.activeDays,
+            dailyTopics: sched.dailyTopics,
+            planEntrenoSemanal: localTraining?.plan,
+            hasTrainingPlanDetail: Boolean(localTraining?.hasTrainingPlanDetail),
+            activeTrainingDaysCount: localTraining?.activeTrainingDaysCount,
+            totalExercisesCount: localTraining?.totalExercisesCount,
+            sourceLabel: stored.name,
+            usedVisualOcr: false,
+          });
+          setAppliedHighlights(applied.highlights);
+          onToast(
+            `Horario semanal aplicado por cuadrícula local (${sched.totalBlocks} bloques en ${sched.activeDays.length} días)`
+          );
+          return;
+        }
+
         const fallbackMsg =
           resp.status === 404
             ? 'No se encontró el endpoint /api/parse-schedule-pdf en el servidor (HTTP 404). Espera a que termine el despliegue y recarga la app.'
@@ -214,15 +288,18 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
         throw new Error(json.error || fallbackMsg);
       }
 
-      // Re-normalize defensively on client so category & chronological sort invariants are guaranteed
-      const normalized = json.data.schedule
-        ? normalizeParsedColumnSchedule(json.data.schedule)
-        : {
-            days: json.data.days!,
-            totalBlocks: json.data.totalBlocks ?? 0,
-            activeDays: json.data.activeDays ?? [],
-            dailyTopics: json.data.dailyTopics ?? {},
-          };
+      // Always prefer our mathematically exact 2D grid for the schedule when available
+      const normalized =
+        hasExactGrid && exactGrid
+          ? exactGrid.scheduleResult
+          : json.data.schedule
+          ? normalizeParsedColumnSchedule(json.data.schedule)
+          : {
+              days: json.data.days!,
+              totalBlocks: json.data.totalBlocks ?? 0,
+              activeDays: json.data.activeDays ?? [],
+              dailyTopics: json.data.dailyTopics ?? {},
+            };
 
       if (normalized.totalBlocks === 0) {
         setError(
@@ -231,13 +308,20 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
         return;
       }
 
-      const normalizedTraining = json.data.planEntrenoSemanal
+      const aiTraining = json.data.planEntrenoSemanal
         ? normalizeParsedWeeklyTrainingPlan(json.data.planEntrenoSemanal, normalized.days)
         : null;
+      const localTraining = exactGrid?.trainingResult ?? null;
+      const useAiTraining = Boolean(
+        aiTraining && (aiTraining.totalExercisesCount > 0 || aiTraining.hasTrainingPlanDetail)
+      );
+      const chosenTraining = useAiTraining ? aiTraining : localTraining;
 
       const hasTrainingPlanDetail = Boolean(
-        normalizedTraining &&
-          (json.data.hasTrainingPlanDetail ?? normalizedTraining.hasTrainingPlanDetail)
+        chosenTraining &&
+          (useAiTraining
+            ? json.data.hasTrainingPlanDetail ?? chosenTraining.hasTrainingPlanDetail
+            : chosenTraining.hasTrainingPlanDetail)
       );
 
       const applied = await onApplyParsedWeeklySchedule({
@@ -245,12 +329,14 @@ export const SchedulePdfImportCard: React.FC<SchedulePdfImportCardProps> = ({
         totalBlocks: normalized.totalBlocks,
         activeDays: normalized.activeDays,
         dailyTopics: normalized.dailyTopics,
-        planEntrenoSemanal: normalizedTraining?.plan,
+        planEntrenoSemanal: chosenTraining?.plan,
         hasTrainingPlanDetail,
-        activeTrainingDaysCount:
-          json.data.activeTrainingDaysCount ?? normalizedTraining?.activeTrainingDaysCount,
-        totalExercisesCount:
-          json.data.totalExercisesCount ?? normalizedTraining?.totalExercisesCount,
+        activeTrainingDaysCount: useAiTraining
+          ? json.data.activeTrainingDaysCount ?? chosenTraining?.activeTrainingDaysCount
+          : chosenTraining?.activeTrainingDaysCount,
+        totalExercisesCount: useAiTraining
+          ? json.data.totalExercisesCount ?? chosenTraining?.totalExercisesCount
+          : chosenTraining?.totalExercisesCount,
         sourceLabel: stored.name,
         usedVisualOcr: needsVisualOcr,
       });
