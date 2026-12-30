@@ -328,7 +328,12 @@ export const StudyQuizView: React.FC<StudyQuizViewProps> = ({
       try {
         json = JSON.parse(rawText) as { ok?: boolean; data?: unknown; error?: string };
       } catch {
-        throw new Error('La respuesta del servicio IA no es válida. Pulsa «Reintentar».');
+        if (resp.status === 504 || resp.status === 408) {
+          throw new Error('El servicio IA tardó demasiado en responder (504). Pulsa «Reintentar».');
+        }
+        throw new Error(
+          `El servicio IA devolvió una respuesta inesperada (HTTP ${resp.status}). Pulsa «Reintentar».`
+        );
       }
 
       const clean = sanitizeCachedExplanation(json.data, cacheKey);

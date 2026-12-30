@@ -33,6 +33,17 @@ export default async function handler(
     return;
   }
 
-  const result = await handleExplainQuestion(req.body);
-  res.status(result.status).json(result.body);
+  try {
+    const result = await handleExplainQuestion(req.body ?? {});
+    res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error(
+      'Error in /api/study/explain-question:',
+      err instanceof Error ? err.message : err
+    );
+    res.status(500).json({
+      ok: false,
+      error: 'Error inesperado al generar la explicación IA. Pulsa «Reintentar».',
+    });
+  }
 }

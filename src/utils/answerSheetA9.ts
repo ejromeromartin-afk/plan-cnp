@@ -1,8 +1,8 @@
-import { TEMARIO } from '../data/studyData';
-import type { StudyBlockId } from '../types/study';
-import { sanitizeFirestoreDocId } from './cloudSyncPolicy';
-import type { CoachExamReviewDoc, CoachExamReviewItem } from './examReviewSnapshot';
-import type { PaperSimulacroPack, PaperSimulacroQuestion } from './paperSimulacroBuilder';
+import { TEMARIO } from '../data/studyData.ts';
+import type { StudyBlockId } from '../types/study.ts';
+import { sanitizeFirestoreDocId } from './cloudSyncPolicy.ts';
+import type { CoachExamReviewDoc, CoachExamReviewItem } from './examReviewSnapshot.ts';
+import type { PaperSimulacroPack, PaperSimulacroQuestion } from './paperSimulacroBuilder.ts';
 
 export type AnswerChoice = 'A' | 'B' | 'C' | null;
 

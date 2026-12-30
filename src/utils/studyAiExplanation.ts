@@ -1,5 +1,5 @@
-import type { StudyQuestion } from '../types/study';
-import { getCorrectOptionLetter } from './studyQuestionV2';
+import type { StudyQuestion } from '../types/study.ts';
+import { getCorrectOptionLetter } from './studyQuestionV2.ts';
 
 export type OptionLetter = 'A' | 'B' | 'C';
 
@@ -155,6 +155,17 @@ function stripJsonCodeFences(raw: string): string {
   return fenceMatch ? fenceMatch[1].trim() : trimmed;
 }
 
+function extractCandidateJsonObject(raw: string): string {
+  const unfenced = stripJsonCodeFences(raw);
+  if (unfenced.startsWith('{') && unfenced.endsWith('}')) return unfenced;
+  const firstBrace = unfenced.indexOf('{');
+  const lastBrace = unfenced.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return unfenced.slice(firstBrace, lastBrace + 1).trim();
+  }
+  return unfenced;
+}
+
 /**
  * Parses Gemini's structured JSON response into CachedQuestionExplanation,
  * with automatic fallback to formatted plain text if JSON cannot be parsed.
@@ -168,10 +179,11 @@ export function parseAiExplanationPayload(params: {
 }): CachedQuestionExplanation {
   const { rawText, questionKey, correctOption, fallbackReference, modelUsed } = params;
   const cleaned = stripJsonCodeFences(rawText || '');
+  const jsonCandidate = extractCandidateJsonObject(rawText || '');
   const nowIso = new Date().toISOString();
 
   try {
-    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
     if (parsed && typeof parsed === 'object') {
       const whyCorrect = String(parsed.whyCorrect || parsed.explicacion || '').trim();
       const rawWrong =

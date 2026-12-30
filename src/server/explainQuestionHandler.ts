@@ -29,7 +29,47 @@ export interface ExplainQuestionHandlerResult {
   };
 }
 
-const EXPLAIN_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite'] as const;
+export const EXPLAIN_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
+const FAST_MODEL_TIMEOUT_MS = 18_000;
+const FALLBACK_MODEL_TIMEOUT_MS = 25_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Timeout (${timeoutMs}ms) esperando respuesta de ${label}`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+export function normalizeExplainRequestBody(rawBody: unknown): Record<string, unknown> {
+  if (typeof rawBody === 'string') {
+    const trimmed = rawBody.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  if (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)) {
+    return rawBody as Record<string, unknown>;
+  }
+  return {};
+}
 
 // In-memory 10-minute server cache (avoids duplicate Gemini calls across rapid retries)
 const serverCache = new Map<string, { expiresAt: number; payload: CachedQuestionExplanation }>();
@@ -120,7 +160,7 @@ export async function handleExplainQuestion(
   rawBody: unknown
 ): Promise<ExplainQuestionHandlerResult> {
   try {
-    const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+    const body = normalizeExplainRequestBody(rawBody);
     const safeEnunciado = typeof body.enunciado === 'string' ? body.enunciado.trim().slice(0, 900) : '';
     const safeOpciones = Array.isArray(body.opciones)
       ? body.opciones.slice(0, 3).map((o) => String(o || '').trim().slice(0, 400))
@@ -211,36 +251,57 @@ export async function handleExplainQuestion(
     let modelUsed: string = EXPLAIN_MODELS[0];
 
     for (const model of EXPLAIN_MODELS) {
-      try {
-        const interaction = await ai.interactions.create({
-          model,
-          input: prompt,
-          system_instruction: getSystemInstruction(),
-          generation_config: {
-            thinking_level: model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low',
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: EXPLANATION_RESPONSE_SCHEMA,
-          },
-          store: false,
-        });
-        outputText = (interaction.output_text ?? '').trim();
-        modelUsed = model;
-        if (outputText) break;
-      } catch (err) {
-        lastError = err;
-        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-        if (
-          msg.includes('api_key_invalid') ||
-          msg.includes('permission_denied') ||
-          msg.includes('401') ||
-          msg.includes('403')
-        ) {
-          throw err;
+      const maxAttempts = model === 'gemini-3.5-flash-lite' ? 2 : 1;
+      const timeoutMs =
+        model === 'gemini-3.5-flash-lite' ? FAST_MODEL_TIMEOUT_MS : FALLBACK_MODEL_TIMEOUT_MS;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          const interaction = await withTimeout(
+            ai.interactions.create({
+              model,
+              input: prompt,
+              system_instruction: getSystemInstruction(),
+              generation_config: {
+                thinking_level: 'minimal',
+              },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: EXPLANATION_RESPONSE_SCHEMA,
+              },
+              store: false,
+            }),
+            timeoutMs,
+            model
+          );
+          outputText = (interaction.output_text ?? '').trim();
+          modelUsed = model;
+          if (outputText) break;
+        } catch (err) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+          if (
+            msg.includes('api_key_invalid') ||
+            msg.includes('permission_denied') ||
+            msg.includes('401') ||
+            msg.includes('403')
+          ) {
+            throw err;
+          }
+          const isTransient =
+            msg.includes('503') ||
+            msg.includes('429') ||
+            msg.includes('unavailable') ||
+            msg.includes('overloaded') ||
+            msg.includes('timeout');
+          if (!isTransient || attempt >= maxAttempts) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 450 * attempt));
         }
       }
+      if (outputText) break;
     }
 
     if (!outputText) {
